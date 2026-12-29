@@ -480,16 +480,18 @@ __global__ void nemochonk_wide_residual_write_kernel(
     }
     __syncthreads();
 
-    int t = blockIdx.x;
+    int t = blockIdx.y;
     __hip_bfloat16* row = streams + (int64_t)t * num_residuals * dim;
     const __hip_bfloat16* upd = update + (int64_t)t * dim;
     const __hip_bfloat16* ext = extra_update ? (extra_update + (int64_t)t * dim) : nullptr;
+    const int tid_g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride_g = gridDim.x * blockDim.x;
 
     if ((dim & 7) == 0) {
         int d8 = dim >> 3;
         const uint4* u4 = reinterpret_cast<const uint4*>(upd);
         const uint4* e4 = ext ? reinterpret_cast<const uint4*>(ext) : nullptr;
-        for (int i = threadIdx.x; i < d8; i += blockDim.x) {
+        for (int i = tid_g; i < d8; i += stride_g) {
             uint4 uv = u4[i];
             const uint32_t* u2 = reinterpret_cast<const uint32_t*>(&uv);
             float uf[8];
@@ -532,7 +534,7 @@ __global__ void nemochonk_wide_residual_write_kernel(
         return;
     }
 
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+    for (int d = tid_g; d < dim; d += stride_g) {
         float u = __bfloat162float(upd[d]);
         if (ext) u += __bfloat162float(ext[d]);
         for (int s = 0; s < num_residuals; ++s) {
@@ -3567,7 +3569,10 @@ void launch_nemochonk_wide_residual_write(
     int num_residuals,
     float max_forget,
     hipStream_t stream) {
-    nemochonk_wide_residual_write_kernel<<<T, 256, 0, stream>>>(
+    int bx = ((dim & 7) == 0) ? (((dim >> 3) + 255) >> 8) : ((dim + 255) >> 8);
+    if (bx < 1) bx = 1;
+    dim3 grid(bx, T);
+    nemochonk_wide_residual_write_kernel<<<grid, 256, 0, stream>>>(
         streams, update, extra_update, write_logit, retention_logit, dim, num_residuals, max_forget);
 }
 

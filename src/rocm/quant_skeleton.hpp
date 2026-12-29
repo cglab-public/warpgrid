@@ -2785,6 +2785,24 @@ __device__ __forceinline__ size_t tile16_f16_tile_index(
         : (static_cast<size_t>(tk) * tiles_n + tn);
 }
 
+__device__ __forceinline__ float fdot2_h2_f32(uint32_t x_raw, __half2 w_h2, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx942__) || defined(__gfx950__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    using f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+    const f16x2_t xa = __builtin_bit_cast(f16x2_t, x_raw);
+    const f16x2_t wb = __builtin_bit_cast(f16x2_t, w_h2);
+    return __builtin_amdgcn_fdot2(xa, wb, acc, false);
+#else
+    const float2 xf = __half22float2(*reinterpret_cast<const __half2*>(&x_raw));
+    const float2 wf = __half22float2(w_h2);
+    acc = fmaf(xf.x, wf.x, acc);
+    return fmaf(xf.y, wf.y, acc);
+#endif
+}
+
 template <typename Decoder>
 __device__ __forceinline__ void tile16_f16_dot_range_wave32(
     const uint16_t* __restrict__ xm_f16,
@@ -2808,20 +2826,66 @@ __device__ __forceinline__ void tile16_f16_dot_range_wave32(
         typename Decoder::Plan plan(lane);
         const size_t stride_words = (n_major ? static_cast<size_t>(8u) : static_cast<size_t>(tiles_n)) * kTileWords;
         const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, tk_beg, tiles_k, tiles_n, n_major) * kTileWords;
-        typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
-        for (uint32_t tk = tk_beg; tk < tk_end; ++tk) {
-            const uint32_t k0 = tk * 16u + r0;
-            const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm_f16 + k0);
-            const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 8u);
-            typename Decoder::RawTile next{};
-            if (tk + 1u < tk_end) {
-                tile_ptr += stride_words;
-                next = plan.load_raw(tile_ptr, lane);
+        uint32_t tk = tk_beg;
+        if constexpr (kTileWords <= 32u) {
+            const uint32_t tk_end4 = tk_beg + ((tk_end - tk_beg) & ~3u);
+            for (; tk < tk_end4; tk += 4u) {
+                const typename Decoder::RawTile t0 = plan.load_raw(tile_ptr, lane);
+                const typename Decoder::RawTile t1 = plan.load_raw(tile_ptr + stride_words, lane);
+                const typename Decoder::RawTile t2 = plan.load_raw(tile_ptr + stride_words * 2u, lane);
+                const typename Decoder::RawTile t3 = plan.load_raw(tile_ptr + stride_words * 3u, lane);
+                tile_ptr += stride_words * 4u;
+                const uint32_t k0 = tk * 16u + r0;
+                const uint32_t lo0 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0);
+                const uint32_t hi0 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 8u);
+                const uint32_t lo1 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 16u);
+                const uint32_t hi1 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 24u);
+                const uint32_t lo2 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 32u);
+                const uint32_t hi2 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 40u);
+                const uint32_t lo3 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 48u);
+                const uint32_t hi3 = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 56u);
+                __half2 h01, h23, h45, h67;
+                plan.decode_h2(t0, lane, h01, h23, h45, h67);
+                acc0 = fdot2_h2_f32(lo0, h01, acc0);
+                acc0 = fdot2_h2_f32(hi0, h23, acc0);
+                acc1 = fdot2_h2_f32(lo0, h45, acc1);
+                acc1 = fdot2_h2_f32(hi0, h67, acc1);
+                plan.decode_h2(t1, lane, h01, h23, h45, h67);
+                acc0 = fdot2_h2_f32(lo1, h01, acc0);
+                acc0 = fdot2_h2_f32(hi1, h23, acc0);
+                acc1 = fdot2_h2_f32(lo1, h45, acc1);
+                acc1 = fdot2_h2_f32(hi1, h67, acc1);
+                plan.decode_h2(t2, lane, h01, h23, h45, h67);
+                acc0 = fdot2_h2_f32(lo2, h01, acc0);
+                acc0 = fdot2_h2_f32(hi2, h23, acc0);
+                acc1 = fdot2_h2_f32(lo2, h45, acc1);
+                acc1 = fdot2_h2_f32(hi2, h67, acc1);
+                plan.decode_h2(t3, lane, h01, h23, h45, h67);
+                acc0 = fdot2_h2_f32(lo3, h01, acc0);
+                acc0 = fdot2_h2_f32(hi3, h23, acc0);
+                acc1 = fdot2_h2_f32(lo3, h45, acc1);
+                acc1 = fdot2_h2_f32(hi3, h67, acc1);
             }
-            const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
-            const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-            plan.decode_dot_f4(cur, lane, x01, x23, acc0, acc1);
-            cur = next;
+        }
+        if (tk < tk_end) {
+            typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+            for (; tk < tk_end; ++tk) {
+                const uint32_t k0 = tk * 16u + r0;
+                const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm_f16 + k0);
+                const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm_f16 + k0 + 8u);
+                typename Decoder::RawTile next{};
+                if (tk + 1u < tk_end) {
+                    tile_ptr += stride_words;
+                    next = plan.load_raw(tile_ptr, lane);
+                }
+                __half2 h01, h23, h45, h67;
+                plan.decode_h2(cur, lane, h01, h23, h45, h67);
+                acc0 = fdot2_h2_f32(raw_lo, h01, acc0);
+                acc0 = fdot2_h2_f32(raw_hi, h23, acc0);
+                acc1 = fdot2_h2_f32(raw_lo, h45, acc1);
+                acc1 = fdot2_h2_f32(raw_hi, h67, acc1);
+                cur = next;
+            }
         }
     }
     acc0 += __shfl_xor(acc0, 1, 4);
@@ -2858,35 +2922,61 @@ __device__ __forceinline__ void tile16_f16_dot_range_m_wave32(
         typename Decoder::Plan plan(lane);
         const size_t stride_words = (n_major ? static_cast<size_t>(8u) : static_cast<size_t>(tiles_n)) * kTileWords;
         const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, tk_beg, tiles_k, tiles_n, n_major) * kTileWords;
-        typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
-        for (uint32_t tk = tk_beg; tk < tk_end; ++tk) {
-            typename Decoder::RawTile next{};
-            if (tk + 1u < tk_end) {
-                tile_ptr += stride_words;
-                next = plan.load_raw(tile_ptr, lane);
-            }
-            float d0, d1, d2, d3, e0, e1, e2, e3;
-            plan.decode_f4(cur, lane, d0, d1, d2, d3, e0, e1, e2, e3);
-            const uint32_t k0 = tk * 16u + r0;
+        uint32_t tk = tk_beg;
+        if constexpr (kTileWords <= 32u) {
+            const uint32_t tk_end4 = tk_beg + ((tk_end - tk_beg) & ~3u);
+            for (; tk < tk_end4; tk += 4u) {
+                const typename Decoder::RawTile t0 = plan.load_raw(tile_ptr, lane);
+                const typename Decoder::RawTile t1 = plan.load_raw(tile_ptr + stride_words, lane);
+                const typename Decoder::RawTile t2 = plan.load_raw(tile_ptr + stride_words * 2u, lane);
+                const typename Decoder::RawTile t3 = plan.load_raw(tile_ptr + stride_words * 3u, lane);
+                tile_ptr += stride_words * 4u;
+                const typename Decoder::RawTile ts[4] = {t0, t1, t2, t3};
 #pragma unroll
-            for (int i = 0; i < MAX_M; ++i) {
-                if (static_cast<uint32_t>(i) < M) {
-                    const uint16_t* xm = xm_f16 + static_cast<size_t>(i) * K + k0;
-                    const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm);
-                    const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + 8u);
-                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&raw_lo));
-                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&raw_hi));
-                    a0[i] = fmaf(x01.x, d0, a0[i]);
-                    a0[i] = fmaf(x01.y, d1, a0[i]);
-                    a0[i] = fmaf(x23.x, d2, a0[i]);
-                    a0[i] = fmaf(x23.y, d3, a0[i]);
-                    a1[i] = fmaf(x01.x, e0, a1[i]);
-                    a1[i] = fmaf(x01.y, e1, a1[i]);
-                    a1[i] = fmaf(x23.x, e2, a1[i]);
-                    a1[i] = fmaf(x23.y, e3, a1[i]);
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    __half2 h01, h23, h45, h67;
+                    plan.decode_h2(ts[u], lane, h01, h23, h45, h67);
+                    const uint32_t k0 = (tk + u) * 16u + r0;
+#pragma unroll
+                    for (int i = 0; i < MAX_M; ++i) {
+                        if (static_cast<uint32_t>(i) < M) {
+                            const uint16_t* xm = xm_f16 + static_cast<size_t>(i) * K + k0;
+                            const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm);
+                            const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + 8u);
+                            a0[i] = fdot2_h2_f32(raw_lo, h01, a0[i]);
+                            a0[i] = fdot2_h2_f32(raw_hi, h23, a0[i]);
+                            a1[i] = fdot2_h2_f32(raw_lo, h45, a1[i]);
+                            a1[i] = fdot2_h2_f32(raw_hi, h67, a1[i]);
+                        }
+                    }
                 }
             }
-            cur = next;
+        }
+        if (tk < tk_end) {
+            typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+            for (; tk < tk_end; ++tk) {
+                typename Decoder::RawTile next{};
+                if (tk + 1u < tk_end) {
+                    tile_ptr += stride_words;
+                    next = plan.load_raw(tile_ptr, lane);
+                }
+                __half2 h01, h23, h45, h67;
+                plan.decode_h2(cur, lane, h01, h23, h45, h67);
+                const uint32_t k0 = tk * 16u + r0;
+#pragma unroll
+                for (int i = 0; i < MAX_M; ++i) {
+                    if (static_cast<uint32_t>(i) < M) {
+                        const uint16_t* xm = xm_f16 + static_cast<size_t>(i) * K + k0;
+                        const uint32_t raw_lo = *reinterpret_cast<const uint32_t*>(xm);
+                        const uint32_t raw_hi = *reinterpret_cast<const uint32_t*>(xm + 8u);
+                        a0[i] = fdot2_h2_f32(raw_lo, h01, a0[i]);
+                        a0[i] = fdot2_h2_f32(raw_hi, h23, a0[i]);
+                        a1[i] = fdot2_h2_f32(raw_lo, h45, a1[i]);
+                        a1[i] = fdot2_h2_f32(raw_hi, h67, a1[i]);
+                    }
+                }
+                cur = next;
+            }
         }
     }
 #pragma unroll
@@ -3284,54 +3374,119 @@ __device__ __forceinline__ void quant_moe_tile16_f16_grouped_active_body(
         if (tn < tiles_n && tiles_k > 0u) {
             const uint16_t* xm0 = xh_f16 + static_cast<size_t>(s0) * xh_K + r0;
             const uint32_t* tile_ptr = tiles + tile16_f16_tile_index(n_blk, sw, tn, 0u, tiles_k, tiles_n, n_major) * kTileWords;
-            typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
             if (tile_m == 1u) {
-                for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
-                    const uint32_t kb = tk * 16u;
-                    const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm0 + kb);
-                    const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm0 + kb + 8u);
-                    typename Decoder::RawTile next{};
-                    if (tk + 1u < tiles_k) {
-                        tile_ptr += stride_words;
-                        next = plan.load_raw(tile_ptr, lane);
+                uint32_t tk = 0u;
+                if constexpr (kTileWords <= 32u) {
+                    const uint32_t tk_end4 = tiles_k & ~3u;
+                    for (; tk < tk_end4; tk += 4u) {
+                        const typename Decoder::RawTile t0 = plan.load_raw(tile_ptr, lane);
+                        const typename Decoder::RawTile t1 = plan.load_raw(tile_ptr + stride_words, lane);
+                        const typename Decoder::RawTile t2 = plan.load_raw(tile_ptr + stride_words * 2u, lane);
+                        const typename Decoder::RawTile t3 = plan.load_raw(tile_ptr + stride_words * 3u, lane);
+                        tile_ptr += stride_words * 4u;
+                        const uint32_t kb = tk * 16u;
+                        const uint32_t rl0 = *reinterpret_cast<const uint32_t*>(xm0 + kb);
+                        const uint32_t rh0 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 8u);
+                        const uint32_t rl1 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 16u);
+                        const uint32_t rh1 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 24u);
+                        const uint32_t rl2 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 32u);
+                        const uint32_t rh2 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 40u);
+                        const uint32_t rl3 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 48u);
+                        const uint32_t rh3 = *reinterpret_cast<const uint32_t*>(xm0 + kb + 56u);
+                        __half2 h01, h23, h45, h67;
+                        plan.decode_h2(t0, lane, h01, h23, h45, h67);
+                        lo0 = fdot2_h2_f32(rl0, h01, lo0); lo0 = fdot2_h2_f32(rh0, h23, lo0);
+                        hi0 = fdot2_h2_f32(rl0, h45, hi0); hi0 = fdot2_h2_f32(rh0, h67, hi0);
+                        plan.decode_h2(t1, lane, h01, h23, h45, h67);
+                        lo0 = fdot2_h2_f32(rl1, h01, lo0); lo0 = fdot2_h2_f32(rh1, h23, lo0);
+                        hi0 = fdot2_h2_f32(rl1, h45, hi0); hi0 = fdot2_h2_f32(rh1, h67, hi0);
+                        plan.decode_h2(t2, lane, h01, h23, h45, h67);
+                        lo0 = fdot2_h2_f32(rl2, h01, lo0); lo0 = fdot2_h2_f32(rh2, h23, lo0);
+                        hi0 = fdot2_h2_f32(rl2, h45, hi0); hi0 = fdot2_h2_f32(rh2, h67, hi0);
+                        plan.decode_h2(t3, lane, h01, h23, h45, h67);
+                        lo0 = fdot2_h2_f32(rl3, h01, lo0); lo0 = fdot2_h2_f32(rh3, h23, lo0);
+                        hi0 = fdot2_h2_f32(rl3, h45, hi0); hi0 = fdot2_h2_f32(rh3, h67, hi0);
                     }
-                    const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&rl));
-                    const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&rh));
-                    plan.decode_dot_f4(cur, lane, x01, x23, lo0, hi0);
-                    cur = next;
+                }
+                if (tk < tiles_k) {
+                    typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+                    for (; tk < tiles_k; ++tk) {
+                        const uint32_t kb = tk * 16u;
+                        const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm0 + kb);
+                        const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm0 + kb + 8u);
+                        typename Decoder::RawTile next{};
+                        if (tk + 1u < tiles_k) {
+                            tile_ptr += stride_words;
+                            next = plan.load_raw(tile_ptr, lane);
+                        }
+                        __half2 h01, h23, h45, h67;
+                        plan.decode_h2(cur, lane, h01, h23, h45, h67);
+                        lo0 = fdot2_h2_f32(rl, h01, lo0);
+                        lo0 = fdot2_h2_f32(rh, h23, lo0);
+                        hi0 = fdot2_h2_f32(rl, h45, hi0);
+                        hi0 = fdot2_h2_f32(rh, h67, hi0);
+                        cur = next;
+                    }
                 }
             } else {
                 const uint16_t* xm1 = xh_f16 + static_cast<size_t>(s1) * xh_K + r0;
                 const uint16_t* xm2 = xh_f16 + static_cast<size_t>(s2) * xh_K + r0;
                 const uint16_t* xm3 = xh_f16 + static_cast<size_t>(s3) * xh_K + r0;
-                for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
-                    typename Decoder::RawTile next{};
-                    if (tk + 1u < tiles_k) {
-                        tile_ptr += stride_words;
-                        next = plan.load_raw(tile_ptr, lane);
+                uint32_t tk = 0u;
+                if constexpr (kTileWords <= 32u) {
+                    const uint32_t tk_end4 = tiles_k & ~3u;
+                    for (; tk < tk_end4; tk += 4u) {
+                        const typename Decoder::RawTile t0 = plan.load_raw(tile_ptr, lane);
+                        const typename Decoder::RawTile t1 = plan.load_raw(tile_ptr + stride_words, lane);
+                        const typename Decoder::RawTile t2 = plan.load_raw(tile_ptr + stride_words * 2u, lane);
+                        const typename Decoder::RawTile t3 = plan.load_raw(tile_ptr + stride_words * 3u, lane);
+                        tile_ptr += stride_words * 4u;
+                        const typename Decoder::RawTile ts[4] = {t0, t1, t2, t3};
+#pragma unroll
+                        for (uint32_t u = 0u; u < 4u; ++u) {
+                            __half2 h01, h23, h45, h67;
+                            plan.decode_h2(ts[u], lane, h01, h23, h45, h67);
+                            const uint32_t kb = (tk + u) * 16u;
+                            auto acc_slot = [&](const uint16_t* xm, float& rlo, float& rhi) {
+                                const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm + kb);
+                                const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm + kb + 8u);
+                                rlo = fdot2_h2_f32(rl, h01, rlo);
+                                rlo = fdot2_h2_f32(rh, h23, rlo);
+                                rhi = fdot2_h2_f32(rl, h45, rhi);
+                                rhi = fdot2_h2_f32(rh, h67, rhi);
+                            };
+                            acc_slot(xm0, lo0, hi0);
+                            acc_slot(xm1, lo1, hi1);
+                            if (tile_m > 2u) acc_slot(xm2, lo2, hi2);
+                            if (tile_m > 3u) acc_slot(xm3, lo3, hi3);
+                        }
                     }
-                    float d0, d1, d2, d3, e0, e1, e2, e3;
-                    plan.decode_f4(cur, lane, d0, d1, d2, d3, e0, e1, e2, e3);
-                    const uint32_t kb = tk * 16u;
-                    auto acc_slot = [&](const uint16_t* xm, float& rlo, float& rhi) {
-                        const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm + kb);
-                        const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm + kb + 8u);
-                        const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&rl));
-                        const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&rh));
-                        rlo = fmaf(x01.x, d0, rlo);
-                        rlo = fmaf(x01.y, d1, rlo);
-                        rlo = fmaf(x23.x, d2, rlo);
-                        rlo = fmaf(x23.y, d3, rlo);
-                        rhi = fmaf(x01.x, e0, rhi);
-                        rhi = fmaf(x01.y, e1, rhi);
-                        rhi = fmaf(x23.x, e2, rhi);
-                        rhi = fmaf(x23.y, e3, rhi);
-                    };
-                    acc_slot(xm0, lo0, hi0);
-                    acc_slot(xm1, lo1, hi1);
-                    if (tile_m > 2u) acc_slot(xm2, lo2, hi2);
-                    if (tile_m > 3u) acc_slot(xm3, lo3, hi3);
-                    cur = next;
+                }
+                if (tk < tiles_k) {
+                    typename Decoder::RawTile cur = plan.load_raw(tile_ptr, lane);
+                    for (; tk < tiles_k; ++tk) {
+                        typename Decoder::RawTile next{};
+                        if (tk + 1u < tiles_k) {
+                            tile_ptr += stride_words;
+                            next = plan.load_raw(tile_ptr, lane);
+                        }
+                        __half2 h01, h23, h45, h67;
+                        plan.decode_h2(cur, lane, h01, h23, h45, h67);
+                        const uint32_t kb = tk * 16u;
+                        auto acc_slot = [&](const uint16_t* xm, float& rlo, float& rhi) {
+                            const uint32_t rl = *reinterpret_cast<const uint32_t*>(xm + kb);
+                            const uint32_t rh = *reinterpret_cast<const uint32_t*>(xm + kb + 8u);
+                            rlo = fdot2_h2_f32(rl, h01, rlo);
+                            rlo = fdot2_h2_f32(rh, h23, rlo);
+                            rhi = fdot2_h2_f32(rl, h45, rhi);
+                            rhi = fdot2_h2_f32(rh, h67, rhi);
+                        };
+                        acc_slot(xm0, lo0, hi0);
+                        acc_slot(xm1, lo1, hi1);
+                        if (tile_m > 2u) acc_slot(xm2, lo2, hi2);
+                        if (tile_m > 3u) acc_slot(xm3, lo3, hi3);
+                        cur = next;
+                    }
                 }
             }
         }

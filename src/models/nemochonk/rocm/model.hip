@@ -3563,6 +3563,21 @@ void NemoChonkModel::run_forward_chunk(
                 } else {
                     launch_nemochonk_split_4_bf16(d_qkvg, d_q, d_k, d_v, d_gate, T, q_dim_loc, k_dim_loc, v_dim_loc, out_dim_loc, stream);
                 }
+            } else if (T >= 1 && T <= 8 &&
+                       bw.wq.is_exl3() && bw.wk.is_exl3() && bw.wv.is_exl3() && bw.wo_gate.is_exl3() &&
+                       bw.wq.exl3_bits_x2 == bw.wk.exl3_bits_x2 &&
+                       bw.wq.exl3_bits_x2 == bw.wv.exl3_bits_x2 &&
+                       bw.wq.exl3_bits_x2 == bw.wo_gate.exl3_bits_x2 &&
+                       bw.wq.cols == D && bw.wk.cols == D && bw.wv.cols == D && bw.wo_gate.cols == D) {
+                rocm_exl3::Exl3MultiProjItem items[4] = {
+                    {bw.wq.exl3_trellis, bw.wq.exl3_suh, bw.wq.exl3_svh, reinterpret_cast<uint16_t*>(d_q), (uint32_t)bw.wq.rows},
+                    {bw.wk.exl3_trellis, bw.wk.exl3_suh, bw.wk.exl3_svh, reinterpret_cast<uint16_t*>(d_k), (uint32_t)bw.wk.rows},
+                    {bw.wv.exl3_trellis, bw.wv.exl3_suh, bw.wv.exl3_svh, reinterpret_cast<uint16_t*>(d_v), (uint32_t)bw.wv.rows},
+                    {bw.wo_gate.exl3_trellis, bw.wo_gate.exl3_suh, bw.wo_gate.exl3_svh, reinterpret_cast<uint16_t*>(d_gate), (uint32_t)bw.wo_gate.rows},
+                };
+                rocm_exl3::launch_exl3_gemv_multi_bf16(
+                    reinterpret_cast<const uint16_t*>(d_norm), items, 4u,
+                    (uint32_t)T, (uint32_t)D, bw.wq.exl3_bits_x2, stream, false);
             } else {
                 linear_proj(T, d_norm, bw.wq, d_q);
                 linear_proj(T, d_norm, bw.wk, d_k);
@@ -3668,10 +3683,11 @@ void NemoChonkModel::run_forward_chunk(
                 dk_in, dv_in, sl.dsa_kv_cache[(size_t)d_idx], T, start_pos, d_pos_ptr, cfg.head_dim, 0.0f, stream);
 
             float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
+            int causal_sp = (d_pos_ptr == nullptr && d_tree_ancestor_mask_ptr == nullptr) ? start_pos : -1;
             launch_nemochonk_sparse_mqa_attn(
                 dq_in, sl.dsa_kv_cache[(size_t)d_idx], d_topk_indices, d_attn_out,
                 T, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
-                nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT);
+                nullptr, nullptr, d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT, 0, causal_sp);
 
             linear_proj(T, d_attn_out, bw.wo, d_mixer_out);
             prof_stamp(&prof_dsa_attn_ms, prof_tp);

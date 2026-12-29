@@ -964,7 +964,47 @@ __global__ void k_exl3_moe_gemv_fused(const uint16_t* __restrict__ xh_f16,
 }
 
 template <bool APPLY_RELU2>
-__global__ void k_exl3_moe_gemv_fused_mixed(const uint16_t* __restrict__ xh_f16,
+__global__ __launch_bounds__(256) void k_exl3_moe_gemv_fused_mixed_lo(const uint16_t* __restrict__ xh_f16,
+                                                                      const uint8_t* __restrict__ trellis_base,
+                                                                      const uint8_t* __restrict__ exp_bits_x2,
+                                                                      const uint64_t* __restrict__ exp_offsets,
+                                                                      const uint16_t* __restrict__ svh_base,
+                                                                      const int32_t* __restrict__ topk_ids,
+                                                                      float* __restrict__ y_out,
+                                                                      uint32_t slots, uint32_t N, uint32_t K,
+                                                                      uint32_t e_start, uint32_t e_count,
+                                                                      bool n_major, float clamp_scale,
+                                                                      const uint32_t* __restrict__ exp_inter = nullptr,
+                                                                      const uint64_t* __restrict__ exp_inter_offsets = nullptr) {
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t n_blk = blockIdx.x;
+    uint32_t slot = blockIdx.y;
+    if (slot >= slots) return;
+    int32_t e = topk_ids[slot];
+    if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) return;
+    uint32_t le = (uint32_t)e - e_start;
+    const uint32_t N_e = (APPLY_RELU2 && exp_inter) ? exp_inter[le] : N;
+    const uint32_t K_e = (!APPLY_RELU2 && exp_inter) ? exp_inter[le] : K;
+    if (n_blk * 128u >= N_e) return;
+    __shared__ float smem_y[128];
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)exp_offsets[le]);
+    const uint16_t* xm = xh_f16 + (size_t)slot * K;
+    const uint64_t svh_off = (APPLY_RELU2 && exp_inter_offsets) ? exp_inter_offsets[le] : ((uint64_t)le * N);
+    const uint16_t* svh = svh_base + (size_t)svh_off;
+    switch (bx2) {
+        case 2u: moe_gemv_fused_body<2, APPLY_RELU2>(xm, trellis, svh, y_out, smem_y, slot, n_blk, sw, lane, N_e, K_e, n_major, clamp_scale, N); break;
+        case 3u: moe_gemv_fused_body<3, APPLY_RELU2>(xm, trellis, svh, y_out, smem_y, slot, n_blk, sw, lane, N_e, K_e, n_major, clamp_scale, N); break;
+        case 4u: moe_gemv_fused_body<4, APPLY_RELU2>(xm, trellis, svh, y_out, smem_y, slot, n_blk, sw, lane, N_e, K_e, n_major, clamp_scale, N); break;
+        case 5u: moe_gemv_fused_body<5, APPLY_RELU2>(xm, trellis, svh, y_out, smem_y, slot, n_blk, sw, lane, N_e, K_e, n_major, clamp_scale, N); break;
+        case 6u: moe_gemv_fused_body<6, APPLY_RELU2>(xm, trellis, svh, y_out, smem_y, slot, n_blk, sw, lane, N_e, K_e, n_major, clamp_scale, N); break;
+        default: break;
+    }
+}
+
+template <bool APPLY_RELU2>
+__global__ __launch_bounds__(256) void k_exl3_moe_gemv_fused_mixed(const uint16_t* __restrict__ xh_f16,
                                             const uint8_t* __restrict__ trellis_base,
                                             const uint8_t* __restrict__ exp_bits_x2,
                                             const uint64_t* __restrict__ exp_offsets,
@@ -1105,7 +1145,49 @@ __global__ void k_exl3_moe_grouped_active(const uint16_t* __restrict__ xh_f16,
 }
 
 template <bool APPLY_RELU2>
-__global__ void k_exl3_moe_grouped_active_mixed(const uint16_t* __restrict__ xh_f16,
+__global__ __launch_bounds__(256) void k_exl3_moe_grouped_active_mixed_lo(const uint16_t* __restrict__ xh_f16,
+                                                                          const int32_t* __restrict__ active_experts,
+                                                                          const int32_t* __restrict__ active_offsets,
+                                                                          const int32_t* __restrict__ sorted_slots,
+                                                                          const int32_t* __restrict__ num_active,
+                                                                          const uint8_t* __restrict__ trellis_base,
+                                                                          const uint8_t* __restrict__ exp_bits_x2,
+                                                                          const uint64_t* __restrict__ exp_offsets,
+                                                                          const uint16_t* __restrict__ svh_base,
+                                                                          float* __restrict__ y_out,
+                                                                          uint32_t N, uint32_t K,
+                                                                          bool n_major, float clamp_scale,
+                                                                          const uint32_t* __restrict__ exp_inter = nullptr,
+                                                                          const uint64_t* __restrict__ exp_inter_offsets = nullptr) {
+    uint32_t aidx = blockIdx.y;
+    if ((int32_t)aidx >= num_active[0]) return;
+    uint32_t le = (uint32_t)active_experts[aidx];
+    uint32_t start = (uint32_t)active_offsets[aidx];
+    uint32_t end = (uint32_t)active_offsets[aidx + 1u];
+    if (start >= end) return;
+    const uint32_t N_e = (APPLY_RELU2 && exp_inter) ? exp_inter[le] : N;
+    const uint32_t K_e = (!APPLY_RELU2 && exp_inter) ? exp_inter[le] : K;
+    if (blockIdx.x * 128u >= N_e) return;
+
+    __shared__ float smem_y[512];
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)exp_offsets[le]);
+    const uint64_t svh_off = (APPLY_RELU2 && exp_inter_offsets) ? exp_inter_offsets[le] : ((uint64_t)le * N);
+    const uint16_t* svh = svh_base + (size_t)svh_off;
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    switch (bx2) {
+        case 2u: moe_grouped_active_body<2, APPLY_RELU2>(xh_f16, sorted_slots, trellis, svh, y_out, smem_y, start, end - start, blockIdx.x, sw, lane, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 3u: moe_grouped_active_body<3, APPLY_RELU2>(xh_f16, sorted_slots, trellis, svh, y_out, smem_y, start, end - start, blockIdx.x, sw, lane, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 4u: moe_grouped_active_body<4, APPLY_RELU2>(xh_f16, sorted_slots, trellis, svh, y_out, smem_y, start, end - start, blockIdx.x, sw, lane, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 5u: moe_grouped_active_body<5, APPLY_RELU2>(xh_f16, sorted_slots, trellis, svh, y_out, smem_y, start, end - start, blockIdx.x, sw, lane, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 6u: moe_grouped_active_body<6, APPLY_RELU2>(xh_f16, sorted_slots, trellis, svh, y_out, smem_y, start, end - start, blockIdx.x, sw, lane, N_e, K_e, n_major, clamp_scale, N, K); break;
+        default: break;
+    }
+}
+
+template <bool APPLY_RELU2>
+__global__ __launch_bounds__(256) void k_exl3_moe_grouped_active_mixed(const uint16_t* __restrict__ xh_f16,
                                                 const int32_t* __restrict__ active_experts,
                                                 const int32_t* __restrict__ active_offsets,
                                                 const int32_t* __restrict__ sorted_slots,
@@ -1180,7 +1262,44 @@ __global__ void k_exl3_moe_gemv_splitk_part(const uint16_t* __restrict__ xh_f16,
     moe_gemv_splitk_body<BITS_X2>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N, K, split_k, n_major);
 }
 
-__global__ void k_exl3_moe_gemv_splitk_part_mixed(const uint16_t* __restrict__ xh_f16,
+__global__ __launch_bounds__(256) void k_exl3_moe_gemv_splitk_part_mixed_lo(const uint16_t* __restrict__ xh_f16,
+                                                                            const uint8_t* __restrict__ trellis_base,
+                                                                            const uint8_t* __restrict__ exp_bits_x2,
+                                                                            const uint64_t* __restrict__ exp_offsets,
+                                                                            const int32_t* __restrict__ topk_ids,
+                                                                            float* __restrict__ partial_yh,
+                                                                            uint32_t slots, uint32_t N, uint32_t K,
+                                                                            uint32_t split_k, uint32_t e_start, uint32_t e_count,
+                                                                            bool n_major,
+                                                                            const uint32_t* __restrict__ exp_inter = nullptr,
+                                                                            bool inter_is_N = false) {
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t n_blk = blockIdx.x;
+    uint32_t sk = blockIdx.y;
+    uint32_t slot = blockIdx.z;
+    if (slot >= slots || sk >= split_k) return;
+    int32_t e = topk_ids[slot];
+    if (e < (int32_t)e_start || e >= (int32_t)(e_start + e_count)) return;
+    uint32_t le = (uint32_t)e - e_start;
+    const uint32_t N_e = (inter_is_N && exp_inter) ? exp_inter[le] : N;
+    const uint32_t K_e = (!inter_is_N && exp_inter) ? exp_inter[le] : K;
+    if (n_blk * 128u >= N_e) return;
+
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)exp_offsets[le]);
+    const uint16_t* xm = xh_f16 + (size_t)slot * K;
+    switch (bx2) {
+        case 2u: moe_gemv_splitk_body<2>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N_e, K_e, split_k, n_major, N); break;
+        case 3u: moe_gemv_splitk_body<3>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N_e, K_e, split_k, n_major, N); break;
+        case 4u: moe_gemv_splitk_body<4>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N_e, K_e, split_k, n_major, N); break;
+        case 5u: moe_gemv_splitk_body<5>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N_e, K_e, split_k, n_major, N); break;
+        case 6u: moe_gemv_splitk_body<6>(xm, trellis, partial_yh, slot, n_blk, sk, sw, lane, N_e, K_e, split_k, n_major, N); break;
+        default: break;
+    }
+}
+
+__global__ __launch_bounds__(256) void k_exl3_moe_gemv_splitk_part_mixed(const uint16_t* __restrict__ xh_f16,
                                                   const uint8_t* __restrict__ trellis_base,
                                                   const uint8_t* __restrict__ exp_bits_x2,
                                                   const uint64_t* __restrict__ exp_offsets,
@@ -1480,36 +1599,46 @@ __device__ __forceinline__ void moe_wmma_gfx11_body(const uint16_t* __restrict__
         ? (xh_sorted_f16 + (size_t)(m_start + xr) * xh_K + xc)
         : nullptr;
 
-    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
-        uint32_t buf = tk & 1u;
-        if (tid < 64u) {
-            uint4 xv = x_row_ptr
-                ? *reinterpret_cast<const uint4*>(x_row_ptr + (size_t)tk * 16u)
-                : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = xv;
-        }
-        size_t tidx = n_major
-            ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
-            : ((size_t)tk * tiles_n + tn);
-        __half2 h01, h23, h45, h67;
-        auto raw_tile = plan.load_raw(trellis + tidx * tile_words, lane);
-        plan.decode_h2(raw_tile, lane, h01, h23, h45, h67);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
-        __syncthreads();
+    if (tiles_k > 0u) {
+        size_t tidx0 = n_major
+            ? ((size_t)n_blk * tiles_k * 8u + sw)
+            : (size_t)tn;
+        const size_t stride_t = n_major ? 8u : (size_t)tiles_n;
+        auto raw_cur = plan.load_raw(trellis + tidx0 * tile_words, lane);
+        for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+            uint32_t buf = tk & 1u;
+            if (tid < 64u) {
+                uint4 xv = x_row_ptr
+                    ? *reinterpret_cast<const uint4*>(x_row_ptr + (size_t)tk * 16u)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = xv;
+            }
+            __half2 h01, h23, h45, h67;
+            plan.decode_h2(raw_cur, lane, h01, h23, h45, h67);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
+            __syncthreads();
 
-        struct Exl3Row16 { uint4 lo, hi; };
-        const uint4* w_ptr = reinterpret_cast<const uint4*>(&smem.k.s_w[buf][sw][ml][0]);
-        const uint4* x0_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][ml][0]);
-        exl3_f16x16_t b_frag = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{w_ptr[0], w_ptr[1]});
-        exl3_f16x16_t a0 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x0_ptr[0], x0_ptr[1]});
-        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_frag, acc0);
-        if (m_len > 16u) {
-            const uint4* x1_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][16u + ml][0]);
-            exl3_f16x16_t a1 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x1_ptr[0], x1_ptr[1]});
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_frag, acc1);
+            typename Exl3TrellisDecoder<BITS_X2>::RawTile raw_next{};
+            if (tk + 1u < tiles_k) {
+                tidx0 += stride_t;
+                raw_next = plan.load_raw(trellis + tidx0 * tile_words, lane);
+            }
+
+            struct Exl3Row16 { uint4 lo, hi; };
+            const uint4* w_ptr = reinterpret_cast<const uint4*>(&smem.k.s_w[buf][sw][ml][0]);
+            const uint4* x0_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][ml][0]);
+            exl3_f16x16_t b_frag = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{w_ptr[0], w_ptr[1]});
+            exl3_f16x16_t a0 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x0_ptr[0], x0_ptr[1]});
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_frag, acc0);
+            if (m_len > 16u) {
+                const uint4* x1_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][16u + ml][0]);
+                exl3_f16x16_t a1 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x1_ptr[0], x1_ptr[1]});
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_frag, acc1);
+            }
+            raw_cur = raw_next;
         }
     }
     __syncthreads();
@@ -1596,6 +1725,48 @@ __global__ __launch_bounds__(256) void k_exl3_moe_wmma_gfx11(const uint16_t* __r
 }
 
 template <int MODE>
+__global__ __launch_bounds__(256) void k_exl3_moe_wmma_gfx11_mixed_lo(const uint16_t* __restrict__ xh_sorted_f16,
+                                                                      const int32_t* __restrict__ tile_expert,
+                                                                      const int32_t* __restrict__ tile_start,
+                                                                      const int32_t* __restrict__ tile_count,
+                                                                      const int32_t* __restrict__ sorted_slots,
+                                                                      const int32_t* __restrict__ tile_meta,
+                                                                      const float* __restrict__ topk_w,
+                                                                      const uint8_t* __restrict__ trellis_base,
+                                                                      const uint8_t* __restrict__ exp_bits_x2,
+                                                                      const uint64_t* __restrict__ exp_offsets,
+                                                                      const uint16_t* __restrict__ svh_base,
+                                                                      float* __restrict__ y_out,
+                                                                      uint32_t top_k, uint32_t N, uint32_t K,
+                                                                      bool n_major, float clamp_scale,
+                                                                      const uint32_t* __restrict__ exp_inter = nullptr,
+                                                                      const uint64_t* __restrict__ exp_inter_offsets = nullptr) {
+    __shared__ Exl3WmmaSmem smem;
+    uint32_t tile_idx = blockIdx.y;
+    if ((int32_t)tile_idx >= tile_meta[0]) return;
+    uint32_t le = (uint32_t)tile_expert[tile_idx];
+    uint32_t m_start = (uint32_t)tile_start[tile_idx];
+    uint32_t m_len = (uint32_t)tile_count[tile_idx];
+    const uint32_t N_e = (MODE == 0 && exp_inter) ? exp_inter[le] : N;
+    const uint32_t K_e = (MODE != 0 && exp_inter) ? exp_inter[le] : K;
+    if (blockIdx.x * 128u >= N_e) return;
+    uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)exp_offsets[le]);
+    const uint64_t svh_off = (MODE == 0 && exp_inter_offsets) ? exp_inter_offsets[le] : ((uint64_t)le * N);
+    const uint16_t* svh = svh_base + (size_t)svh_off;
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    switch (bx2) {
+        case 2u: moe_wmma_gfx11_body<2, MODE>(xh_sorted_f16, sorted_slots, topk_w, trellis, svh, y_out, smem, m_start, m_len, blockIdx.x, sw, lane, top_k, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 3u: moe_wmma_gfx11_body<3, MODE>(xh_sorted_f16, sorted_slots, topk_w, trellis, svh, y_out, smem, m_start, m_len, blockIdx.x, sw, lane, top_k, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 4u: moe_wmma_gfx11_body<4, MODE>(xh_sorted_f16, sorted_slots, topk_w, trellis, svh, y_out, smem, m_start, m_len, blockIdx.x, sw, lane, top_k, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 5u: moe_wmma_gfx11_body<5, MODE>(xh_sorted_f16, sorted_slots, topk_w, trellis, svh, y_out, smem, m_start, m_len, blockIdx.x, sw, lane, top_k, N_e, K_e, n_major, clamp_scale, N, K); break;
+        case 6u: moe_wmma_gfx11_body<6, MODE>(xh_sorted_f16, sorted_slots, topk_w, trellis, svh, y_out, smem, m_start, m_len, blockIdx.x, sw, lane, top_k, N_e, K_e, n_major, clamp_scale, N, K); break;
+        default: break;
+    }
+}
+
+template <int MODE>
 __global__ __launch_bounds__(256) void k_exl3_moe_wmma_gfx11_mixed(const uint16_t* __restrict__ xh_sorted_f16,
                                                                    const int32_t* __restrict__ tile_expert,
                                                                    const int32_t* __restrict__ tile_start,
@@ -1647,6 +1818,165 @@ __global__ __launch_bounds__(256) void k_exl3_moe_wmma_gfx11_mixed(const uint16_
     }
 }
 
+union alignas(32) Exl3WmmaSmem64 {
+    struct {
+        uint16_t s_x[2][64][24];
+        uint16_t s_w[2][8][16][24];
+    } k;
+    float y[64][128];
+};
+
+template <int BITS_X2, bool TO_BF16, bool BETA_ADD>
+__global__ __launch_bounds__(256) void k_exl3_dense_wmma64_gfx11(const uint16_t* __restrict__ xh_f16,
+                                                                 const uint32_t* __restrict__ trellis,
+                                                                 const uint16_t* __restrict__ svh,
+                                                                 void* __restrict__ y_raw,
+                                                                 uint32_t M, uint32_t N, uint32_t K,
+                                                                 bool n_major) {
+#if EXL3_IS_GFX11_RDNA3
+    __shared__ Exl3WmmaSmem64 smem;
+    uint32_t n_blk = blockIdx.x;
+    uint32_t m_start = blockIdx.y * 64u;
+    if (m_start >= M) return;
+    uint32_t m_len = M - m_start;
+    if (m_len > 64u) m_len = 64u;
+
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = n_blk * 8u + sw;
+    uint32_t tiles_k = K >> 4;
+    uint32_t tiles_n = N >> 4;
+    constexpr size_t tile_words = (size_t)BITS_X2 * 4u;
+    uint32_t r0 = (lane & 3u) * 2u;
+    uint32_t c0 = lane >> 2;
+    uint32_t ml = lane & 15u;
+    uint32_t half = lane >> 4;
+    typename Exl3TrellisDecoder<BITS_X2>::Plan plan(lane);
+
+    exl3_f32x8_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    exl3_f32x8_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    exl3_f32x8_t acc2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    exl3_f32x8_t acc3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    uint32_t tid = threadIdx.x;
+    uint32_t xr = tid >> 1;
+    uint32_t xc = (tid & 1u) << 3;
+    const uint16_t* x_row_ptr = (tid < 128u && xr < m_len)
+        ? (xh_f16 + (size_t)(m_start + xr) * K + xc)
+        : nullptr;
+
+    if (tiles_k > 0u) {
+        size_t tidx0 = n_major ? ((size_t)n_blk * tiles_k * 8u + sw) : (size_t)tn;
+        const size_t stride_t = n_major ? 8u : (size_t)tiles_n;
+        auto raw_cur = plan.load_raw(trellis + tidx0 * tile_words, lane);
+        for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+            uint32_t buf = tk & 1u;
+            if (tid < 128u) {
+                uint4 xv = x_row_ptr
+                    ? *reinterpret_cast<const uint4*>(x_row_ptr + (size_t)tk * 16u)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = xv;
+            }
+            __half2 h01, h23, h45, h67;
+            plan.decode_h2(raw_cur, lane, h01, h23, h45, h67);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
+            __syncthreads();
+
+            typename Exl3TrellisDecoder<BITS_X2>::RawTile raw_next{};
+            if (tk + 1u < tiles_k) {
+                tidx0 += stride_t;
+                raw_next = plan.load_raw(trellis + tidx0 * tile_words, lane);
+            }
+
+            struct Exl3Row16 { uint4 lo, hi; };
+            const uint4* w_ptr = reinterpret_cast<const uint4*>(&smem.k.s_w[buf][sw][ml][0]);
+            exl3_f16x16_t b_frag = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{w_ptr[0], w_ptr[1]});
+            const uint4* x0_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][ml][0]);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x0_ptr[0], x0_ptr[1]}), b_frag, acc0);
+            if (m_len > 16u) {
+                const uint4* x1_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][16u + ml][0]);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x1_ptr[0], x1_ptr[1]}), b_frag, acc1);
+            }
+            if (m_len > 32u) {
+                const uint4* x2_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][32u + ml][0]);
+                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x2_ptr[0], x2_ptr[1]}), b_frag, acc2);
+            }
+            if (m_len > 48u) {
+                const uint4* x3_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][48u + ml][0]);
+                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x3_ptr[0], x3_ptr[1]}), b_frag, acc3);
+            }
+            raw_cur = raw_next;
+        }
+    }
+    __syncthreads();
+
+    const float* p0 = reinterpret_cast<const float*>(&acc0);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t m = (uint32_t)(2 * j) + half;
+        if (m < m_len) smem.y[m][sw * 16u + ml] = p0[j];
+    }
+    if (m_len > 16u) {
+        const float* p1 = reinterpret_cast<const float*>(&acc1);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t m = 16u + (uint32_t)(2 * j) + half;
+            if (m < m_len) smem.y[m][sw * 16u + ml] = p1[j];
+        }
+    }
+    if (m_len > 32u) {
+        const float* p2 = reinterpret_cast<const float*>(&acc2);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t m = 32u + (uint32_t)(2 * j) + half;
+            if (m < m_len) smem.y[m][sw * 16u + ml] = p2[j];
+        }
+    }
+    if (m_len > 48u) {
+        const float* p3 = reinterpret_cast<const float*>(&acc3);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t m = 48u + (uint32_t)(2 * j) + half;
+            if (m < m_len) smem.y[m][sw * 16u + ml] = p3[j];
+        }
+    }
+    __syncthreads();
+
+    uint32_t n0 = n_blk * 128u + lane * 4u;
+    float4 sv = load_h4_as_f4(svh + n0);
+    for (uint32_t m = sw; m < m_len; m += 8u) {
+        float v0 = smem.y[m][lane * 4u + 0u];
+        float v1 = smem.y[m][lane * 4u + 1u];
+        float v2 = smem.y[m][lane * 4u + 2u];
+        float v3 = smem.y[m][lane * 4u + 3u];
+        subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+        float o0 = v0 * sv.x, o1 = v1 * sv.y, o2 = v2 * sv.z, o3 = v3 * sv.w;
+        uint32_t row = m_start + m;
+        if constexpr (TO_BF16) {
+            uint16_t* dst = reinterpret_cast<uint16_t*>(y_raw) + (size_t)row * N + n0;
+            if constexpr (BETA_ADD) {
+                float4 prev = load_bf16_4_as_f4(dst);
+                o0 += prev.x; o1 += prev.y; o2 += prev.z; o3 += prev.w;
+            }
+            store_f4_as_bf16_4(dst, o0, o1, o2, o3);
+        } else {
+            float* dst = reinterpret_cast<float*>(y_raw) + (size_t)row * N + n0;
+            if constexpr (BETA_ADD) {
+                float4 prev = *reinterpret_cast<const float4*>(dst);
+                o0 += prev.x; o1 += prev.y; o2 += prev.z; o3 += prev.w;
+            }
+            *reinterpret_cast<float4*>(dst) = make_float4(o0, o1, o2, o3);
+        }
+    }
+#else
+    (void)xh_f16; (void)trellis; (void)svh; (void)y_raw;
+    (void)M; (void)N; (void)K; (void)n_major;
+#endif
+}
+
 template <int BITS_X2, bool TO_BF16, bool BETA_ADD>
 __global__ __launch_bounds__(256) void k_exl3_dense_wmma_gfx11(const uint16_t* __restrict__ xh_f16,
                                                                const uint32_t* __restrict__ trellis,
@@ -1684,36 +2014,46 @@ __global__ __launch_bounds__(256) void k_exl3_dense_wmma_gfx11(const uint16_t* _
         ? (xh_f16 + (size_t)(m_start + xr) * K + xc)
         : nullptr;
 
-    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
-        uint32_t buf = tk & 1u;
-        if (tid < 64u) {
-            uint4 xv = x_row_ptr
-                ? *reinterpret_cast<const uint4*>(x_row_ptr + (size_t)tk * 16u)
-                : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = xv;
-        }
-        size_t tidx = n_major
-            ? (((size_t)n_blk * tiles_k + tk) * 8u + sw)
-            : ((size_t)tk * tiles_n + tn);
-        __half2 h01, h23, h45, h67;
-        auto raw_tile = plan.load_raw(trellis + tidx * tile_words, lane);
-        plan.decode_h2(raw_tile, lane, h01, h23, h45, h67);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
-        *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
-        __syncthreads();
+    if (tiles_k > 0u) {
+        size_t tidx0 = n_major
+            ? ((size_t)n_blk * tiles_k * 8u + sw)
+            : (size_t)tn;
+        const size_t stride_t = n_major ? 8u : (size_t)tiles_n;
+        auto raw_cur = plan.load_raw(trellis + tidx0 * tile_words, lane);
+        for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+            uint32_t buf = tk & 1u;
+            if (tid < 64u) {
+                uint4 xv = x_row_ptr
+                    ? *reinterpret_cast<const uint4*>(x_row_ptr + (size_t)tk * 16u)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smem.k.s_x[buf][xr][xc]) = xv;
+            }
+            __half2 h01, h23, h45, h67;
+            plan.decode_h2(raw_cur, lane, h01, h23, h45, h67);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
+            *reinterpret_cast<uint32_t*>(&smem.k.s_w[buf][sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
+            __syncthreads();
 
-        struct Exl3Row16 { uint4 lo, hi; };
-        const uint4* w_ptr = reinterpret_cast<const uint4*>(&smem.k.s_w[buf][sw][ml][0]);
-        const uint4* x0_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][ml][0]);
-        exl3_f16x16_t b_frag = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{w_ptr[0], w_ptr[1]});
-        exl3_f16x16_t a0 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x0_ptr[0], x0_ptr[1]});
-        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_frag, acc0);
-        if (m_len > 16u) {
-            const uint4* x1_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][16u + ml][0]);
-            exl3_f16x16_t a1 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x1_ptr[0], x1_ptr[1]});
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_frag, acc1);
+            typename Exl3TrellisDecoder<BITS_X2>::RawTile raw_next{};
+            if (tk + 1u < tiles_k) {
+                tidx0 += stride_t;
+                raw_next = plan.load_raw(trellis + tidx0 * tile_words, lane);
+            }
+
+            struct Exl3Row16 { uint4 lo, hi; };
+            const uint4* w_ptr = reinterpret_cast<const uint4*>(&smem.k.s_w[buf][sw][ml][0]);
+            const uint4* x0_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][ml][0]);
+            exl3_f16x16_t b_frag = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{w_ptr[0], w_ptr[1]});
+            exl3_f16x16_t a0 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x0_ptr[0], x0_ptr[1]});
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b_frag, acc0);
+            if (m_len > 16u) {
+                const uint4* x1_ptr = reinterpret_cast<const uint4*>(&smem.k.s_x[buf][16u + ml][0]);
+                exl3_f16x16_t a1 = __builtin_bit_cast(exl3_f16x16_t, Exl3Row16{x1_ptr[0], x1_ptr[1]});
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b_frag, acc1);
+            }
+            raw_cur = raw_next;
         }
     }
     __syncthreads();
@@ -1768,6 +2108,151 @@ __global__ __launch_bounds__(256) void k_exl3_dense_wmma_gfx11(const uint16_t* _
     (void)xh_f16; (void)trellis; (void)svh; (void)y_raw;
     (void)M; (void)N; (void)K; (void)n_major;
 #endif
+}
+
+struct Exl3MultiProjArgs {
+    const uint8_t* trellis[4];
+    const uint16_t* suh[4];
+    const uint16_t* svh[4];
+    uint16_t* y_bf16[4];
+    uint32_t N[4];
+    uint32_t blk_end[4];
+};
+
+template <int COUNT>
+__global__ __launch_bounds__(256) void k_hadamard128_pre_multi_bf16_to_f16(
+    const uint16_t* __restrict__ x_bf16,
+    Exl3MultiProjArgs args,
+    uint16_t* __restrict__ xh_f16,
+    uint32_t M, uint32_t K) {
+    uint32_t sw = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t m = blockIdx.x * (blockDim.x >> 5) + sw;
+    uint32_t blk = blockIdx.y;
+    uint32_t k0 = blk * 128u + lane * 4u;
+    if (m >= M || k0 >= K) return;
+    float4 xv = load_bf16_4_as_f4(x_bf16 + (size_t)m * K + k0);
+    #pragma unroll
+    for (int p = 0; p < COUNT; ++p) {
+        float4 sv = load_h4_as_f4(args.suh[p] + k0);
+        float v0 = xv.x * sv.x, v1 = xv.y * sv.y, v2 = xv.z * sv.z, v3 = xv.w * sv.w;
+        subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+        store_f4_as_h4(xh_f16 + ((size_t)p * M + m) * K + k0, v0, v1, v2, v3);
+    }
+}
+
+template <int BITS_X2, int COUNT>
+__global__ __launch_bounds__(256) void k_exl3_gemv_multi_rot128_m1(
+    const uint16_t* __restrict__ xh_f16,
+    Exl3MultiProjArgs args,
+    uint32_t K, bool n_major) {
+    uint32_t gblk = blockIdx.x;
+    uint32_t p = 0u;
+    uint32_t n_blk = gblk;
+    if constexpr (COUNT >= 2) {
+        if (gblk >= args.blk_end[0]) {
+            p = 1u; n_blk = gblk - args.blk_end[0];
+            if constexpr (COUNT >= 3) {
+                if (gblk >= args.blk_end[1]) {
+                    p = 2u; n_blk = gblk - args.blk_end[1];
+                    if constexpr (COUNT >= 4) {
+                        if (gblk >= args.blk_end[2]) {
+                            p = 3u; n_blk = gblk - args.blk_end[2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t N = args.N[p];
+    const uint32_t sw = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4;
+    const uint32_t tiles_n = N >> 4;
+    const uint32_t c0 = lane >> 2;
+    const uint32_t* t32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint16_t* xm = xh_f16 + (size_t)p * K;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    rocm_quant::tile16_f16_dot_range_wave32<Exl3TrellisDecoder<BITS_X2>>(
+        xm, t32, n_blk, sw, tn, tiles_n, tiles_k, 0u, tiles_k, lane, n_major, acc0, acc1);
+    __shared__ float smem_y[128];
+    if ((lane & 3u) == 0u) {
+        smem_y[sw * 16u + c0] = acc0;
+        smem_y[sw * 16u + c0 + 8u] = acc1;
+    }
+    __syncthreads();
+    if (sw == 0u) {
+        const uint32_t n0 = n_blk * 128u + lane * 4u;
+        if (n0 < N) {
+            float v0 = smem_y[lane * 4u + 0u];
+            float v1 = smem_y[lane * 4u + 1u];
+            float v2 = smem_y[lane * 4u + 2u];
+            float v3 = smem_y[lane * 4u + 3u];
+            subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+            const float4 sv = load_h4_as_f4(args.svh[p] + n0);
+            store_f4_as_bf16_4(args.y_bf16[p] + n0, v0 * sv.x, v1 * sv.y, v2 * sv.z, v3 * sv.w);
+        }
+    }
+}
+
+template <int BITS_X2, int MAX_M, int COUNT>
+__global__ __launch_bounds__(256) void k_exl3_gemv_multi_m_rot128(
+    const uint16_t* __restrict__ xh_f16,
+    Exl3MultiProjArgs args,
+    uint32_t M, uint32_t K, bool n_major) {
+    uint32_t gblk = blockIdx.x;
+    uint32_t p = 0u;
+    uint32_t n_blk = gblk;
+    if constexpr (COUNT >= 2) {
+        if (gblk >= args.blk_end[0]) {
+            p = 1u; n_blk = gblk - args.blk_end[0];
+            if constexpr (COUNT >= 3) {
+                if (gblk >= args.blk_end[1]) {
+                    p = 2u; n_blk = gblk - args.blk_end[1];
+                    if constexpr (COUNT >= 4) {
+                        if (gblk >= args.blk_end[2]) {
+                            p = 3u; n_blk = gblk - args.blk_end[2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t N = args.N[p];
+    const uint32_t sw = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tn = n_blk * 8u + sw;
+    const uint32_t tiles_k = K >> 4;
+    const uint32_t tiles_n = N >> 4;
+    const uint32_t c0 = lane >> 2;
+    const uint32_t* t32 = reinterpret_cast<const uint32_t*>(args.trellis[p]);
+    const uint16_t* xm = xh_f16 + (size_t)p * M * K;
+    float a0[MAX_M];
+    float a1[MAX_M];
+    rocm_quant::tile16_f16_dot_range_m_wave32<Exl3TrellisDecoder<BITS_X2>, MAX_M>(
+        xm, t32, M, K, n_blk, sw, tn, tiles_n, tiles_k, 0u, tiles_k, lane, n_major, a0, a1);
+    __shared__ float smem_y[MAX_M][128];
+    #pragma unroll
+    for (int i = 0; i < MAX_M; ++i) {
+        if (static_cast<uint32_t>(i) < M && (lane & 3u) == 0u) {
+            smem_y[i][sw * 16u + c0] = a0[i];
+            smem_y[i][sw * 16u + c0 + 8u] = a1[i];
+        }
+    }
+    __syncthreads();
+    if (sw < M) {
+        const uint32_t n0 = n_blk * 128u + lane * 4u;
+        if (n0 < N) {
+            float v0 = smem_y[sw][lane * 4u + 0u];
+            float v1 = smem_y[sw][lane * 4u + 1u];
+            float v2 = smem_y[sw][lane * 4u + 2u];
+            float v3 = smem_y[sw][lane * 4u + 3u];
+            subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane);
+            const float4 sv = load_h4_as_f4(args.svh[p] + n0);
+            store_f4_as_bf16_4(args.y_bf16[p] + (size_t)sw * N + n0, v0 * sv.x, v1 * sv.y, v2 * sv.z, v3 * sv.w);
+        }
+    }
 }
 
 }
@@ -1864,8 +2349,21 @@ void launch_exl3_prefill_dense_f16_to_f32(const uint16_t* xh_f16, const uint8_t*
     int dev = 0;
     auto& sc = get_scratch(&dev);
     if (sc.is_gfx11_wmma(dev) && (N & 127u) == 0u && (K & 127u) == 0u) {
-        dim3 grid(N >> 7, (M + 31u) >> 5);
         const uint32_t* t32 = reinterpret_cast<const uint32_t*>(trellis);
+        if (M >= 64u) {
+            dim3 grid(N >> 7, (M + 63u) >> 6);
+            dispatch_bits_x2(bits_x2, [&]<int BX2>() {
+                if (beta_add) {
+                    k_exl3_dense_wmma64_gfx11<BX2, false, true><<<grid, 256u, 0, stream>>>(
+                        xh_f16, t32, svh_f16, y, M, N, K, n_major);
+                } else {
+                    k_exl3_dense_wmma64_gfx11<BX2, false, false><<<grid, 256u, 0, stream>>>(
+                        xh_f16, t32, svh_f16, y, M, N, K, n_major);
+                }
+            });
+            return;
+        }
+        dim3 grid(N >> 7, (M + 31u) >> 5);
         dispatch_bits_x2(bits_x2, [&]<int BX2>() {
             if (beta_add) {
                 k_exl3_dense_wmma_gfx11<BX2, false, true><<<grid, 256u, 0, stream>>>(
@@ -1909,8 +2407,21 @@ void launch_exl3_prefill_dense_f16_to_bf16(const uint16_t* xh_f16, const uint8_t
     int dev = 0;
     auto& sc = get_scratch(&dev);
     if (sc.is_gfx11_wmma(dev) && (N & 127u) == 0u && (K & 127u) == 0u) {
-        dim3 grid(N >> 7, (M + 31u) >> 5);
         const uint32_t* t32 = reinterpret_cast<const uint32_t*>(trellis);
+        if (M >= 64u) {
+            dim3 grid(N >> 7, (M + 63u) >> 6);
+            dispatch_bits_x2(bits_x2, [&]<int BX2>() {
+                if (beta_add) {
+                    k_exl3_dense_wmma64_gfx11<BX2, true, true><<<grid, 256u, 0, stream>>>(
+                        xh_f16, t32, svh_f16, y_bf16, M, N, K, n_major);
+                } else {
+                    k_exl3_dense_wmma64_gfx11<BX2, true, false><<<grid, 256u, 0, stream>>>(
+                        xh_f16, t32, svh_f16, y_bf16, M, N, K, n_major);
+                }
+            });
+            return;
+        }
+        dim3 grid(N >> 7, (M + 31u) >> 5);
         dispatch_bits_x2(bits_x2, [&]<int BX2>() {
             if (beta_add) {
                 k_exl3_dense_wmma_gfx11<BX2, true, true><<<grid, 256u, 0, stream>>>(
@@ -2051,6 +2562,71 @@ void launch_exl3_gemv_from_xh_f16_to_bf16(const uint16_t* xh_f16, const uint8_t*
                                           uint32_t M, uint32_t N, uint32_t K, uint32_t bits_x2,
                                           float clamp_scale, hipStream_t stream, bool n_major) {
     exl3_gemv_from_xh_f16_impl<true>(xh_f16, trellis, svh_f16, y_bf16, M, N, K, bits_x2, clamp_scale, stream, n_major, false);
+}
+
+void launch_exl3_gemv_multi_bf16(const uint16_t* x_bf16,
+                                 const Exl3MultiProjItem* items, uint32_t count,
+                                 uint32_t M, uint32_t K, uint32_t bits_x2,
+                                 hipStream_t stream, bool n_major) {
+    if (M == 0u || K == 0u || count == 0u || count > 4u) return;
+    int dev = 0;
+    auto& sc = get_scratch(&dev);
+    uint32_t cu_count = sc.get_cu_count(dev);
+    Exl3MultiProjArgs args{};
+    uint32_t total_blks = 0u;
+    bool all_aligned = ((K & 127u) == 0u);
+    for (uint32_t p = 0u; p < count; ++p) {
+        args.trellis[p] = items[p].trellis;
+        args.suh[p] = items[p].suh_f16;
+        args.svh[p] = items[p].svh_f16;
+        args.y_bf16[p] = items[p].y_bf16;
+        args.N[p] = items[p].N;
+        if ((items[p].N & 127u) != 0u) all_aligned = false;
+        total_blks += (items[p].N + 127u) >> 7;
+        args.blk_end[p] = total_blks;
+    }
+    if (!all_aligned || M > 8u || total_blks < cu_count * 4u) {
+        uint16_t* xh = sc.ensure_xh_f16((size_t)M * K);
+        for (uint32_t p = 0u; p < count; ++p) {
+            launch_hadamard128_pre_bf16_to_f16(x_bf16, items[p].suh_f16, xh, M, K, stream);
+            launch_exl3_gemv_from_xh_f16_to_bf16(
+                xh, items[p].trellis, items[p].svh_f16, items[p].y_bf16,
+                M, items[p].N, K, bits_x2, 0.0f, stream, n_major);
+        }
+        return;
+    }
+    uint16_t* xh_multi = sc.ensure_xh_f16((size_t)count * M * K);
+    uint32_t sw = std::min<uint32_t>(8u, M);
+    dim3 pgrid((M + sw - 1u) / sw, K >> 7);
+    if (count == 2u) k_hadamard128_pre_multi_bf16_to_f16<2><<<pgrid, sw * 32u, 0, stream>>>(x_bf16, args, xh_multi, M, K);
+    else if (count == 3u) k_hadamard128_pre_multi_bf16_to_f16<3><<<pgrid, sw * 32u, 0, stream>>>(x_bf16, args, xh_multi, M, K);
+    else if (count == 4u) k_hadamard128_pre_multi_bf16_to_f16<4><<<pgrid, sw * 32u, 0, stream>>>(x_bf16, args, xh_multi, M, K);
+    else {
+        launch_hadamard128_pre_bf16_to_f16(x_bf16, items[0].suh_f16, xh_multi, M, K, stream);
+    }
+    dispatch_bits_x2(bits_x2, [&]<int BX2>() {
+        if (M == 1u) {
+            if (count == 4u) k_exl3_gemv_multi_rot128_m1<BX2, 4><<<total_blks, 256u, 0, stream>>>(xh_multi, args, K, n_major);
+            else if (count == 3u) k_exl3_gemv_multi_rot128_m1<BX2, 3><<<total_blks, 256u, 0, stream>>>(xh_multi, args, K, n_major);
+            else if (count == 2u) k_exl3_gemv_multi_rot128_m1<BX2, 2><<<total_blks, 256u, 0, stream>>>(xh_multi, args, K, n_major);
+            else k_exl3_gemv_multi_rot128_m1<BX2, 1><<<total_blks, 256u, 0, stream>>>(xh_multi, args, K, n_major);
+        } else if (M <= 2u) {
+            if (count == 4u) k_exl3_gemv_multi_m_rot128<BX2, 2, 4><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 3u) k_exl3_gemv_multi_m_rot128<BX2, 2, 3><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 2u) k_exl3_gemv_multi_m_rot128<BX2, 2, 2><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else k_exl3_gemv_multi_m_rot128<BX2, 2, 1><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+        } else if (M <= 4u) {
+            if (count == 4u) k_exl3_gemv_multi_m_rot128<BX2, 4, 4><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 3u) k_exl3_gemv_multi_m_rot128<BX2, 4, 3><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 2u) k_exl3_gemv_multi_m_rot128<BX2, 4, 2><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else k_exl3_gemv_multi_m_rot128<BX2, 4, 1><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+        } else {
+            if (count == 4u) k_exl3_gemv_multi_m_rot128<BX2, 8, 4><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 3u) k_exl3_gemv_multi_m_rot128<BX2, 8, 3><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else if (count == 2u) k_exl3_gemv_multi_m_rot128<BX2, 8, 2><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+            else k_exl3_gemv_multi_m_rot128<BX2, 8, 1><<<total_blks, 256u, 0, stream>>>(xh_multi, args, M, K, n_major);
+        }
+    });
 }
 
 void launch_exl3_gemv(const float* x, const uint8_t* trellis,
@@ -2301,6 +2877,14 @@ void launch_exl3_moe_gate_up_swiglu(const float* x,
     launch_exl3_swiglu(gt, ut, out_act, slots * N, clamp, stream);
 }
 
+static inline bool exl3_mixed_bits_all_le6(const uint8_t* h_exp_bits_x2, uint32_t e_count) {
+    if (!h_exp_bits_x2 || e_count == 0u) return false;
+    for (uint32_t i = 0u; i < e_count; ++i) {
+        if (h_exp_bits_x2[i] > 6u) return false;
+    }
+    return true;
+}
+
 void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* down_trellis, const uint16_t* down_suh, const uint16_t* down_svh,
                                 uint32_t down_bits_x2, uint32_t down_stride_bytes,
@@ -2321,6 +2905,7 @@ void launch_exl3_moe_down_accum(const float* act,
     uint32_t cu_count = sc.get_cu_count(dev);
     const bool var_inter = (d_exp_inter != nullptr && d_exp_inter_offsets != nullptr);
     const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr) || var_inter;
+    const bool mixed_lo = mixed && exl3_mixed_bits_all_le6(h_exp_bits_x2, e_count);
 
     if (exl3_rocm_moe_use_gfx11_wmma(sc.is_gfx11_wmma(dev), T, N, K, e_count)) {
         if (overwrite) {
@@ -2349,7 +2934,14 @@ void launch_exl3_moe_down_accum(const float* act,
             act, down_suh, sc.moe_sorted_slots, sc.moe_sorted_experts, sc.moe_tile_meta, xh_sorted, K,
             d_exp_inter, d_exp_inter_offsets);
         dim3 wgrid(N >> 7, max_tiles);
-        if (mixed) {
+        if (mixed_lo) {
+            k_exl3_moe_wmma_gfx11_mixed_lo<1><<<wgrid, 256u, 0, stream>>>(
+                xh_sorted, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
+                sc.moe_sorted_slots, sc.moe_tile_meta, topk_w,
+                down_trellis, d_exp_bits_x2, d_exp_offsets, down_svh,
+                out_hidden, top_k, N, K, n_major, 0.0f,
+                d_exp_inter, d_exp_inter_offsets);
+        } else if (mixed) {
             k_exl3_moe_wmma_gfx11_mixed<1><<<wgrid, 256u, 0, stream>>>(
                 xh_sorted, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
                 sc.moe_sorted_slots, sc.moe_tile_meta, topk_w,
@@ -2470,7 +3062,12 @@ void launch_exl3_moe_down_accum(const float* act,
         sc.last_compact_kind = 0u;
         uint32_t max_active = std::min<uint32_t>(slots, e_count);
         dim3 ggrid(n_blks, max_active);
-        if (mixed) {
+        if (mixed_lo) {
+            k_exl3_moe_grouped_active_mixed_lo<false><<<ggrid, 256u, 0, stream>>>(
+                xh_f16, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
+                down_trellis, d_exp_bits_x2, d_exp_offsets, down_svh, slot_y, N, K, n_major, 0.0f,
+                d_exp_inter, d_exp_inter_offsets);
+        } else if (mixed) {
             k_exl3_moe_grouped_active_mixed<false><<<ggrid, 256u, 0, stream>>>(
                 xh_f16, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
                 down_trellis, d_exp_bits_x2, d_exp_offsets, down_svh, slot_y, N, K, n_major, 0.0f,
@@ -2486,7 +3083,12 @@ void launch_exl3_moe_down_accum(const float* act,
         uint32_t split_k = choose_split_k(n_blks * slots, K >> 4, cu_count);
         if (split_k <= 1u) {
             dim3 fgrid(n_blks, slots);
-            if (mixed) {
+            if (mixed_lo) {
+                k_exl3_moe_gemv_fused_mixed_lo<false><<<fgrid, 256u, 0, stream>>>(
+                    xh_f16, down_trellis, d_exp_bits_x2, d_exp_offsets, down_svh, topk_ids,
+                    slot_y, slots, N, K, e_start, e_count, n_major, 0.0f,
+                    d_exp_inter, d_exp_inter_offsets);
+            } else if (mixed) {
                 k_exl3_moe_gemv_fused_mixed<false><<<fgrid, 256u, 0, stream>>>(
                     xh_f16, down_trellis, d_exp_bits_x2, d_exp_offsets, down_svh, topk_ids,
                     slot_y, slots, N, K, e_start, e_count, n_major, 0.0f,
@@ -2502,7 +3104,11 @@ void launch_exl3_moe_down_accum(const float* act,
             float* partial = sc.ensure_splitk((size_t)slots * split_k * N);
             dim3 gemv_grid(n_blks, split_k, slots);
             dim3 red_grid((slots + sw - 1u) / sw, n_blks);
-            if (mixed) {
+            if (mixed_lo) {
+                k_exl3_moe_gemv_splitk_part_mixed_lo<<<gemv_grid, 256u, 0, stream>>>(
+                    xh_f16, down_trellis, d_exp_bits_x2, d_exp_offsets, topk_ids, partial, slots, N, K, split_k, e_start, e_count, n_major,
+                    d_exp_inter, false);
+            } else if (mixed) {
                 k_exl3_moe_gemv_splitk_part_mixed<<<gemv_grid, 256u, 0, stream>>>(
                     xh_f16, down_trellis, d_exp_bits_x2, d_exp_offsets, topk_ids, partial, slots, N, K, split_k, e_start, e_count, n_major,
                     d_exp_inter, false);
@@ -2608,6 +3214,7 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
     (void)xh_scratch;
     const bool var_inter = (d_exp_inter != nullptr && d_exp_inter_offsets != nullptr);
     const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr) || var_inter;
+    const bool mixed_lo = mixed && exl3_mixed_bits_all_le6(h_exp_bits_x2, e_count);
 
     if (exl3_rocm_moe_use_gfx11_wmma(sc.is_gfx11_wmma(dev), T, N, K, e_count)) {
         uint32_t max_tiles = exl3_rocm_moe_wmma_max_tiles(slots, e_count, 32u);
@@ -2628,7 +3235,14 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
         k_moe_gather_bf16_pre_f16_sorted<<<pre_grid, sw_pre * 32u, 0, stream>>>(
             x_bf16, w1_suh, sc.moe_sorted_slots, sc.moe_sorted_experts, sc.moe_tile_meta, xh_sorted, top_k, K);
         dim3 wgrid(N >> 7, max_tiles);
-        if (mixed) {
+        if (mixed_lo) {
+            k_exl3_moe_wmma_gfx11_mixed_lo<0><<<wgrid, 256u, 0, stream>>>(
+                xh_sorted, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
+                sc.moe_sorted_slots, sc.moe_tile_meta, nullptr,
+                w1_trellis, d_exp_bits_x2, d_exp_offsets, w1_svh,
+                out_act, top_k, N, K, n_major, clamp_scale,
+                d_exp_inter, d_exp_inter_offsets);
+        } else if (mixed) {
             k_exl3_moe_wmma_gfx11_mixed<0><<<wgrid, 256u, 0, stream>>>(
                 xh_sorted, sc.moe_tile_expert, sc.moe_tile_start, sc.moe_tile_count,
                 sc.moe_sorted_slots, sc.moe_tile_meta, nullptr,
@@ -2738,7 +3352,12 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
         sc.last_compact_stream = stream;
         uint32_t max_active = std::min<uint32_t>(slots, e_count);
         dim3 ggrid(n_blks, max_active);
-        if (mixed) {
+        if (mixed_lo) {
+            k_exl3_moe_grouped_active_mixed_lo<true><<<ggrid, 256u, 0, stream>>>(
+                xh, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
+                w1_trellis, d_exp_bits_x2, d_exp_offsets, w1_svh, out_act, N, K, n_major, clamp_scale,
+                d_exp_inter, d_exp_inter_offsets);
+        } else if (mixed) {
             k_exl3_moe_grouped_active_mixed<true><<<ggrid, 256u, 0, stream>>>(
                 xh, sc.moe_active_experts, sc.moe_active_offsets, sc.moe_sorted_slots, sc.moe_num_active,
                 w1_trellis, d_exp_bits_x2, d_exp_offsets, w1_svh, out_act, N, K, n_major, clamp_scale,
@@ -2755,7 +3374,12 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
     uint32_t split_k = choose_split_k(n_blks * slots, K >> 4, cu_count);
     if (split_k <= 1u) {
         dim3 fgrid(n_blks, slots);
-        if (mixed) {
+        if (mixed_lo) {
+            k_exl3_moe_gemv_fused_mixed_lo<true><<<fgrid, 256u, 0, stream>>>(
+                xh, w1_trellis, d_exp_bits_x2, d_exp_offsets, w1_svh, topk_ids,
+                out_act, slots, N, K, e_start, e_count, n_major, clamp_scale,
+                d_exp_inter, d_exp_inter_offsets);
+        } else if (mixed) {
             k_exl3_moe_gemv_fused_mixed<true><<<fgrid, 256u, 0, stream>>>(
                 xh, w1_trellis, d_exp_bits_x2, d_exp_offsets, w1_svh, topk_ids,
                 out_act, slots, N, K, e_start, e_count, n_major, clamp_scale,
@@ -2772,7 +3396,11 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
     float* partial = sc.ensure_splitk((size_t)slots * split_k * N);
     dim3 gemv_grid(n_blks, split_k, slots);
     dim3 red_grid((slots + sw - 1u) / sw, n_blks);
-    if (mixed) {
+    if (mixed_lo) {
+        k_exl3_moe_gemv_splitk_part_mixed_lo<<<gemv_grid, 256u, 0, stream>>>(
+            xh, w1_trellis, d_exp_bits_x2, d_exp_offsets, topk_ids, partial, slots, N, K, split_k, e_start, e_count, n_major,
+            d_exp_inter, true);
+    } else if (mixed) {
         k_exl3_moe_gemv_splitk_part_mixed<<<gemv_grid, 256u, 0, stream>>>(
             xh, w1_trellis, d_exp_bits_x2, d_exp_offsets, topk_ids, partial, slots, N, K, split_k, e_start, e_count, n_major,
             d_exp_inter, true);
@@ -2812,6 +3440,7 @@ void preallocate_exl3_gemv_scratch(uint32_t max_M, uint32_t max_N, uint32_t max_
     if (max_splitk_elems > 0u) {
         sc.ensure_splitk(max_splitk_elems);
     }
+    sc.ensure_xh_f16((size_t)4u * std::min<uint32_t>(max_M, 8u) * max_K);
 }
 
 uint64_t get_exl3_rocm_scratch_generation() {

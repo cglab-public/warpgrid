@@ -262,6 +262,19 @@ void launch_exl3_gemv_from_xh_f16_to_bf16(const uint16_t* xh_f16, const uint8_t*
                                           uint32_t M, uint32_t N, uint32_t K, uint32_t bits_x2,
                                           float clamp_scale, hipStream_t stream, bool n_major = false);
 
+struct Exl3MultiProjItem {
+    const uint8_t* trellis = nullptr;
+    const uint16_t* suh_f16 = nullptr;
+    const uint16_t* svh_f16 = nullptr;
+    uint16_t* y_bf16 = nullptr;
+    uint32_t N = 0u;
+};
+
+void launch_exl3_gemv_multi_bf16(const uint16_t* x_bf16,
+                                 const Exl3MultiProjItem* items, uint32_t count,
+                                 uint32_t M, uint32_t K, uint32_t bits_x2,
+                                 hipStream_t stream, bool n_major = false);
+
 void launch_exl3_gemv_to_bf16(const float* x, const uint8_t* trellis,
                               const uint16_t* suh_f16, const uint16_t* svh_f16,
                               float* xh_scratch, float* y_f32_scratch, uint16_t* y_bf16,

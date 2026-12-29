@@ -515,9 +515,26 @@ MODEL_DIR=./NemoChonk-Nano-95B-Warp2-EXL3 DFLASH2_DIR="" DRAFT_K=0 ./recipes/nem
 
 **EXL3 `3.12 bpw` Wave32 WMMA Prefill & Context Decode (`v0.10.4`, `gfx1151`, ROCm 7.2):** `pp512` **`592.9 tok/s`**, `pp2048` **`690.8 tok/s`**, `pp16k` **`471.5 tok/s`**; decode **`27.4`** / **`21.3`** / **`18.0 tok/s`** (`512` / `2K` / `16K` ctx).
 
-### `NemoChonk-Flash-422B` (`Strix Halo`, Zero-Spill `io_uring` Cold-MoE)
+### `NemoChonk-Flash-422B` (`Strix Halo` — 100% Resident EXL3 `1.99 bpw` & Zero-Spill `io_uring` Cold-MoE)
 
-Streams cold experts from NVMe via `io_uring` with zero experts dropped (mathematically identical to resident execution) and automatic hot-pool sizing for 96–128 GB unified memory:
+Serves **`NemoChonk-Flash-422B-Warp-EXL3-1.99bpw`** (`89.0 GiB`, variable-`I_e` mixed `1.5/2.0/2.5 bpw` routed experts + `3.5 bpw` dense + `6 bpw` LM head) **100% resident in 128 GB unified memory (`hot=512, cold=0`, `95.0 GB` VRAM, `4 × 262K` ctx)**:
+
+```bash
+# 100% resident 422B EXL3 1.99 bpw (4 × 262K ctx, HIP-graphed 4x-inflight fdot2 EXL3 + fused 4-proj GDP + WMMA64 prefill):
+./warpgrid \
+  --model ./NemoChonk-Flash-422B-Warp2-EXL3 \
+  --port 8080 --max-seq-len 262144 --max-slots 4 --max-chunk 2048 \
+  --default-temp 1.0 --default-top-p 1.0 --default-min-p 0.005 \
+  --draft-k 0
+```
+
+| Checkpoint & Mode (`gfx1151`, ROCm 7.2, `4 × 262K`, `temp=0.0`) | `c=1` Decode | `c=4` Concurrent | `2K` Prefill | `4K` Prefill |
+|---|---:|---:|---:|---:|
+| **EXL3 `1.99 bpw`** (`100%` resident, `k=0`, `8.98 GB` active/tok) | **`15.74 tok/s`** (`58.9%` MBU) | **`31.32 tok/s`** (`7.83`/slot) | **`261.1 tok/s`** | **`265.1 tok/s`** |
+| **MXFP4/BF16** (Zero-spill `io_uring` Cold-MoE, `k=0`) | `5.02 tok/s` | — | — | — |
+| **MXFP4/BF16** (Zero-spill Cold-MoE, `MODE=fast-fp8`) | `6.06 tok/s` | — | — | — |
+
+For native MXFP4/BF16 checkpoints (>128 GB), WarpGrid streams cold experts from NVMe via `io_uring` with zero experts dropped (mathematically identical to resident execution) and automatic hot-pool sizing for 96–128 GB unified memory:
 
 ```bash
 # Lossless zero-spill Cold-MoE (5.02 tok/s warm c=1, 36s load); opt-in MODE=fast-fp8 (6.06 tok/s):

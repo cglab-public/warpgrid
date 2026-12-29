@@ -92,6 +92,7 @@ void launch_nemochonk_sparse_mqa_attn(
     float* d_splitk_out = nullptr,
     float* d_splitk_ml = nullptr,
     int max_splitk_t = 0,
-    int n_splits = 0);
+    int n_splits = 0,
+    int causal_start_pos = -1);
 
 }

@@ -280,19 +280,61 @@ __global__ void nemochonk_indexer_score_kernel(
     int j_stride = gridDim.x * blockDim.x;
     const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
 
-    if (head_dim == 128 && n_heads == 4) {
-        __shared__ float s_q[4][128];
-        __shared__ float s_w[4];
-        const uint8_t* q_base = q_fp8 + (int64_t)t * 4 * 128;
-        for (int idx = threadIdx.x; idx < 512; idx += blockDim.x) {
-            s_q[idx >> 7][idx & 127] = dsa_fp8_e4m3_to_f32(q_base[idx]);
+    if (head_dim == 128 && (n_heads == 4 || n_heads == 8)) {
+        __shared__ float s_lut[256];
+        __shared__ float s_q[8][128];
+        __shared__ float s_w[8];
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            s_lut[i] = dsa_fp8_e4m3_to_f32((uint8_t)i);
         }
-        if (threadIdx.x < 4) {
-            s_w[threadIdx.x] = w_scaled[(int64_t)t * 4 + threadIdx.x];
+        __syncthreads();
+        const uint8_t* q_base = q_fp8 + (int64_t)t * n_heads * 128;
+        const int q_elems = n_heads * 128;
+        for (int idx = threadIdx.x; idx < q_elems; idx += blockDim.x) {
+            s_q[idx >> 7][idx & 127] = s_lut[q_base[idx]];
+        }
+        if (threadIdx.x < n_heads) {
+            s_w[threadIdx.x] = w_scaled[(int64_t)t * n_heads + threadIdx.x];
         }
         __syncthreads();
 
+        if (n_heads == 4) {
+            const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+            for (int j = j_start; j < scan_len; j += j_stride) {
+                if (d_tree_ancestor_mask && j >= base_pos && (((amask >> (j - base_pos)) & 1u) == 0u)) {
+                    score_scratch[(int64_t)t * max_seq_len + j] = -1e30f;
+                    continue;
+                }
+                const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
+                float s_k = *reinterpret_cast<const float*>(k_row + 128);
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                const uint32_t* k32 = reinterpret_cast<const uint32_t*>(k_row);
+                #pragma unroll
+                for (int g = 0; g < 32; ++g) {
+                    uint32_t kv = k32[g];
+                    int c0 = g * 4;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float kf = s_lut[(kv >> (i * 8)) & 0xFFu];
+                        int c = c0 + i;
+                        d0 = fmaf(s_q[0][c], kf, d0);
+                        d1 = fmaf(s_q[1][c], kf, d1);
+                        d2 = fmaf(s_q[2][c], kf, d2);
+                        d3 = fmaf(s_q[3][c], kf, d3);
+                    }
+                }
+                float total = 0.0f;
+                float v0 = d0 * s_k; if (v0 > 0.0f) total = fmaf(w0, v0, total);
+                float v1 = d1 * s_k; if (v1 > 0.0f) total = fmaf(w1, v1, total);
+                float v2 = d2 * s_k; if (v2 > 0.0f) total = fmaf(w2, v2, total);
+                float v3 = d3 * s_k; if (v3 > 0.0f) total = fmaf(w3, v3, total);
+                score_scratch[(int64_t)t * max_seq_len + j] = total;
+            }
+            return;
+        }
+
         const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
+        const float w4 = s_w[4], w5 = s_w[5], w6 = s_w[6], w7 = s_w[7];
         for (int j = j_start; j < scan_len; j += j_stride) {
             if (d_tree_ancestor_mask && j >= base_pos && (((amask >> (j - base_pos)) & 1u) == 0u)) {
                 score_scratch[(int64_t)t * max_seq_len + j] = -1e30f;
@@ -301,6 +343,7 @@ __global__ void nemochonk_indexer_score_kernel(
             const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
             float s_k = *reinterpret_cast<const float*>(k_row + 128);
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
             const uint32_t* k32 = reinterpret_cast<const uint32_t*>(k_row);
             #pragma unroll
             for (int g = 0; g < 32; ++g) {
@@ -308,12 +351,16 @@ __global__ void nemochonk_indexer_score_kernel(
                 int c0 = g * 4;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    float kf = dsa_fp8_e4m3_to_f32((uint8_t)((kv >> (i * 8)) & 0xFFu));
+                    float kf = s_lut[(kv >> (i * 8)) & 0xFFu];
                     int c = c0 + i;
                     d0 = fmaf(s_q[0][c], kf, d0);
                     d1 = fmaf(s_q[1][c], kf, d1);
                     d2 = fmaf(s_q[2][c], kf, d2);
                     d3 = fmaf(s_q[3][c], kf, d3);
+                    d4 = fmaf(s_q[4][c], kf, d4);
+                    d5 = fmaf(s_q[5][c], kf, d5);
+                    d6 = fmaf(s_q[6][c], kf, d6);
+                    d7 = fmaf(s_q[7][c], kf, d7);
                 }
             }
             float total = 0.0f;
@@ -321,6 +368,10 @@ __global__ void nemochonk_indexer_score_kernel(
             float v1 = d1 * s_k; if (v1 > 0.0f) total = fmaf(w1, v1, total);
             float v2 = d2 * s_k; if (v2 > 0.0f) total = fmaf(w2, v2, total);
             float v3 = d3 * s_k; if (v3 > 0.0f) total = fmaf(w3, v3, total);
+            float v4 = d4 * s_k; if (v4 > 0.0f) total = fmaf(w4, v4, total);
+            float v5 = d5 * s_k; if (v5 > 0.0f) total = fmaf(w5, v5, total);
+            float v6 = d6 * s_k; if (v6 > 0.0f) total = fmaf(w6, v6, total);
+            float v7 = d7 * s_k; if (v7 > 0.0f) total = fmaf(w7, v7, total);
             score_scratch[(int64_t)t * max_seq_len + j] = total;
         }
         return;
@@ -1159,6 +1210,228 @@ __global__ void nemochonk_sparse_mqa_attn_prefill_wmma_gfx11_kernel(
 #endif
 }
 
+__global__ __launch_bounds__(256) void nemochonk_causal_mqa_attn_prefill_q4_wmma_gfx11_kernel(
+    const __hip_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ kv_cache,
+    __hip_bfloat16* __restrict__ out,
+    int T,
+    int n_heads,
+    int start_pos,
+    float scale) {
+#if DSA_IS_GFX11_RDNA3
+    constexpr int kTileK = 16;
+    constexpr int kQBlk = 4;
+    constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
+    __shared__ float s_lut[256];
+    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    __shared__ float s_partial[8][kQBlk][16][16];
+    __shared__ __align__(32) short s_p[kQBlk][16][24];
+    __shared__ float s_m[kQBlk][16];
+    __shared__ float s_l[kQBlk][16];
+    __shared__ float s_alpha[kQBlk][16];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int ml = lane & 15;
+    const int half = lane >> 4;
+    const int h_base = blockIdx.x * 16;
+    const int t_base = blockIdx.y * kQBlk;
+    const int q_cnt = (t_base + kQBlk <= T) ? kQBlk : (T - t_base);
+    if (q_cnt <= 0) return;
+
+    s_lut[tid] = dsa_fp8_e4m3_to_f32((uint8_t)tid);
+    if (tid < kQBlk * 16) {
+        const int qi = tid >> 4;
+        const int hi = tid & 15;
+        s_m[qi][hi] = -1e30f;
+        s_l[qi][hi] = 0.0f;
+        s_alpha[qi][hi] = 0.0f;
+    }
+    __syncthreads();
+
+    dsa_f32x8_t acc_o0[kQBlk];
+    dsa_f32x8_t acc_o1[kQBlk];
+    #pragma unroll
+    for (int qi = 0; qi < kQBlk; ++qi) {
+        acc_o0[qi] = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc_o1[qi] = {0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    const int k_scale_idx = (wave >= 4) ? 1 : 0;
+    const int v_scale_idx = (wave >= 4) ? 3 : 2;
+    const int max_kv_len = start_pos + t_base + q_cnt;
+
+    for (int base = 0; base < max_kv_len; base += kTileK) {
+        int valid_n = max_kv_len - base;
+        if (valid_n > kTileK) valid_n = kTileK;
+
+        const int total_u4 = valid_n * kRowU4;
+        for (int i = tid; i < total_u4; i += 256) {
+            const int s = i / kRowU4;
+            const int u = i - s * kRowU4;
+            const uint4* src = reinterpret_cast<const uint4*>(kv_cache + (int64_t)(base + s) * kNemoChonkKvRowBytes);
+            reinterpret_cast<uint4*>(s_kv[s])[u] = src[u];
+        }
+        __syncthreads();
+
+        dsa_f32x8_t s_acc[kQBlk];
+        #pragma unroll
+        for (int qi = 0; qi < kQBlk; ++qi) s_acc[qi] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+        const bool s_ok = (ml < valid_n);
+        const float sk = s_ok ? reinterpret_cast<const float*>(s_kv[ml] + 512)[k_scale_idx] : 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int kk = wave * 32 + p * 16;
+            dsa_s16x16_t bk;
+            uint32_t* b2 = reinterpret_cast<uint32_t*>(&bk);
+            if (s_ok) {
+                const uint4 pk = *reinterpret_cast<const uint4*>(s_kv[ml] + kk);
+                const uint8_t* pb = reinterpret_cast<const uint8_t*>(&pk);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t u0 = __float_as_uint(s_lut[pb[2 * j]] * sk);
+                    const uint32_t u1 = __float_as_uint(s_lut[pb[2 * j + 1]] * sk);
+                    const uint32_t r0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+                    const uint32_t r1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) & 0xFFFF0000u;
+                    b2[j] = (r0 & 0xFFFFu) | r1;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) b2[j] = 0u;
+            }
+            #pragma unroll
+            for (int qi = 0; qi < kQBlk; ++qi) {
+                if (qi < q_cnt) {
+                    const __hip_bfloat16* q_ptr = q + ((int64_t)(t_base + qi) * n_heads + h_base + ml) * 256 + kk;
+                    const dsa_s16x16_t aq = *reinterpret_cast<const dsa_s16x16_t*>(q_ptr);
+                    s_acc[qi] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aq, bk, s_acc[qi]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int qi = 0; qi < kQBlk; ++qi) {
+            if (qi < q_cnt) {
+                const float* sp = reinterpret_cast<const float*>(&s_acc[qi]);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s_partial[wave][qi][2 * j + half][ml] = sp[j];
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < kQBlk * 16) {
+            const int qi = tid >> 4;
+            const int h = tid & 15;
+            if (qi < q_cnt) {
+                const int q_pos = start_pos + t_base + qi;
+                float qk[16];
+                float m_new = s_m[qi][h];
+                #pragma unroll
+                for (int s = 0; s < 16; ++s) {
+                    if (s < valid_n && (base + s) <= q_pos) {
+                        float sum = s_partial[0][qi][h][s] + s_partial[1][qi][h][s] + s_partial[2][qi][h][s] + s_partial[3][qi][h][s]
+                                  + s_partial[4][qi][h][s] + s_partial[5][qi][h][s] + s_partial[6][qi][h][s] + s_partial[7][qi][h][s];
+                        float v = sum * scale;
+                        qk[s] = v;
+                        if (v > m_new) m_new = v;
+                    } else {
+                        qk[s] = -1e30f;
+                    }
+                }
+                const float old_l = s_l[qi][h];
+                const float alpha = (old_l > 0.0f) ? expf(s_m[qi][h] - m_new) : 0.0f;
+                float l_new = old_l * alpha;
+                #pragma unroll
+                for (int s = 0; s < 16; ++s) {
+                    float pv = (s < valid_n && (base + s) <= q_pos) ? expf(qk[s] - m_new) : 0.0f;
+                    l_new += pv;
+                    const uint32_t u = __float_as_uint(pv);
+                    s_p[qi][h][s] = (short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+                s_m[qi][h] = m_new;
+                s_l[qi][h] = l_new;
+                s_alpha[qi][h] = alpha;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int qi = 0; qi < kQBlk; ++qi) {
+            if (qi < q_cnt) {
+                float* o0 = reinterpret_cast<float*>(&acc_o0[qi]);
+                float* o1 = reinterpret_cast<float*>(&acc_o1[qi]);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float al = s_alpha[qi][2 * j + half];
+                    o0[j] *= al;
+                    o1[j] *= al;
+                }
+            }
+        }
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int d_col = wave * 32 + p * 16 + ml;
+            dsa_s16x16_t bv;
+            uint32_t* b2 = reinterpret_cast<uint32_t*>(&bv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int s0 = 2 * j;
+                const int s1 = 2 * j + 1;
+                float v0 = 0.0f;
+                float v1 = 0.0f;
+                if (s0 < valid_n) {
+                    const float sv0 = reinterpret_cast<const float*>(s_kv[s0] + 512)[v_scale_idx];
+                    v0 = s_lut[s_kv[s0][256 + d_col]] * sv0;
+                }
+                if (s1 < valid_n) {
+                    const float sv1 = reinterpret_cast<const float*>(s_kv[s1] + 512)[v_scale_idx];
+                    v1 = s_lut[s_kv[s1][256 + d_col]] * sv1;
+                }
+                const uint32_t u0 = __float_as_uint(v0);
+                const uint32_t u1 = __float_as_uint(v1);
+                const uint32_t r0 = (u0 + 0x7FFFu + ((u0 >> 16) & 1u)) >> 16;
+                const uint32_t r1 = (u1 + 0x7FFFu + ((u1 >> 16) & 1u)) & 0xFFFF0000u;
+                b2[j] = (r0 & 0xFFFFu) | r1;
+            }
+            #pragma unroll
+            for (int qi = 0; qi < kQBlk; ++qi) {
+                if (qi < q_cnt) {
+                    const dsa_s16x16_t ap = *reinterpret_cast<const dsa_s16x16_t*>(&s_p[qi][ml][0]);
+                    if (p == 0) {
+                        acc_o0[qi] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ap, bv, acc_o0[qi]);
+                    } else {
+                        acc_o1[qi] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ap, bv, acc_o1[qi]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int d0 = wave * 32 + ml;
+    const int d1 = wave * 32 + 16 + ml;
+    #pragma unroll
+    for (int qi = 0; qi < kQBlk; ++qi) {
+        if (qi < q_cnt) {
+            const float* o0 = reinterpret_cast<const float*>(&acc_o0[qi]);
+            const float* o1 = reinterpret_cast<const float*>(&acc_o1[qi]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int h = 2 * j + half;
+                const float inv_l = (s_l[qi][h] > 0.0f) ? (1.0f / s_l[qi][h]) : 0.0f;
+                const int64_t row_off = ((int64_t)(t_base + qi) * n_heads + h_base + h) * 256;
+                out[row_off + d0] = __float2bfloat16(o0[j] * inv_l);
+                out[row_off + d1] = __float2bfloat16(o1[j] * inv_l);
+            }
+        }
+    }
+#else
+    (void)q; (void)kv_cache; (void)out; (void)T; (void)n_heads; (void)start_pos; (void)scale;
+#endif
+}
+
 }
 
 void launch_nemochonk_layernorm_bf16(
@@ -1268,7 +1541,8 @@ void launch_nemochonk_sparse_mqa_attn(
     float* d_splitk_out,
     float* d_splitk_ml,
     int max_splitk_t,
-    int n_splits) {
+    int n_splits,
+    int causal_start_pos) {
     if (head_dim == 256 && (n_heads & 7) == 0) {
         int splits = n_splits;
         if (splits <= 0) {
@@ -1293,6 +1567,12 @@ void launch_nemochonk_sparse_mqa_attn(
             return;
         }
         if (nemochonk_rocm_is_gfx11_wmma() && T >= 16 && (n_heads & 15) == 0) {
+            if (causal_start_pos >= 0 && causal_start_pos + T <= topk && d_slots == nullptr && kv_cache_ptrs == nullptr) {
+                dim3 grid(n_heads >> 4, (T + 3) >> 2);
+                nemochonk_causal_mqa_attn_prefill_q4_wmma_gfx11_kernel<<<grid, 256, 0, stream>>>(
+                    q, kv_cache, out, T, n_heads, causal_start_pos, scale);
+                return;
+            }
             dim3 grid(n_heads >> 4, T);
             nemochonk_sparse_mqa_attn_prefill_wmma_gfx11_kernel<<<grid, 256, 0, stream>>>(
                 q, kv_cache, topk_indices, out, n_heads, topk, scale, kv_cache_ptrs, d_slots);
