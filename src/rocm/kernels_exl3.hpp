@@ -333,7 +333,9 @@ void launch_exl3_moe_down_accum(const float* act,
                                 const uint8_t* h_exp_bits_x2 = nullptr, const uint64_t* h_exp_offsets = nullptr,
                                 const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr,
                                 const uint32_t* h_exp_inter = nullptr, const uint64_t* h_exp_inter_offsets = nullptr,
-                                bool reuse_compact = false);
+                                bool reuse_compact = false,
+                                uint16_t* out_bf16 = nullptr,
+                                const uint16_t* precomputed_xh_sorted_f16 = nullptr);
 
 void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
                                       const uint8_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
@@ -346,7 +348,8 @@ void launch_exl3_moe_w1_clamped_relu2(const uint16_t* x_bf16,
                                       const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr,
                                       const uint8_t* h_exp_bits_x2 = nullptr, const uint64_t* h_exp_offsets = nullptr,
                                       const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr,
-                                      const uint32_t* h_exp_inter = nullptr, const uint64_t* h_exp_inter_offsets = nullptr);
+                                      const uint32_t* h_exp_inter = nullptr, const uint64_t* h_exp_inter_offsets = nullptr,
+                                      const uint16_t* down_suh = nullptr, uint16_t* out_w2_xh_f16 = nullptr);
 
 void launch_exl3_f32_to_bf16_clamped_relu2(const float* src, uint16_t* dst_bf16,
                                            uint32_t n, float clamp_scale, hipStream_t stream);

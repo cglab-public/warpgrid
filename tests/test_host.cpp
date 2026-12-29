@@ -34474,7 +34474,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(false, 12u, 12288u, 3072u, 40u));
         EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 1u, 12288u, 3072u, 40u));
         EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 4u, 12288u, 3072u, 40u));
-        EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 8u, 262144u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 4u, 65536u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 6u, 12288u, 3072u, 40u));
+        EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 8u, 262144u, 3072u, 40u));
         EXPECT_TRUE(!ink::exl3_rocm_dense_use_gfx11_wmma(true, 8u, 3072u, 3072u, 40u));
         EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 9u, 3072u, 3072u, 40u));
         EXPECT_TRUE(ink::exl3_rocm_dense_use_gfx11_wmma(true, 12u, 12288u, 3072u, 40u));

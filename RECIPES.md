@@ -520,17 +520,26 @@ MODEL_DIR=./NemoChonk-Nano-95B-Warp2-EXL3 DFLASH2_DIR="" DRAFT_K=0 ./recipes/nem
 Serves **`NemoChonk-Flash-422B-Warp-EXL3-1.99bpw`** (`89.0 GiB`, variable-`I_e` mixed `1.5/2.0/2.5 bpw` routed experts + `3.5 bpw` dense + `6 bpw` LM head) **100% resident in 128 GB unified memory (`hot=512, cold=0`, `95.0 GB` VRAM, `4 × 262K` ctx)**:
 
 ```bash
-# 100% resident 422B EXL3 1.99 bpw (4 × 262K ctx, HIP-graphed 4x-inflight fdot2 EXL3 + fused 4-proj GDP + WMMA64 prefill):
+# 100% resident 422B EXL3 1.99 bpw (4 × 262K ctx, HIP-graphed EXL3 + fused w1->w2_xh WMMA64 MoE + BF16 hipBLAS prefill + WMMA16 verify):
 ./warpgrid \
   --model ./NemoChonk-Flash-422B-Warp2-EXL3 \
   --port 8080 --max-seq-len 262144 --max-slots 4 --max-chunk 2048 \
   --default-temp 1.0 --default-top-p 1.0 --default-min-p 0.005 \
   --draft-k 0
+
+# Optional 100% resident DFlash2 speculative decode (MXFP4 drafter, ~1.5 GiB extra, auto B>1 UMA gating):
+./warpgrid \
+  --model ./NemoChonk-Flash-422B-Warp2-EXL3 \
+  --dflash2 ./NemoChonk-Flash-422B-A24B-Preview-DFlash2 --draft-nvfp4 \
+  --port 8080 --max-seq-len 262144 --max-slots 4 --max-chunk 2048 \
+  --default-temp 1.0 --default-top-p 1.0 --default-min-p 0.005 \
+  --draft-k 5
 ```
 
 | Checkpoint & Mode (`gfx1151`, ROCm 7.2, `4 × 262K`, `temp=0.0`) | `c=1` Decode | `c=4` Concurrent | `2K` Prefill | `4K` Prefill |
 |---|---:|---:|---:|---:|
-| **EXL3 `1.99 bpw`** (`100%` resident, `k=0`, `8.98 GB` active/tok) | **`15.74 tok/s`** (`58.9%` MBU) | **`31.32 tok/s`** (`7.83`/slot) | **`261.1 tok/s`** | **`265.1 tok/s`** |
+| **EXL3 `1.99 bpw`** (`100%` resident, `k=0`, `8.98 GB` active/tok) | **`16.56 tok/s`** (`15.92` wall, `61.9%` MBU) | **`32.16 tok/s`** (`8.04`/slot) | **`290.3 tok/s`** | **`312.1 tok/s`** (`306.2` @ 6K) |
+| **EXL3 `1.99 bpw`** (`--dflash2 --draft-nvfp4 --draft-k 5`) | **`20.5–23.8 tok/s`** code/math (`17.05` med, `34.4` peak) | **`31.89 tok/s`** (`7.97`/slot) | **`290.3 tok/s`** | **`312.1 tok/s`** |
 | **MXFP4/BF16** (Zero-spill `io_uring` Cold-MoE, `k=0`) | `5.02 tok/s` | — | — | — |
 | **MXFP4/BF16** (Zero-spill Cold-MoE, `MODE=fast-fp8`) | `6.06 tok/s` | — | — | — |
 

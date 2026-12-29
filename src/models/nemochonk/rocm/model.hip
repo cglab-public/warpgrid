@@ -3181,6 +3181,7 @@ void NemoChonkModel::run_moe_routed_experts(
             }
             return;
         }
+        uint16_t* d_exl3_moe_w2_xh = (T >= 16) ? reinterpret_cast<uint16_t*>(d_exl3_moe_inter) : nullptr;
         rocm_exl3::launch_exl3_moe_w1_clamped_relu2(
             reinterpret_cast<const uint16_t*>(d_h_lat),
             bw.exp_w1_trellis, bw.exp_w1_suh, bw.exp_w1_svh,
@@ -3193,7 +3194,8 @@ void NemoChonkModel::run_moe_routed_experts(
             bw.exp_w1_mixed ? bw.h_exp_w1_offsets.data() : nullptr,
             bw.d_exp_inter, bw.d_exp_inter_offsets,
             bw.exp_var_inter ? bw.h_exp_inter.data() : nullptr,
-            bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr);
+            bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr,
+            d_exl3_moe_w2_xh ? bw.exp_w2_suh : nullptr, d_exl3_moe_w2_xh);
         rocm_exl3::launch_exl3_moe_down_accum(
             d_exl3_moe_inter,
             bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
@@ -3207,8 +3209,12 @@ void NemoChonkModel::run_moe_routed_experts(
             bw.d_exp_inter, bw.d_exp_inter_offsets,
             bw.exp_var_inter ? bw.h_exp_inter.data() : nullptr,
             bw.exp_var_inter ? bw.h_exp_inter_offsets.data() : nullptr,
-            true);
-        launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * D_lat, stream);
+            true,
+            (T < 16) ? reinterpret_cast<uint16_t*>(d_y_lat) : nullptr,
+            d_exl3_moe_w2_xh);
+        if (T >= 16) {
+            launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * D_lat, stream);
+        }
         return;
     }
 }
@@ -3673,6 +3679,19 @@ void NemoChonkModel::run_forward_chunk(
                 } else {
                     launch_nemochonk_split_4_bf16(d_qkvg, d_q, d_k, d_v, nullptr, T, dsa_q_dim_loc, dsa_kv_dim, dsa_kv_dim, 0, stream);
                 }
+            } else if (T >= 1 && T <= 8 &&
+                       bw.wq.is_exl3() && bw.wk.is_exl3() && bw.wv.is_exl3() &&
+                       bw.wq.exl3_bits_x2 == bw.wk.exl3_bits_x2 &&
+                       bw.wq.exl3_bits_x2 == bw.wv.exl3_bits_x2 &&
+                       bw.wq.cols == D && bw.wk.cols == D && bw.wv.cols == D) {
+                rocm_exl3::Exl3MultiProjItem items[3] = {
+                    {bw.wq.exl3_trellis, bw.wq.exl3_suh, bw.wq.exl3_svh, reinterpret_cast<uint16_t*>(d_q), (uint32_t)bw.wq.rows},
+                    {bw.wk.exl3_trellis, bw.wk.exl3_suh, bw.wk.exl3_svh, reinterpret_cast<uint16_t*>(d_k), (uint32_t)bw.wk.rows},
+                    {bw.wv.exl3_trellis, bw.wv.exl3_suh, bw.wv.exl3_svh, reinterpret_cast<uint16_t*>(d_v), (uint32_t)bw.wv.rows},
+                };
+                rocm_exl3::launch_exl3_gemv_multi_bf16(
+                    reinterpret_cast<const uint16_t*>(d_norm), items, 3u,
+                    (uint32_t)T, (uint32_t)D, bw.wq.exl3_bits_x2, stream, false);
             } else {
                 linear_proj(T, d_norm, bw.wq, d_q);
                 linear_proj(T, d_norm, bw.wk, d_k);
