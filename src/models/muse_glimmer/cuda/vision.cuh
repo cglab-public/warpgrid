@@ -336,9 +336,13 @@ MuseGlimmerVisionLinearCuda MuseGlimmerModel::load_vision_linear_cuda(
 
 void MuseGlimmerModel::load_vision_cuda(const std::string& model_dir) {
     if (disable_vision ||
-        tp_size > 1 ||
         (pp_cfg.enabled() && pp_cfg.role != PpRole::Head) ||
         !st.has("model.vision_tower.patch_embedder.patch_embedding.weight")) {
+        return;
+    }
+    if (tp_size > 1 && tp_rank > 0) {
+        vis.slots.resize(static_cast<size_t>(max_slots));
+        vis.loaded = true;
         return;
     }
     vis.cfg = muse_glimmer_vision::load_config(model_dir);
@@ -671,9 +675,46 @@ void MuseGlimmerModel::prepare_slot_vision(
         }
     }
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+    if (tp_size > 1 && tp_rank == 0) {
+        std::vector<uint16_t> h_embeds(total_rows * static_cast<size_t>(cfg.hidden_size));
+        if (total_rows > 0u) {
+            MG_CHECK_CUDA(cudaMemcpy(
+                h_embeds.data(), sv.embeds, total_rows * row_bytes, cudaMemcpyDeviceToHost));
+        }
+        MgTpCmd cmd{};
+        cmd.op = MgTpOp::SetSlotVision;
+        cmd.slot_id = slot_id;
+        cmd.T = static_cast<int32_t>(total_rows);
+        cmd.start_pos = static_cast<int32_t>(sv.spans.size());
+        tp_comm.ctrl.broadcast_bytes(&cmd, sizeof(cmd));
+        if (!sv.spans.empty()) {
+            tp_comm.ctrl.broadcast_bytes(
+                sv.spans.data(), sv.spans.size() * sizeof(muse_glimmer_vision::ImageSpan));
+        }
+        if (!h_embeds.empty()) {
+            tp_comm.ctrl.broadcast_bytes(h_embeds.data(), h_embeds.size() * sizeof(uint16_t));
+        }
+    }
 }
 
-void MuseGlimmerModel::clear_slot_vision(int slot_id) {
+void MuseGlimmerModel::set_slot_vision_local(
+    int slot_id,
+    const std::vector<muse_glimmer_vision::ImageSpan>& spans,
+    const uint16_t* h_embeds,
+    size_t total_rows) {
+    if (slot_id < 0 || slot_id >= static_cast<int>(vis.slots.size())) return;
+    clear_slot_vision_local(slot_id);
+    if (spans.empty() || total_rows == 0u || !h_embeds) return;
+    auto& sv = vis.slots[static_cast<size_t>(slot_id)];
+    sv.spans = spans;
+    const size_t row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
+    MG_CHECK_CUDA(cudaMalloc(&sv.embeds, std::max<size_t>(16u, total_rows * row_bytes)));
+    MG_CHECK_CUDA(cudaMemcpyAsync(
+        sv.embeds, h_embeds, total_rows * row_bytes, cudaMemcpyHostToDevice, stream));
+    MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+}
+
+void MuseGlimmerModel::clear_slot_vision_local(int slot_id) {
     if (slot_id < 0 || slot_id >= static_cast<int>(vis.slots.size())) return;
     auto& sv = vis.slots[static_cast<size_t>(slot_id)];
     if (sv.embeds) {
@@ -681,6 +722,16 @@ void MuseGlimmerModel::clear_slot_vision(int slot_id) {
         sv.embeds = nullptr;
     }
     sv.spans.clear();
+}
+
+void MuseGlimmerModel::clear_slot_vision(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        MgTpCmd cmd{};
+        cmd.op = MgTpOp::ClearSlotVision;
+        cmd.slot_id = slot_id;
+        tp_comm.ctrl.broadcast_bytes(&cmd, sizeof(cmd));
+    }
+    clear_slot_vision_local(slot_id);
 }
 
 }

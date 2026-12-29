@@ -256,4 +256,27 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
     int I,
     cudaStream_t stream);
 
+void launch_mg_rdma_pack_bf16_signal(
+    const __nv_bfloat16* src,
+    uint16_t* send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* d_seq_counter,
+    uint32_t* ctrl_elems,
+    uint32_t* ctrl_doorbell,
+    cudaStream_t stream);
+
+void launch_mg_rdma_wait_add_bf16(
+    const uint16_t* send_arena,
+    const uint16_t* recv_arena,
+    __nv_bfloat16* dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* d_seq_counter,
+    const uint32_t* ctrl_done,
+    uint32_t* ctrl_abort,
+    cudaStream_t stream);
+
 }

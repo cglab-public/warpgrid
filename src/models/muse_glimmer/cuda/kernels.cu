@@ -4131,4 +4131,281 @@ void launch_mg_swiglu_quant_nvfp4_swiz(
         gate, up, out_fp4, out_sc_swiz, M, M_pad, M_s_pad, I);
 }
 
+namespace {
+
+__device__ __forceinline__ void mg_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t mg_ld_acquire_sys_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ uint64_t mg_rdma_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+static constexpr uint64_t kMgRdmaSpinTimeoutNs = 30ULL * 1000000000ULL;
+
+__device__ __forceinline__ uint32_t mg_rdma_wait_seq_or_abort(
+    const uint32_t* ctrl_done,
+    uint32_t cur_seq,
+    const uint32_t* ctrl_abort) {
+    const uint64_t t0 = mg_rdma_globaltimer_ns();
+    uint32_t iter = 0u;
+    while (static_cast<int32_t>(mg_ld_acquire_sys_u32(ctrl_done) - cur_seq) < 0) {
+        if ((++iter & 63u) == 0u) {
+            if (mg_ld_acquire_sys_u32(ctrl_abort) != 0u) return 1u;
+            if ((mg_rdma_globaltimer_ns() - t0) > kMgRdmaSpinTimeoutNs) return 1u;
+        }
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ uint16_t mg_bf16_add_bits(uint16_t a_bits, uint16_t b_bits) {
+    const float a = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&a_bits));
+    const float b = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b_bits));
+    const __nv_bfloat16 sum = __float2bfloat16_rn(a + b);
+    return *reinterpret_cast<const uint16_t*>(&sum);
+}
+
+__global__ void mg_rdma_pack_bf16_signal_kernel(
+    const uint16_t* __restrict__ src,
+    uint16_t* __restrict__ send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* __restrict__ d_seq_counter,
+    uint32_t* __restrict__ ctrl_elems,
+    uint32_t* __restrict__ ctrl_doorbell) {
+    const uint32_t next_seq = *d_seq_counter + 1u;
+    const uint32_t slot = next_seq & slot_mask;
+    uint16_t* dst = send_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t gid = blockIdx.x * blockDim.x + tid;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t n4 = elems >> 2;
+    const uint2* s2 = reinterpret_cast<const uint2*>(src);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = gid; i < n4; i += stride) {
+        d2[i] = s2[i];
+    }
+    for (uint32_t i = (n4 << 2) + gid; i < elems; i += stride) {
+        dst[i] = src[i];
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        __threadfence_system();
+        if (gridDim.x == 1u || (atomicAdd(d_seq_counter + 1u, 1u) + 1u) == gridDim.x) {
+            if (gridDim.x > 1u) d_seq_counter[1] = 0u;
+            *d_seq_counter = next_seq;
+            *ctrl_elems = elems;
+            __threadfence_system();
+            mg_st_release_sys_u32(ctrl_doorbell, next_seq);
+        }
+    }
+}
+
+__global__ void mg_rdma_pack_bf16_multi_kernel(
+    const uint16_t* __restrict__ src,
+    uint16_t* __restrict__ send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* __restrict__ d_seq_counter) {
+    const uint32_t next_seq = *d_seq_counter + 1u;
+    const uint32_t slot = next_seq & slot_mask;
+    uint16_t* dst = send_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t n4 = elems >> 2;
+    const uint2* s2 = reinterpret_cast<const uint2*>(src);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = gid; i < n4; i += stride) {
+        d2[i] = s2[i];
+    }
+    for (uint32_t i = (n4 << 2) + gid; i < elems; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void mg_rdma_doorbell_signal_kernel(
+    uint32_t elems,
+    uint32_t* __restrict__ d_seq_counter,
+    uint32_t* __restrict__ ctrl_elems,
+    uint32_t* __restrict__ ctrl_doorbell) {
+    if (threadIdx.x == 0u) {
+        const uint32_t next_seq = *d_seq_counter + 1u;
+        *d_seq_counter = next_seq;
+        *ctrl_elems = elems;
+        __threadfence_system();
+        mg_st_release_sys_u32(ctrl_doorbell, next_seq);
+    }
+}
+
+__global__ void mg_rdma_wait_only_kernel(
+    const uint32_t* __restrict__ d_seq_counter,
+    const uint32_t* __restrict__ ctrl_done,
+    uint32_t* __restrict__ ctrl_abort) {
+    if (threadIdx.x == 0u) {
+        const uint32_t cur_seq = *d_seq_counter;
+        if (mg_rdma_wait_seq_or_abort(ctrl_done, cur_seq, ctrl_abort) != 0u) {
+            mg_st_release_sys_u32(ctrl_abort, 1u);
+        }
+    }
+}
+
+__global__ void mg_rdma_add_bf16_multi_kernel(
+    const uint16_t* __restrict__ send_arena,
+    const uint16_t* __restrict__ recv_arena,
+    uint16_t* __restrict__ dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* __restrict__ d_seq_counter,
+    const uint32_t* __restrict__ ctrl_abort) {
+    if (mg_ld_acquire_sys_u32(ctrl_abort) != 0u) return;
+    const uint32_t cur_seq = *d_seq_counter;
+    const uint32_t slot = cur_seq & slot_mask;
+    const uint16_t* local_bf16 = send_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint16_t* peer_bf16 = recv_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t n4 = elems >> 2;
+    const uint2* a2 = reinterpret_cast<const uint2*>(local_bf16);
+    const uint2* b2 = reinterpret_cast<const uint2*>(peer_bf16);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = gid; i < n4; i += stride) {
+        const uint2 av = a2[i];
+        uint2 bv;
+        asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(bv.x), "=r"(bv.y) : "l"(b2 + i));
+        uint2 r;
+        const uint16_t r0 = mg_bf16_add_bits(static_cast<uint16_t>(av.x & 0xFFFFu), static_cast<uint16_t>(bv.x & 0xFFFFu));
+        const uint16_t r1 = mg_bf16_add_bits(static_cast<uint16_t>(av.x >> 16), static_cast<uint16_t>(bv.x >> 16));
+        const uint16_t r2 = mg_bf16_add_bits(static_cast<uint16_t>(av.y & 0xFFFFu), static_cast<uint16_t>(bv.y & 0xFFFFu));
+        const uint16_t r3 = mg_bf16_add_bits(static_cast<uint16_t>(av.y >> 16), static_cast<uint16_t>(bv.y >> 16));
+        r.x = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+        r.y = static_cast<uint32_t>(r2) | (static_cast<uint32_t>(r3) << 16);
+        d2[i] = r;
+    }
+    for (uint32_t i = (n4 << 2) + gid; i < elems; i += stride) {
+        uint16_t pv;
+        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pv) : "l"(peer_bf16 + i));
+        dst[i] = mg_bf16_add_bits(local_bf16[i], pv);
+    }
+}
+
+__global__ void mg_rdma_wait_add_bf16_kernel(
+    const uint16_t* __restrict__ send_arena,
+    const uint16_t* __restrict__ recv_arena,
+    uint16_t* __restrict__ dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* __restrict__ d_seq_counter,
+    const uint32_t* __restrict__ ctrl_done,
+    uint32_t* __restrict__ ctrl_abort) {
+    const uint32_t cur_seq = *d_seq_counter;
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) {
+        s_aborted = mg_rdma_wait_seq_or_abort(ctrl_done, cur_seq, ctrl_abort);
+        if (s_aborted != 0u) {
+            mg_st_release_sys_u32(ctrl_abort, 1u);
+        }
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+    const uint32_t slot = cur_seq & slot_mask;
+    const uint16_t* local_bf16 = send_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint16_t* peer_bf16 = recv_arena + static_cast<size_t>(slot) * slot_elems;
+    const uint32_t n4 = elems >> 2;
+    const uint2* a2 = reinterpret_cast<const uint2*>(local_bf16);
+    const uint2* b2 = reinterpret_cast<const uint2*>(peer_bf16);
+    uint2* d2 = reinterpret_cast<uint2*>(dst);
+    for (uint32_t i = tid; i < n4; i += blockDim.x) {
+        const uint2 av = a2[i];
+        uint2 bv;
+        asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(bv.x), "=r"(bv.y) : "l"(b2 + i));
+        uint2 r;
+        const uint16_t r0 = mg_bf16_add_bits(static_cast<uint16_t>(av.x & 0xFFFFu), static_cast<uint16_t>(bv.x & 0xFFFFu));
+        const uint16_t r1 = mg_bf16_add_bits(static_cast<uint16_t>(av.x >> 16), static_cast<uint16_t>(bv.x >> 16));
+        const uint16_t r2 = mg_bf16_add_bits(static_cast<uint16_t>(av.y & 0xFFFFu), static_cast<uint16_t>(bv.y & 0xFFFFu));
+        const uint16_t r3 = mg_bf16_add_bits(static_cast<uint16_t>(av.y >> 16), static_cast<uint16_t>(bv.y >> 16));
+        r.x = static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16);
+        r.y = static_cast<uint32_t>(r2) | (static_cast<uint32_t>(r3) << 16);
+        d2[i] = r;
+    }
+    for (uint32_t i = (n4 << 2) + tid; i < elems; i += blockDim.x) {
+        uint16_t pv;
+        asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(pv) : "l"(peer_bf16 + i));
+        dst[i] = mg_bf16_add_bits(local_bf16[i], pv);
+    }
+}
+
+}
+
+void launch_mg_rdma_pack_bf16_signal(
+    const __nv_bfloat16* src,
+    uint16_t* send_arena,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    uint32_t* d_seq_counter,
+    uint32_t* ctrl_elems,
+    uint32_t* ctrl_doorbell,
+    cudaStream_t stream) {
+    if (elems == 0u) return;
+    const uint16_t* src_u16 = reinterpret_cast<const uint16_t*>(src);
+    if (elems >= 65536u) {
+        const uint32_t n4 = (elems + 3u) >> 2;
+        uint32_t blocks = (n4 + 255u) / 256u;
+        if (blocks > 32u) blocks = 32u;
+        if (blocks < 1u) blocks = 1u;
+        mg_rdma_pack_bf16_multi_kernel<<<blocks, 256, 0, stream>>>(
+            src_u16, send_arena, elems, slot_elems, slot_mask, d_seq_counter);
+        mg_rdma_doorbell_signal_kernel<<<1, 32, 0, stream>>>(
+            elems, d_seq_counter, ctrl_elems, ctrl_doorbell);
+        return;
+    }
+    const uint32_t n4 = elems >> 2;
+    const uint32_t pblk = std::min<uint32_t>(16u, std::max<uint32_t>(1u, (n4 + 255u) / 256u));
+    mg_rdma_pack_bf16_signal_kernel<<<pblk, 256, 0, stream>>>(
+        src_u16, send_arena, elems, slot_elems, slot_mask, d_seq_counter, ctrl_elems, ctrl_doorbell);
+}
+
+void launch_mg_rdma_wait_add_bf16(
+    const uint16_t* send_arena,
+    const uint16_t* recv_arena,
+    __nv_bfloat16* dst,
+    uint32_t elems,
+    uint32_t slot_elems,
+    uint32_t slot_mask,
+    const uint32_t* d_seq_counter,
+    const uint32_t* ctrl_done,
+    uint32_t* ctrl_abort,
+    cudaStream_t stream) {
+    if (elems == 0u) return;
+    uint16_t* dst_u16 = reinterpret_cast<uint16_t*>(dst);
+    if (elems >= 65536u) {
+        mg_rdma_wait_only_kernel<<<1, 32, 0, stream>>>(d_seq_counter, ctrl_done, ctrl_abort);
+        const uint32_t n4 = (elems + 3u) >> 2;
+        uint32_t blocks = (n4 + 255u) / 256u;
+        if (blocks > 32u) blocks = 32u;
+        if (blocks < 1u) blocks = 1u;
+        mg_rdma_add_bf16_multi_kernel<<<blocks, 256, 0, stream>>>(
+            send_arena, recv_arena, dst_u16, elems, slot_elems, slot_mask, d_seq_counter, ctrl_abort);
+        return;
+    }
+    mg_rdma_wait_add_bf16_kernel<<<1, 256, 0, stream>>>(
+        send_arena, recv_arena, dst_u16, elems, slot_elems, slot_mask, d_seq_counter, ctrl_done, ctrl_abort);
+}
+
 }

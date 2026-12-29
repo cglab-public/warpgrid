@@ -155,6 +155,7 @@ public:
     std::string tp_master;
     DsTpNcclComm tp_comm;
     bool tp_workers_shutdown_ = false;
+    int rdma_big_buf_ = 0;
     bool tp_failed_over_ = false;
     int tp_q_heads_ = 0;
     int tp_q_head_start_ = 0;
@@ -452,6 +453,12 @@ private:
         ForwardSampled = 8,
         ForwardBatchDecodeSampled = 9,
         PpRebalance = 10,
+        ForwardVerifyGreedy = 11,
+        ForwardBatchVerifyGreedy = 12,
+        ForwardVerifySampled = 13,
+        ForwardBatchVerifySampled = 14,
+        SetSlotVision = 15,
+        ClearSlotVision = 16,
     };
     struct MgTpCmd {
         MgTpOp op = MgTpOp::Shutdown;
@@ -460,6 +467,18 @@ private:
         int32_t slot_id = 0;
         uint32_t flags = 0;
     };
+    void check_rdma_ok() const;
+    void allreduce_sub_out_bf16(__nv_bfloat16* buf, size_t elems);
+    void forward_verify_greedy_impl(
+        const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id, int aux_tok_offset);
+    void forward_verify_logits_gpu_only(
+        const int32_t* h_tokens, int L, int start_pos, int slot_id, int aux_tok_offset);
+    void clear_slot_vision_local(int slot_id);
+    void set_slot_vision_local(
+        int slot_id,
+        const std::vector<muse_glimmer_vision::ImageSpan>& spans,
+        const uint16_t* h_embeds,
+        size_t total_rows);
     void* gpu_alloc(size_t bytes);
     MuseGlimmerVisionLinearCuda load_vision_linear_cuda(const std::string& prefix, int N, int K);
     void load_vision_cuda(const std::string& model_dir);

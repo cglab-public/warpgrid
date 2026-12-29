@@ -857,6 +857,7 @@ public:
     bool active() const { return active_; }
     bool big_active() const { return active_ && big_active_; }
     bool faulted() const { return fault_.load(std::memory_order_acquire); }
+    bool aborted() const { return ctrl_host_ && ctrl_host_->abort_flag.load(std::memory_order_acquire) != 0u; }
     uint32_t max_elems() const { return kSlotElems; }
     uint32_t big_max_elems() const { return kBigBufElems; }
     uint16_t* send_dev() const { return send_dev_; }

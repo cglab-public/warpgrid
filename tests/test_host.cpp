@@ -47875,6 +47875,103 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(false, false, true));
         EXPECT_TRUE(ink::muse_glimmer_vision::should_load_vision(false, true, true));
     });
+    run_test("muse_glimmer_tp_plan", []() {
+        ink::MuseGlimmerConfig cfg;
+        cfg.is_sliding_layer.assign(cfg.num_hidden_layers, false);
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.is_sliding_layer[i] = ((i % 4) != 3);
+        }
+        EXPECT_EQ(cfg.num_sliding_layers(), 39);
+        EXPECT_EQ(cfg.num_full_layers(), 13);
+
+        auto p1 = ink::MuseGlimmerTpPlan::make(cfg, 1, 0);
+        EXPECT_EQ(p1.tp_size, 1);
+        EXPECT_EQ(p1.tp_rank, 0);
+        EXPECT_EQ(p1.q_heads, 32);
+        EXPECT_EQ(p1.q_head_start, 0);
+        EXPECT_EQ(p1.kv_heads, 2);
+        EXPECT_EQ(p1.kv_head_start, 0);
+        EXPECT_EQ(p1.inter_local, 19968);
+        EXPECT_EQ(p1.inter_start, 0);
+        EXPECT_EQ(p1.q_dim_local, 4096);
+        EXPECT_EQ(p1.kv_dim_local, 256);
+
+        auto p2_r0 = ink::MuseGlimmerTpPlan::make(cfg, 2, 0);
+        auto p2_r1 = ink::MuseGlimmerTpPlan::make(cfg, 2, 1);
+        EXPECT_EQ(p2_r0.q_heads, 16);
+        EXPECT_EQ(p2_r0.q_head_start, 0);
+        EXPECT_EQ(p2_r0.kv_heads, 1);
+        EXPECT_EQ(p2_r0.kv_head_start, 0);
+        EXPECT_EQ(p2_r0.inter_local, 9984);
+        EXPECT_EQ(p2_r0.inter_start, 0);
+        EXPECT_EQ(p2_r0.q_dim_local, 2048);
+        EXPECT_EQ(p2_r0.kv_dim_local, 128);
+        EXPECT_EQ(p2_r0.inter_local % 256, 0);
+        EXPECT_EQ(p2_r0.q_dim_local % 256, 0);
+
+        EXPECT_EQ(p2_r1.q_heads, 16);
+        EXPECT_EQ(p2_r1.q_head_start, 16);
+        EXPECT_EQ(p2_r1.kv_heads, 1);
+        EXPECT_EQ(p2_r1.kv_head_start, 1);
+        EXPECT_EQ(p2_r1.inter_local, 9984);
+        EXPECT_EQ(p2_r1.inter_start, 9984);
+        EXPECT_EQ(p2_r1.q_dim_local, 2048);
+        EXPECT_EQ(p2_r1.kv_dim_local, 128);
+
+        const size_t kv_tp1_262k_4 = p1.kv_bytes_per_rank(cfg, 262144, 2048, 4);
+        const size_t kv_tp2_262k_4 = p2_r0.kv_bytes_per_rank(cfg, 262144, 2048, 4);
+        EXPECT_EQ(kv_tp2_262k_4 * 2u, kv_tp1_262k_4);
+        EXPECT_EQ(kv_tp2_262k_4, p2_r1.kv_bytes_per_rank(cfg, 262144, 2048, 4));
+
+        const size_t kv_tp2_1m_8 = p2_r0.kv_bytes_per_rank(cfg, 1048576, 2048, 8);
+        const size_t kv_tp1_1m_8 = p1.kv_bytes_per_rank(cfg, 1048576, 2048, 8);
+        EXPECT_EQ(kv_tp2_1m_8 * 2u, kv_tp1_1m_8);
+        EXPECT_TRUE(kv_tp2_1m_8 > (50ull << 30));
+        EXPECT_TRUE(kv_tp2_1m_8 < (60ull << 30));
+
+        EXPECT_TRUE(std::fabs(p2_r0.kv_bytes_per_token_per_rank(cfg) - 6656.0) <= 1e-6);
+        EXPECT_TRUE(std::fabs(p1.kv_bytes_per_token_per_rank(cfg) - 13312.0) <= 1e-6);
+
+        EXPECT_TRUE(ink::muse_glimmer_tp_graph_fits(1, false, 16, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(ink::muse_glimmer_tp_graph_fits(2, true, 1, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(ink::muse_glimmer_tp_graph_fits(2, true, 8, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(ink::muse_glimmer_tp_graph_fits(2, true, 128, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(!ink::muse_glimmer_tp_graph_fits(2, false, 1, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(!ink::muse_glimmer_tp_graph_fits(2, true, 512, cfg.hidden_size, 262144u));
+        EXPECT_TRUE(!ink::muse_glimmer_tp_graph_fits(4, true, 1, cfg.hidden_size, 262144u));
+
+        auto p4_r2 = ink::MuseGlimmerTpPlan::make(cfg, 4, 2);
+        EXPECT_EQ(p4_r2.q_heads, 8);
+        EXPECT_EQ(p4_r2.q_head_start, 16);
+        EXPECT_EQ(p4_r2.kv_heads, 1);
+        EXPECT_EQ(p4_r2.kv_head_start, 1);
+        EXPECT_EQ(p4_r2.inter_local, 4992);
+
+        auto expect_throws = [](auto&& fn) {
+            bool threw = false;
+            try { fn(); } catch (const std::runtime_error&) { threw = true; }
+            EXPECT_TRUE(threw);
+        };
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(cfg, 0, 0); });
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(cfg, -2, 0); });
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(cfg, 2, -1); });
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(cfg, 2, 2); });
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(cfg, 3, 0); });
+
+        ink::MuseGlimmerConfig bad_inter = cfg;
+        bad_inter.intermediate_size = 192;
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(bad_inter, 2, 0); });
+
+        ink::MuseGlimmerConfig bad_qdim = cfg;
+        bad_qdim.num_attention_heads = 2;
+        bad_qdim.head_dim = 32;
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(bad_qdim, 2, 0); });
+
+        ink::MuseGlimmerConfig bad_kv = cfg;
+        bad_kv.num_attention_heads = 12;
+        bad_kv.num_key_value_heads = 3;
+        expect_throws([&]() { (void)ink::MuseGlimmerTpPlan::make(bad_kv, 2, 0); });
+    });
     run_test("dspark_batch_monotonic_latency_unpoison", []() {
         double ms[13] = {};
         for (int tv = 2; tv <= 10; ++tv) {

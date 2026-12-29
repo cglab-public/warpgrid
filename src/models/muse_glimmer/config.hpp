@@ -416,4 +416,95 @@ inline constexpr int muse_glimmer_rocm_edit_copy_max_k(
     if (lim_rem < k) k = lim_rem;
     return (k > 0) ? k : 0;
 }
+
+inline constexpr bool muse_glimmer_tp_graph_fits(
+    int tp_size, bool rdma_active, int rows, int hidden_size, size_t rdma_slot_elems) {
+    if (tp_size <= 1) return true;
+    if (tp_size != 2 || !rdma_active || rows <= 0 || hidden_size <= 0 || rdma_slot_elems == 0u) {
+        return false;
+    }
+    return static_cast<size_t>(rows) * static_cast<size_t>(hidden_size) <= rdma_slot_elems * 4u;
+}
+
+struct MuseGlimmerTpPlan {
+    int tp_size = 1;
+    int tp_rank = 0;
+    int q_heads = 0;
+    int q_head_start = 0;
+    int kv_heads = 0;
+    int kv_head_start = 0;
+    int inter_local = 0;
+    int inter_start = 0;
+    int q_dim_local = 0;
+    int kv_dim_local = 0;
+
+    static MuseGlimmerTpPlan make(const MuseGlimmerConfig& cfg, int tp_size, int tp_rank) {
+        if (tp_size < 1) {
+            throw std::runtime_error("tp_size must be >= 1");
+        }
+        if (tp_rank < 0 || tp_rank >= tp_size) {
+            throw std::runtime_error("tp_rank out of range");
+        }
+        if (cfg.head_dim <= 0 || (cfg.head_dim & 15) != 0) {
+            throw std::runtime_error("MuseGlimmer head_dim must be positive and 16-aligned");
+        }
+        if (cfg.num_attention_heads <= 0 || (cfg.num_attention_heads % tp_size) != 0) {
+            throw std::runtime_error("MuseGlimmer num_attention_heads not divisible by tp_size");
+        }
+        if (cfg.num_key_value_heads <= 0) {
+            throw std::runtime_error("MuseGlimmer num_key_value_heads must be positive");
+        }
+        if (cfg.intermediate_size <= 0 || (cfg.intermediate_size % tp_size) != 0) {
+            throw std::runtime_error("MuseGlimmer intermediate_size not divisible by tp_size");
+        }
+
+        MuseGlimmerTpPlan p;
+        p.tp_size = tp_size;
+        p.tp_rank = tp_rank;
+        p.q_heads = cfg.num_attention_heads / tp_size;
+        p.q_head_start = tp_rank * p.q_heads;
+        p.q_dim_local = p.q_heads * cfg.head_dim;
+        p.inter_local = cfg.intermediate_size / tp_size;
+        p.inter_start = tp_rank * p.inter_local;
+
+        if (tp_size > 1 && (p.inter_local % 64) != 0) {
+            throw std::runtime_error("MuseGlimmer sharded intermediate_size must be 64-aligned for NVFP4");
+        }
+        if (tp_size > 1 && (p.q_dim_local % 64) != 0) {
+            throw std::runtime_error("MuseGlimmer sharded q_dim must be 64-aligned for NVFP4");
+        }
+
+        if (cfg.num_key_value_heads >= tp_size && (cfg.num_key_value_heads % tp_size) == 0) {
+            p.kv_heads = cfg.num_key_value_heads / tp_size;
+            p.kv_head_start = tp_rank * p.kv_heads;
+        } else if ((tp_size % cfg.num_key_value_heads) == 0) {
+            p.kv_heads = 1;
+            p.kv_head_start = (tp_rank * cfg.num_key_value_heads) / tp_size;
+        } else {
+            throw std::runtime_error("MuseGlimmer num_key_value_heads incompatible with tp_size");
+        }
+        p.kv_dim_local = p.kv_heads * cfg.head_dim;
+        return p;
+    }
+
+    size_t kv_bytes_per_rank(
+        const MuseGlimmerConfig& cfg,
+        int max_seq_len,
+        int max_batch_tokens,
+        int n_slots) const {
+        if (max_seq_len <= 0 || n_slots <= 0) return 0u;
+        const size_t sliding_cap = static_cast<size_t>(cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens));
+        const size_t full_cap = static_cast<size_t>(max_seq_len);
+        const size_t n_sliding = static_cast<size_t>(cfg.num_sliding_layers());
+        const size_t n_full = static_cast<size_t>(cfg.num_full_layers());
+        const size_t per_tok_kv_bytes = static_cast<size_t>(kv_dim_local) * sizeof(uint16_t) * 2u;
+        const size_t per_slot_bytes = (n_sliding * sliding_cap + n_full * full_cap) * per_tok_kv_bytes;
+        return per_slot_bytes * static_cast<size_t>(n_slots);
+    }
+
+    double kv_bytes_per_token_per_rank(const MuseGlimmerConfig& cfg) const {
+        return static_cast<double>(cfg.num_full_layers()) *
+               static_cast<double>(kv_dim_local) * 2.0 * 2.0;
+    }
+};
 }
