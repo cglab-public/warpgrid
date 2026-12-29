@@ -1116,7 +1116,7 @@ struct QuantLinearTile16DualCol {
                 half2 x23 = *reinterpret_cast<device const half2*>(xm + kbase + r0 + 8u);
                 float4 xv = float4(float(x01.x), float(x01.y), float(x23.x), float(x23.y));
                 typename TileDecoder::Regs regs;
-                TileDecoder::load_regs(tptr, lane, regs);
+                TileDecoder::load_regs_ctx(tptr, lane, ctx, regs);
                 half4 w_lo, w_hi;
                 TileDecoder::decode_pair_half4(regs, ctx, w_lo, w_hi);
                 acc_lo += dot(xv, float4(w_lo));
@@ -1395,98 +1395,190 @@ struct QuantLinearTile16DualCol {
         typename TileDecoder::LaneCtx ctx = TileDecoder::make_ctx(lane);
         ulong row_stride = ulong(tiles_n) * ulong(TileDecoder::kTileWords);
 
-        for (uint m_off = 0u; m_off < M; m_off += 4u) {
-            uint tile_m = min(4u, M - m_off);
+        if (M <= 4u || N < 32768u) {
+            for (uint m_off = 0u; m_off < M; m_off += 4u) {
+                uint tile_m = min(4u, M - m_off);
+                float lo0 = 0.0f, lo1 = 0.0f, lo2 = 0.0f, lo3 = 0.0f;
+                float hi0 = 0.0f, hi1 = 0.0f, hi2 = 0.0f, hi3 = 0.0f;
+                if (tk_start < tk_end) {
+                    device const uint* tptr = tbase + (ulong(tk_start) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
+                    device const half* xm0 = xh + ulong(m_off) * ulong(K) + ulong(r0);
+                    device const half* xm1 = (tile_m > 1u) ? (xm0 + ulong(K)) : xm0;
+                    device const half* xm2 = (tile_m > 2u) ? (xm0 + ulong(K) * 2ul) : xm0;
+                    device const half* xm3 = (tile_m > 3u) ? (xm0 + ulong(K) * 3ul) : xm0;
+                    for (uint tk = tk_start; tk < tk_end; ++tk, tptr += row_stride) {
+                        typename TileDecoder::Regs cur_regs;
+                        TileDecoder::load_regs_ctx(tptr, lane, ctx, cur_regs);
+                        half4 w_lo, w_hi;
+                        TileDecoder::decode_pair_half4(cur_regs, ctx, w_lo, w_hi);
+                        float4 wlo = float4(w_lo);
+                        float4 whi = float4(w_hi);
+                        uint kbase = tk << 4u;
+                        {
+                            half2 a = *reinterpret_cast<device const half2*>(xm0 + kbase);
+                            half2 b = *reinterpret_cast<device const half2*>(xm0 + kbase + 8u);
+                            float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                            lo0 += dot(xv, wlo);
+                            hi0 += dot(xv, whi);
+                        }
+                        if (tile_m > 1u) {
+                            half2 a = *reinterpret_cast<device const half2*>(xm1 + kbase);
+                            half2 b = *reinterpret_cast<device const half2*>(xm1 + kbase + 8u);
+                            float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                            lo1 += dot(xv, wlo);
+                            hi1 += dot(xv, whi);
+                        }
+                        if (tile_m > 2u) {
+                            half2 a = *reinterpret_cast<device const half2*>(xm2 + kbase);
+                            half2 b = *reinterpret_cast<device const half2*>(xm2 + kbase + 8u);
+                            float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                            lo2 += dot(xv, wlo);
+                            hi2 += dot(xv, whi);
+                        }
+                        if (tile_m > 3u) {
+                            half2 a = *reinterpret_cast<device const half2*>(xm3 + kbase);
+                            half2 b = *reinterpret_cast<device const half2*>(xm3 + kbase + 8u);
+                            float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                            lo3 += dot(xv, wlo);
+                            hi3 += dot(xv, whi);
+                        }
+                    }
+                }
+                lo0 += simd_shuffle_xor(lo0, ushort(1)); lo0 += simd_shuffle_xor(lo0, ushort(2));
+                hi0 += simd_shuffle_xor(hi0, ushort(1)); hi0 += simd_shuffle_xor(hi0, ushort(2));
+                if ((lane & 3u) == 0u) {
+                    ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 0u)) * ulong(N) + ulong(tn << 4u);
+                    yh_partial[out_off + c0] = lo0;
+                    yh_partial[out_off + c0 + 8u] = hi0;
+                }
+                if (tile_m > 1u) {
+                    lo1 += simd_shuffle_xor(lo1, ushort(1)); lo1 += simd_shuffle_xor(lo1, ushort(2));
+                    hi1 += simd_shuffle_xor(hi1, ushort(1)); hi1 += simd_shuffle_xor(hi1, ushort(2));
+                    if ((lane & 3u) == 0u) {
+                        ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 1u)) * ulong(N) + ulong(tn << 4u);
+                        yh_partial[out_off + c0] = lo1;
+                        yh_partial[out_off + c0 + 8u] = hi1;
+                    }
+                }
+                if (tile_m > 2u) {
+                    lo2 += simd_shuffle_xor(lo2, ushort(1)); lo2 += simd_shuffle_xor(lo2, ushort(2));
+                    hi2 += simd_shuffle_xor(hi2, ushort(1)); hi2 += simd_shuffle_xor(hi2, ushort(2));
+                    if ((lane & 3u) == 0u) {
+                        ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 2u)) * ulong(N) + ulong(tn << 4u);
+                        yh_partial[out_off + c0] = lo2;
+                        yh_partial[out_off + c0 + 8u] = hi2;
+                    }
+                }
+                if (tile_m > 3u) {
+                    lo3 += simd_shuffle_xor(lo3, ushort(1)); lo3 += simd_shuffle_xor(lo3, ushort(2));
+                    hi3 += simd_shuffle_xor(hi3, ushort(1)); hi3 += simd_shuffle_xor(hi3, ushort(2));
+                    if ((lane & 3u) == 0u) {
+                        ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 3u)) * ulong(N) + ulong(tn << 4u);
+                        yh_partial[out_off + c0] = lo3;
+                        yh_partial[out_off + c0 + 8u] = hi3;
+                    }
+                }
+            }
+            return;
+        }
+
+        for (uint m_off = 0u; m_off < M; m_off += 8u) {
+            uint tile_m = min(8u, M - m_off);
             float lo0 = 0.0f, lo1 = 0.0f, lo2 = 0.0f, lo3 = 0.0f;
+            float lo4 = 0.0f, lo5 = 0.0f, lo6 = 0.0f, lo7 = 0.0f;
             float hi0 = 0.0f, hi1 = 0.0f, hi2 = 0.0f, hi3 = 0.0f;
+            float hi4 = 0.0f, hi5 = 0.0f, hi6 = 0.0f, hi7 = 0.0f;
 
             if (tk_start < tk_end) {
                 device const uint* tptr = tbase + (ulong(tk_start) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
-                device const half* xm0 = xh + ulong(m_off + 0u) * ulong(K) + ulong(r0);
-                device const half* xm1 = (tile_m > 1u) ? (xh + ulong(m_off + 1u) * ulong(K) + ulong(r0)) : xm0;
-                device const half* xm2 = (tile_m > 2u) ? (xh + ulong(m_off + 2u) * ulong(K) + ulong(r0)) : xm0;
-                device const half* xm3 = (tile_m > 3u) ? (xh + ulong(m_off + 3u) * ulong(K) + ulong(r0)) : xm0;
+                device const half* xbase = xh + ulong(m_off) * ulong(K) + ulong(r0);
+                ulong k_str = ulong(K);
 
-                typename TileDecoder::Regs cur_regs;
-                TileDecoder::load_regs(tptr, lane, cur_regs);
-
-                for (uint tk = tk_start; tk < tk_end; ++tk) {
-                    typename TileDecoder::Regs next_regs;
-                    if (tk + 1u < tk_end) {
-                        TileDecoder::load_regs(tptr + row_stride, lane, next_regs);
-                    }
+                for (uint tk = tk_start; tk < tk_end; ++tk, tptr += row_stride) {
+                    typename TileDecoder::Regs cur_regs;
+                    TileDecoder::load_regs_ctx(tptr, lane, ctx, cur_regs);
                     half4 w_lo, w_hi;
                     TileDecoder::decode_pair_half4(cur_regs, ctx, w_lo, w_hi);
                     float4 wlo = float4(w_lo);
                     float4 whi = float4(w_hi);
-                    uint kbase = tk << 4u;
+                    device const half* xp = xbase + ulong(tk << 4u);
                     {
-                        half2 a = *reinterpret_cast<device const half2*>(xm0 + kbase);
-                        half2 b = *reinterpret_cast<device const half2*>(xm0 + kbase + 8u);
+                        half2 a = *reinterpret_cast<device const half2*>(xp);
+                        half2 b = *reinterpret_cast<device const half2*>(xp + 8u);
                         float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
-                        lo0 += dot(xv, wlo);
-                        hi0 += dot(xv, whi);
+                        lo0 += dot(xv, wlo); hi0 += dot(xv, whi);
                     }
                     if (tile_m > 1u) {
-                        half2 a = *reinterpret_cast<device const half2*>(xm1 + kbase);
-                        half2 b = *reinterpret_cast<device const half2*>(xm1 + kbase + 8u);
+                        device const half* x1 = xp + k_str;
+                        half2 a = *reinterpret_cast<device const half2*>(x1);
+                        half2 b = *reinterpret_cast<device const half2*>(x1 + 8u);
                         float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
-                        lo1 += dot(xv, wlo);
-                        hi1 += dot(xv, whi);
+                        lo1 += dot(xv, wlo); hi1 += dot(xv, whi);
                     }
                     if (tile_m > 2u) {
-                        half2 a = *reinterpret_cast<device const half2*>(xm2 + kbase);
-                        half2 b = *reinterpret_cast<device const half2*>(xm2 + kbase + 8u);
+                        device const half* x2 = xp + k_str * 2ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x2);
+                        half2 b = *reinterpret_cast<device const half2*>(x2 + 8u);
                         float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
-                        lo2 += dot(xv, wlo);
-                        hi2 += dot(xv, whi);
+                        lo2 += dot(xv, wlo); hi2 += dot(xv, whi);
                     }
                     if (tile_m > 3u) {
-                        half2 a = *reinterpret_cast<device const half2*>(xm3 + kbase);
-                        half2 b = *reinterpret_cast<device const half2*>(xm3 + kbase + 8u);
+                        device const half* x3 = xp + k_str * 3ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x3);
+                        half2 b = *reinterpret_cast<device const half2*>(x3 + 8u);
                         float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
-                        lo3 += dot(xv, wlo);
-                        hi3 += dot(xv, whi);
+                        lo3 += dot(xv, wlo); hi3 += dot(xv, whi);
                     }
-                    cur_regs = next_regs;
-                    tptr += row_stride;
+                    if (tile_m > 4u) {
+                        device const half* x4 = xp + k_str * 4ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x4);
+                        half2 b = *reinterpret_cast<device const half2*>(x4 + 8u);
+                        float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                        lo4 += dot(xv, wlo); hi4 += dot(xv, whi);
+                    }
+                    if (tile_m > 5u) {
+                        device const half* x5 = xp + k_str * 5ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x5);
+                        half2 b = *reinterpret_cast<device const half2*>(x5 + 8u);
+                        float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                        lo5 += dot(xv, wlo); hi5 += dot(xv, whi);
+                    }
+                    if (tile_m > 6u) {
+                        device const half* x6 = xp + k_str * 6ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x6);
+                        half2 b = *reinterpret_cast<device const half2*>(x6 + 8u);
+                        float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                        lo6 += dot(xv, wlo); hi6 += dot(xv, whi);
+                    }
+                    if (tile_m > 7u) {
+                        device const half* x7 = xp + k_str * 7ul;
+                        half2 a = *reinterpret_cast<device const half2*>(x7);
+                        half2 b = *reinterpret_cast<device const half2*>(x7 + 8u);
+                        float4 xv = float4(float(a.x), float(a.y), float(b.x), float(b.y));
+                        lo7 += dot(xv, wlo); hi7 += dot(xv, whi);
+                    }
                 }
             }
 
-            lo0 += simd_shuffle_xor(lo0, ushort(1)); lo0 += simd_shuffle_xor(lo0, ushort(2));
-            hi0 += simd_shuffle_xor(hi0, ushort(1)); hi0 += simd_shuffle_xor(hi0, ushort(2));
-            if ((lane & 3u) == 0u) {
-                ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 0u)) * ulong(N) + ulong(tn << 4u);
-                yh_partial[out_off + c0] = lo0;
-                yh_partial[out_off + c0 + 8u] = hi0;
-            }
-            if (tile_m > 1u) {
-                lo1 += simd_shuffle_xor(lo1, ushort(1)); lo1 += simd_shuffle_xor(lo1, ushort(2));
-                hi1 += simd_shuffle_xor(hi1, ushort(1)); hi1 += simd_shuffle_xor(hi1, ushort(2));
-                if ((lane & 3u) == 0u) {
-                    ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 1u)) * ulong(N) + ulong(tn << 4u);
-                    yh_partial[out_off + c0] = lo1;
-                    yh_partial[out_off + c0 + 8u] = hi1;
+            #define STORE_SK_M(IDX, LV, HV) \
+                if (tile_m > (IDX)) { \
+                    (LV) += simd_shuffle_xor((LV), ushort(1)); (LV) += simd_shuffle_xor((LV), ushort(2)); \
+                    (HV) += simd_shuffle_xor((HV), ushort(1)); (HV) += simd_shuffle_xor((HV), ushort(2)); \
+                    if ((lane & 3u) == 0u) { \
+                        ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + (IDX))) * ulong(N) + ulong(tn << 4u); \
+                        yh_partial[out_off + c0] = (LV); \
+                        yh_partial[out_off + c0 + 8u] = (HV); \
+                    } \
                 }
-            }
-            if (tile_m > 2u) {
-                lo2 += simd_shuffle_xor(lo2, ushort(1)); lo2 += simd_shuffle_xor(lo2, ushort(2));
-                hi2 += simd_shuffle_xor(hi2, ushort(1)); hi2 += simd_shuffle_xor(hi2, ushort(2));
-                if ((lane & 3u) == 0u) {
-                    ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 2u)) * ulong(N) + ulong(tn << 4u);
-                    yh_partial[out_off + c0] = lo2;
-                    yh_partial[out_off + c0 + 8u] = hi2;
-                }
-            }
-            if (tile_m > 3u) {
-                lo3 += simd_shuffle_xor(lo3, ushort(1)); lo3 += simd_shuffle_xor(lo3, ushort(2));
-                hi3 += simd_shuffle_xor(hi3, ushort(1)); hi3 += simd_shuffle_xor(hi3, ushort(2));
-                if ((lane & 3u) == 0u) {
-                    ulong out_off = (ulong(sk) * ulong(M) + ulong(m_off + 3u)) * ulong(N) + ulong(tn << 4u);
-                    yh_partial[out_off + c0] = lo3;
-                    yh_partial[out_off + c0 + 8u] = hi3;
-                }
-            }
+            STORE_SK_M(0u, lo0, hi0);
+            STORE_SK_M(1u, lo1, hi1);
+            STORE_SK_M(2u, lo2, hi2);
+            STORE_SK_M(3u, lo3, hi3);
+            STORE_SK_M(4u, lo4, hi4);
+            STORE_SK_M(5u, lo5, hi5);
+            STORE_SK_M(6u, lo6, hi6);
+            STORE_SK_M(7u, lo7, hi7);
+            #undef STORE_SK_M
         }
     }
 
@@ -1555,8 +1647,8 @@ struct QuantLinearTile16DualCol {
             bool valid1 = (tn < tiles_n) && (((tk0 + 1u) << 4u) < K);
             device const uint* tptr0 = tbase + (ulong(tk0) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
             typename TileDecoder::Regs regs0, regs1;
-            if (valid0) TileDecoder::load_regs(tptr0, lane, regs0);
-            if (valid1) TileDecoder::load_regs(tptr0 + row_stride, lane, regs1);
+            if (valid0) TileDecoder::load_regs_ctx(tptr0, lane, ctx, regs0);
+            if (valid1) TileDecoder::load_regs_ctx(tptr0 + row_stride, lane, ctx, regs1);
 
             if (valid0) {
                 half4 w_lo, w_hi;
@@ -1648,6 +1740,199 @@ struct QuantLinearTile16DualCol {
             uint gn = n0 + nc;
             if (gm < M && gn < N) {
                 yh[ulong(gm) * ulong(N) + ulong(gn)] = sC[i];
+            }
+        }
+    }
+
+    static inline void gemm_mpp64x128_rot128_f16(
+        device const half* xh,
+        device const uint* tbase,
+        device const half* svh,
+        device bfloat* y_bf,
+        device float* y_f32,
+        uint M,
+        uint N,
+        uint K,
+        uint out_fp32,
+        float clamp_scale,
+        uint2 tgid,
+        uint tid,
+        uint sg_id,
+        uint lane,
+        threadgroup float* sC)
+    {
+        uint n0 = tgid.x << 7u;
+        uint m0 = tgid.y << 6u;
+        if (n0 >= N || m0 >= M) return;
+
+        threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+        threadgroup half* sB = sA + 64u * 32u;
+
+        uint tiles_n = N >> 4u;
+        uint r0 = (lane & 3u) << 1u;
+        uint c0 = lane >> 2u;
+        uint tn = (n0 >> 4u) + sg_id;
+        uint nb = sg_id << 4u;
+        typename TileDecoder::LaneCtx ctx = TileDecoder::make_ctx(lane);
+        ulong row_stride = ulong(tiles_n) * ulong(TileDecoder::kTileWords);
+
+#if __METAL_VERSION__ >= 400
+        auto tA = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(sA, extents<int32_t, 32, 64>());
+        auto tB = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sB, extents<int32_t, 128, 32>());
+        constexpr auto desc = matmul2d_descriptor(64, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<8>> op;
+        auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+        }
+#else
+        simdgroup_float8x8 acc[4][4];
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+#endif
+
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            for (uint idx = tid; idx < 64u * 8u; idx += 256u) {
+                uint mr = idx >> 3u;
+                uint kc = (idx & 7u) << 2u;
+                uint gm = m0 + mr;
+                uint gk = k0 + kc;
+                threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + mr * 32u + kc);
+                if (gm < M && gk < K) {
+                    *da = *reinterpret_cast<device const half4*>(xh + ulong(gm) * ulong(K) + ulong(gk));
+                } else {
+                    *da = half4(0.0h);
+                }
+            }
+
+            uint tk0 = k0 >> 4u;
+            bool valid0 = (tn < tiles_n) && ((tk0 << 4u) < K);
+            bool valid1 = (tn < tiles_n) && (((tk0 + 1u) << 4u) < K);
+            device const uint* tptr0 = tbase + (ulong(tk0) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
+            typename TileDecoder::Regs regs0, regs1;
+            if (valid0) TileDecoder::load_regs_ctx(tptr0, lane, ctx, regs0);
+            if (valid1) TileDecoder::load_regs_ctx(tptr0 + row_stride, lane, ctx, regs1);
+
+            if (valid0) {
+                half4 w_lo, w_hi;
+                TileDecoder::decode_pair_half4(regs0, ctx, w_lo, w_hi);
+                sB[(r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                sB[(r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                sB[(r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                sB[(r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                sB[(r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                sB[(r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                sB[(r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                sB[(r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+            } else {
+                sB[(r0 + 0u) * 128u + nb + c0] = 0.0h;
+                sB[(r0 + 1u) * 128u + nb + c0] = 0.0h;
+                sB[(r0 + 8u) * 128u + nb + c0] = 0.0h;
+                sB[(r0 + 9u) * 128u + nb + c0] = 0.0h;
+                sB[(r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+            }
+
+            if (valid1) {
+                half4 w_lo, w_hi;
+                TileDecoder::decode_pair_half4(regs1, ctx, w_lo, w_hi);
+                sB[(16u + r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                sB[(16u + r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                sB[(16u + r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                sB[(16u + r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+            } else {
+                sB[(16u + r0 + 0u) * 128u + nb + c0] = 0.0h;
+                sB[(16u + r0 + 1u) * 128u + nb + c0] = 0.0h;
+                sB[(16u + r0 + 8u) * 128u + nb + c0] = 0.0h;
+                sB[(16u + r0 + 9u) * 128u + nb + c0] = 0.0h;
+                sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#if __METAL_VERSION__ >= 400
+            op.run(tA, tB, cOut);
+#else
+            uint sg_r = (sg_id >> 2u) * 32u;
+            uint sg_c = (sg_id & 3u) * 32u;
+            for (uint ks = 0u; ks < 32u; ks += 8u) {
+                simdgroup_half8x8 a0, a1, a2, a3;
+                simdgroup_load(a0, sA + (sg_r + 0u) * 32u + ks, 32u);
+                simdgroup_load(a1, sA + (sg_r + 8u) * 32u + ks, 32u);
+                simdgroup_load(a2, sA + (sg_r + 16u) * 32u + ks, 32u);
+                simdgroup_load(a3, sA + (sg_r + 24u) * 32u + ks, 32u);
+                for (uint ci = 0u; ci < 4u; ++ci) {
+                    simdgroup_half8x8 b0;
+                    simdgroup_load(b0, sB + ks * 128u + sg_c + ci * 8u, 128u);
+                    simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
+                    simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+                    simdgroup_multiply_accumulate(acc[2][ci], a2, b0, acc[2][ci]);
+                    simdgroup_multiply_accumulate(acc[3][ci], a3, b0, acc[3][ci]);
+                }
+            }
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+#if __METAL_VERSION__ >= 400
+        for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+            if (cOut.is_valid_element(i)) {
+                auto idx = cOut.get_multidimensional_index(i);
+                sC[uint(idx[1]) * 128u + uint(idx[0])] = cOut[i];
+            }
+        }
+#else
+        uint sg_r = (sg_id >> 2u) * 32u;
+        uint sg_c = (sg_id & 3u) * 32u;
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            for (uint ci = 0u; ci < 4u; ++ci) {
+                simdgroup_store(acc[ri][ci], sC + (sg_r + ri * 8u) * 128u + sg_c + ci * 8u, 128u);
+            }
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_off = lane << 2u;
+        uint gn = n0 + local_off;
+        half4 sv = (gn < N) ? *reinterpret_cast<device const half4*>(svh + gn) : half4(0.0h);
+        uint tile_m = min(64u, M - m0);
+        for (uint mr = sg_id; mr < tile_m; mr += 8u) {
+            float v0 = sC[mr * 128u + local_off + 0u];
+            float v1 = sC[mr * 128u + local_off + 1u];
+            float v2 = sC[mr * 128u + local_off + 2u];
+            float v3 = sC[mr * 128u + local_off + 3u];
+            qs_fwht128_f4(v0, v1, v2, v3, lane);
+            if (gn < N) {
+                float o0 = v0 * float(sv.x);
+                float o1 = v1 * float(sv.y);
+                float o2 = v2 * float(sv.z);
+                float o3 = v3 * float(sv.w);
+                if (clamp_scale > 0.0f) {
+                    o0 = qs_clamped_relu2(o0, clamp_scale);
+                    o1 = qs_clamped_relu2(o1, clamp_scale);
+                    o2 = qs_clamped_relu2(o2, clamp_scale);
+                    o3 = qs_clamped_relu2(o3, clamp_scale);
+                }
+                ulong out_off = ulong(m0 + mr) * ulong(N) + ulong(gn);
+                if (out_fp32 != 0u) {
+                    *reinterpret_cast<device float4*>(y_f32 + out_off) = float4(o0, o1, o2, o3);
+                } else {
+                    y_bf[out_off + 0ul] = bfloat(o0);
+                    y_bf[out_off + 1ul] = bfloat(o1);
+                    y_bf[out_off + 2ul] = bfloat(o2);
+                    y_bf[out_off + 3ul] = bfloat(o3);
+                }
             }
         }
     }
@@ -1852,6 +2137,9 @@ struct QuantMoETile16DualCol {
         uint n0 = n_blk << 7u;
         if (n0 >= N_e) return;
 
+        threadgroup half* sA_u = reinterpret_cast<threadgroup half*>(sC);
+        threadgroup half* sB_u = sA_u + 64u * 32u;
+
         uint tiles_n = N_e >> 4u;
         uint r0 = (lane & 3u) << 1u;
         uint c0 = lane >> 2u;
@@ -1861,14 +2149,14 @@ struct QuantMoETile16DualCol {
         ulong row_stride = ulong(tiles_n) * ulong(TileDecoder::kTileWords);
 
 #if __METAL_VERSION__ >= 400
-        auto tA = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>(sA, extents<int32_t, 32, 32>());
-        auto tB = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sB, extents<int32_t, 128, 32>());
-        constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        auto tA = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(sA_u, extents<int32_t, 32, 64>());
+        auto tB = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sB_u, extents<int32_t, 128, 32>());
+        constexpr auto desc = matmul2d_descriptor(64, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroups<8>> op;
 #endif
 
-        for (uint m_off = 0u; m_off < count; m_off += 32u) {
-            uint tile_m = min(32u, count - m_off);
+        for (uint m_off = 0u; m_off < count; m_off += 64u) {
+            uint tile_m = min(64u, count - m_off);
 
 #if __METAL_VERSION__ >= 400
             auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
@@ -1876,8 +2164,8 @@ struct QuantMoETile16DualCol {
                 if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
             }
 #else
-            simdgroup_float8x8 acc[2][4];
-            for (uint ri = 0u; ri < 2u; ++ri) {
+            simdgroup_float8x8 acc[4][4];
+            for (uint ri = 0u; ri < 4u; ++ri) {
                 for (uint ci = 0u; ci < 4u; ++ci) {
                     acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 }
@@ -1885,10 +2173,10 @@ struct QuantMoETile16DualCol {
 #endif
 
             for (uint k0 = 0u; k0 < K_e; k0 += 32u) {
-                {
-                    uint mr = tid >> 3u;
-                    uint kc = (tid & 7u) << 2u;
-                    threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + mr * 32u + kc);
+                for (uint idx = tid; idx < 64u * 8u; idx += 256u) {
+                    uint mr = idx >> 3u;
+                    uint kc = (idx & 7u) << 2u;
+                    threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA_u + mr * 32u + kc);
                     if (mr < tile_m && k0 + kc < K_e) {
                         uint slot = uint(sorted_pair_idx[start + m_off + mr]);
                         *da = *reinterpret_cast<device const half4*>(xh + ulong(slot) * ulong(p_K) + ulong(k0 + kc));
@@ -1902,68 +2190,72 @@ struct QuantMoETile16DualCol {
                 bool valid1 = (tn < tiles_n) && (((tk0 + 1u) << 4u) < K_e);
                 device const uint* tptr0 = tbase + (ulong(tk0) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
                 typename TileDecoder::Regs regs0, regs1;
-                if (valid0) TileDecoder::load_regs(tptr0, lane, regs0);
-                if (valid1) TileDecoder::load_regs(tptr0 + row_stride, lane, regs1);
+                if (valid0) TileDecoder::load_regs_ctx(tptr0, lane, ctx, regs0);
+                if (valid1) TileDecoder::load_regs_ctx(tptr0 + row_stride, lane, ctx, regs1);
 
                 if (valid0) {
                     half4 w_lo, w_hi;
                     TileDecoder::decode_pair_half4(regs0, ctx, w_lo, w_hi);
-                    sB[(r0 + 0u) * 128u + nb + c0] = w_lo.x;
-                    sB[(r0 + 1u) * 128u + nb + c0] = w_lo.y;
-                    sB[(r0 + 8u) * 128u + nb + c0] = w_lo.z;
-                    sB[(r0 + 9u) * 128u + nb + c0] = w_lo.w;
-                    sB[(r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
-                    sB[(r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
-                    sB[(r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
-                    sB[(r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+                    sB_u[(r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                    sB_u[(r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                    sB_u[(r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                    sB_u[(r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                    sB_u[(r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                    sB_u[(r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                    sB_u[(r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                    sB_u[(r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
                 } else {
-                    sB[(r0 + 0u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 1u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 8u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 9u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 0u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 1u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 8u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 9u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
                 }
 
                 if (valid1) {
                     half4 w_lo, w_hi;
                     TileDecoder::decode_pair_half4(regs1, ctx, w_lo, w_hi);
-                    sB[(16u + r0 + 0u) * 128u + nb + c0] = w_lo.x;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0] = w_lo.y;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0] = w_lo.z;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0] = w_lo.w;
-                    sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
                 } else {
-                    sB[(16u + r0 + 0u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #if __METAL_VERSION__ >= 400
                 op.run(tA, tB, cOut);
 #else
-                uint sg_r = (sg_id >> 2u) * 16u;
+                uint sg_r = (sg_id >> 2u) * 32u;
                 uint sg_c = (sg_id & 3u) * 32u;
                 for (uint ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_half8x8 a0, a1;
-                    simdgroup_load(a0, sA + (sg_r + 0u) * 32u + ks, 32u);
-                    simdgroup_load(a1, sA + (sg_r + 8u) * 32u + ks, 32u);
+                    simdgroup_half8x8 a0, a1, a2, a3;
+                    simdgroup_load(a0, sA_u + (sg_r + 0u) * 32u + ks, 32u);
+                    simdgroup_load(a1, sA_u + (sg_r + 8u) * 32u + ks, 32u);
+                    simdgroup_load(a2, sA_u + (sg_r + 16u) * 32u + ks, 32u);
+                    simdgroup_load(a3, sA_u + (sg_r + 24u) * 32u + ks, 32u);
                     for (uint ci = 0u; ci < 4u; ++ci) {
                         simdgroup_half8x8 b0;
-                        simdgroup_load(b0, sB + ks * 128u + sg_c + ci * 8u, 128u);
+                        simdgroup_load(b0, sB_u + ks * 128u + sg_c + ci * 8u, 128u);
                         simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
                         simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+                        simdgroup_multiply_accumulate(acc[2][ci], a2, b0, acc[2][ci]);
+                        simdgroup_multiply_accumulate(acc[3][ci], a3, b0, acc[3][ci]);
                     }
                 }
 #endif
@@ -1978,9 +2270,9 @@ struct QuantMoETile16DualCol {
                 }
             }
 #else
-            uint sg_r = (sg_id >> 2u) * 16u;
+            uint sg_r = (sg_id >> 2u) * 32u;
             uint sg_c = (sg_id & 3u) * 32u;
-            for (uint ri = 0u; ri < 2u; ++ri) {
+            for (uint ri = 0u; ri < 4u; ++ri) {
                 for (uint ci = 0u; ci < 4u; ++ci) {
                     simdgroup_store(acc[ri][ci], sC + (sg_r + ri * 8u) * 128u + sg_c + ci * 8u, 128u);
                 }
@@ -2015,6 +2307,8 @@ struct QuantMoETile16DualCol {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        (void)sA;
+        (void)sB;
     }
 
     static inline void moe_grouped_small_w1_to_xh_f16(
@@ -2214,6 +2508,9 @@ struct QuantMoETile16DualCol {
         uint n0 = n_blk << 7u;
         if (n0 >= N_e) return;
 
+        threadgroup half* sA_u = reinterpret_cast<threadgroup half*>(sC);
+        threadgroup half* sB_u = sA_u + 64u * 32u;
+
         uint tiles_n = N_e >> 4u;
         uint r0 = (lane & 3u) << 1u;
         uint c0 = lane >> 2u;
@@ -2223,14 +2520,14 @@ struct QuantMoETile16DualCol {
         ulong row_stride = ulong(tiles_n) * ulong(TileDecoder::kTileWords);
 
 #if __METAL_VERSION__ >= 400
-        auto tA = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>(sA, extents<int32_t, 32, 32>());
-        auto tB = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sB, extents<int32_t, 128, 32>());
-        constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+        auto tA = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>(sA_u, extents<int32_t, 32, 64>());
+        auto tB = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sB_u, extents<int32_t, 128, 32>());
+        constexpr auto desc = matmul2d_descriptor(64, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroups<8>> op;
 #endif
 
-        for (uint m_off = 0u; m_off < count; m_off += 32u) {
-            uint tile_m = min(32u, count - m_off);
+        for (uint m_off = 0u; m_off < count; m_off += 64u) {
+            uint tile_m = min(64u, count - m_off);
 
 #if __METAL_VERSION__ >= 400
             auto cOut = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
@@ -2238,8 +2535,8 @@ struct QuantMoETile16DualCol {
                 if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
             }
 #else
-            simdgroup_float8x8 acc[2][4];
-            for (uint ri = 0u; ri < 2u; ++ri) {
+            simdgroup_float8x8 acc[4][4];
+            for (uint ri = 0u; ri < 4u; ++ri) {
                 for (uint ci = 0u; ci < 4u; ++ci) {
                     acc[ri][ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 }
@@ -2247,10 +2544,10 @@ struct QuantMoETile16DualCol {
 #endif
 
             for (uint k0 = 0u; k0 < K_e; k0 += 32u) {
-                {
-                    uint mr = tid >> 3u;
-                    uint kc = (tid & 7u) << 2u;
-                    threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA + mr * 32u + kc);
+                for (uint idx = tid; idx < 64u * 8u; idx += 256u) {
+                    uint mr = idx >> 3u;
+                    uint kc = (idx & 7u) << 2u;
+                    threadgroup half4* da = reinterpret_cast<threadgroup half4*>(sA_u + mr * 32u + kc);
                     if (mr < tile_m && k0 + kc < K_e) {
                         uint slot = uint(sorted_pair_idx[start + m_off + mr]);
                         *da = *reinterpret_cast<device const half4*>(xh + ulong(slot) * ulong(p_K) + ulong(k0 + kc));
@@ -2264,68 +2561,72 @@ struct QuantMoETile16DualCol {
                 bool valid1 = (tn < tiles_n) && (((tk0 + 1u) << 4u) < K_e);
                 device const uint* tptr0 = tbase + (ulong(tk0) * ulong(tiles_n) + ulong(tn)) * ulong(TileDecoder::kTileWords);
                 typename TileDecoder::Regs regs0, regs1;
-                if (valid0) TileDecoder::load_regs(tptr0, lane, regs0);
-                if (valid1) TileDecoder::load_regs(tptr0 + row_stride, lane, regs1);
+                if (valid0) TileDecoder::load_regs_ctx(tptr0, lane, ctx, regs0);
+                if (valid1) TileDecoder::load_regs_ctx(tptr0 + row_stride, lane, ctx, regs1);
 
                 if (valid0) {
                     half4 w_lo, w_hi;
                     TileDecoder::decode_pair_half4(regs0, ctx, w_lo, w_hi);
-                    sB[(r0 + 0u) * 128u + nb + c0] = w_lo.x;
-                    sB[(r0 + 1u) * 128u + nb + c0] = w_lo.y;
-                    sB[(r0 + 8u) * 128u + nb + c0] = w_lo.z;
-                    sB[(r0 + 9u) * 128u + nb + c0] = w_lo.w;
-                    sB[(r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
-                    sB[(r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
-                    sB[(r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
-                    sB[(r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+                    sB_u[(r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                    sB_u[(r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                    sB_u[(r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                    sB_u[(r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                    sB_u[(r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                    sB_u[(r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                    sB_u[(r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                    sB_u[(r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
                 } else {
-                    sB[(r0 + 0u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 1u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 8u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 9u) * 128u + nb + c0] = 0.0h;
-                    sB[(r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 0u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 1u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 8u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 9u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
                 }
 
                 if (valid1) {
                     half4 w_lo, w_hi;
                     TileDecoder::decode_pair_half4(regs1, ctx, w_lo, w_hi);
-                    sB[(16u + r0 + 0u) * 128u + nb + c0] = w_lo.x;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0] = w_lo.y;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0] = w_lo.z;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0] = w_lo.w;
-                    sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0] = w_lo.x;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0] = w_lo.y;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0] = w_lo.z;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0] = w_lo.w;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = w_hi.x;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = w_hi.y;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = w_hi.z;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = w_hi.w;
                 } else {
-                    sB[(16u + r0 + 0u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0] = 0.0h;
-                    sB[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
-                    sB[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0] = 0.0h;
+                    sB_u[(16u + r0 + 0u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 1u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 8u) * 128u + nb + c0 + 8u] = 0.0h;
+                    sB_u[(16u + r0 + 9u) * 128u + nb + c0 + 8u] = 0.0h;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #if __METAL_VERSION__ >= 400
                 op.run(tA, tB, cOut);
 #else
-                uint sg_r = (sg_id >> 2u) * 16u;
+                uint sg_r = (sg_id >> 2u) * 32u;
                 uint sg_c = (sg_id & 3u) * 32u;
                 for (uint ks = 0u; ks < 32u; ks += 8u) {
-                    simdgroup_half8x8 a0, a1;
-                    simdgroup_load(a0, sA + (sg_r + 0u) * 32u + ks, 32u);
-                    simdgroup_load(a1, sA + (sg_r + 8u) * 32u + ks, 32u);
+                    simdgroup_half8x8 a0, a1, a2, a3;
+                    simdgroup_load(a0, sA_u + (sg_r + 0u) * 32u + ks, 32u);
+                    simdgroup_load(a1, sA_u + (sg_r + 8u) * 32u + ks, 32u);
+                    simdgroup_load(a2, sA_u + (sg_r + 16u) * 32u + ks, 32u);
+                    simdgroup_load(a3, sA_u + (sg_r + 24u) * 32u + ks, 32u);
                     for (uint ci = 0u; ci < 4u; ++ci) {
                         simdgroup_half8x8 b0;
-                        simdgroup_load(b0, sB + ks * 128u + sg_c + ci * 8u, 128u);
+                        simdgroup_load(b0, sB_u + ks * 128u + sg_c + ci * 8u, 128u);
                         simdgroup_multiply_accumulate(acc[0][ci], a0, b0, acc[0][ci]);
                         simdgroup_multiply_accumulate(acc[1][ci], a1, b0, acc[1][ci]);
+                        simdgroup_multiply_accumulate(acc[2][ci], a2, b0, acc[2][ci]);
+                        simdgroup_multiply_accumulate(acc[3][ci], a3, b0, acc[3][ci]);
                     }
                 }
 #endif
@@ -2340,9 +2641,9 @@ struct QuantMoETile16DualCol {
                 }
             }
 #else
-            uint sg_r = (sg_id >> 2u) * 16u;
+            uint sg_r = (sg_id >> 2u) * 32u;
             uint sg_c = (sg_id & 3u) * 32u;
-            for (uint ri = 0u; ri < 2u; ++ri) {
+            for (uint ri = 0u; ri < 4u; ++ri) {
                 for (uint ci = 0u; ci < 4u; ++ci) {
                     simdgroup_store(acc[ri][ci], sC + (sg_r + ri * 8u) * 128u + sg_c + ci * 8u, 128u);
                 }
@@ -2377,6 +2678,8 @@ struct QuantMoETile16DualCol {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        (void)sA;
+        (void)sB;
     }
 };
 

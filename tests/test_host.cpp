@@ -32227,6 +32227,12 @@ int main(int argc, char** argv) {
         auto flash_oom = ink::nemochonk_plan_metal_cold_moe(
             0, 512, 37, 10, exp_bytes, 38ull * gb, 40ull * gb);
         EXPECT_TRUE(!flash_oom.fits);
+
+        const size_t rec_ws_128g = (size_t)(107.52 * (double)gb);
+        const size_t metal_budget = ink::nemochonk_metal_safe_budget_bytes(rec_ws_128g);
+        EXPECT_TRUE(metal_budget >= 102ull * gb);
+        EXPECT_TRUE(metal_budget < rec_ws_128g);
+        EXPECT_TRUE(ink::nemochonk_metal_safe_budget_bytes(0u) >= 86ull * gb);
     });
     run_test("deepseek_engram_meta_fallback_to_model_dir", []() {
         namespace fs = std::filesystem;

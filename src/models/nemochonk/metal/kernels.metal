@@ -1142,6 +1142,66 @@ kernel void nc_gdp_recurrence(
     uint t_begin = (p.is_batch != 0u) ? batch_b : 0u;
     uint t_end = (p.is_batch != 0u) ? (batch_b + 1u) : p.T;
 
+    if (p.d_k == 128u && p.num_h <= 4u) {
+        uint c0 = lane * 4u;
+        for (uint t = t_begin; t < t_end; ++t) {
+            float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
+            float g = -a_exp * nc_softplus(dec + dt_b);
+            if (p.has_lb != 0u && g < p.lb) g = p.lb;
+            float dm = exp(g);
+            for (uint i = 0u; i < 8u; ++i) s_reg[i] *= dm;
+
+            for (uint j = 0u; j < p.num_h; ++j) {
+                float bv = float(beta_in[(long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)]);
+                float bj = nc_sigmoid(bv);
+                device const bfloat* k_ptr = k + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * 128L + long(c0);
+                float4 kv = float4(float(k_ptr[0]), float(k_ptr[1]), float(k_ptr[2]), float(k_ptr[3]));
+                float k_inv = 1.0f / (sqrt(simd_sum(dot(kv, kv))) + 1e-6f);
+                kv *= k_inv;
+                device const bfloat* v_ptr = v + ((long(t) * long(p.n_heads) + long(h)) * long(p.num_h) + long(j)) * long(p.d_v);
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        float d = simd_sum(dot(s_reg[i], kv));
+                        float err = bj * (float(v_ptr[r]) - d);
+                        s_reg[i] = fma(float4(err), kv, s_reg[i]);
+                    }
+                }
+            }
+
+            device const bfloat* q_ptr = q + (long(t) * long(p.n_heads) + long(h)) * 128L + long(c0);
+            float4 qv = float4(float(q_ptr[0]), float(q_ptr[1]), float(q_ptr[2]), float(q_ptr[3]));
+            float q_inv = inv_sqrt_dk / (sqrt(simd_sum(dot(qv, qv))) + 1e-6f);
+            qv *= q_inv;
+            for (uint i = 0u; i < 8u; ++i) {
+                uint r = sg + i * 8u;
+                if (r < p.d_v) {
+                    float d = simd_sum(dot(s_reg[i], qv));
+                    if (lane == 0u) {
+                        out[(long(t) * long(p.n_heads) + long(h)) * long(p.d_v) + long(r)] = bfloat(d);
+                    }
+                }
+            }
+
+            if (p.is_batch == 0u && p.save_ckpts != 0u) {
+                device float* C_h = ssm_ckpts + (long(t) * long(p.n_heads) + long(h)) * long(p.d_v) * 128L;
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint r = sg + i * 8u;
+                    if (r < p.d_v) {
+                        reinterpret_cast<device float4*>(C_h + long(r) * 128L)[lane] = s_reg[i];
+                    }
+                }
+            }
+        }
+        for (uint i = 0u; i < 8u; ++i) {
+            uint r = sg + i * 8u;
+            if (r < p.d_v) {
+                reinterpret_cast<device float4*>(S_h + long(r) * 128L)[lane] = s_reg[i];
+            }
+        }
+        return;
+    }
+
     for (uint t = t_begin; t < t_end; ++t) {
         if (tid == 0u) {
             float dec = float(decay_in[long(t) * long(p.n_heads) + long(h)]);
@@ -1773,6 +1833,152 @@ kernel void nc_sparse_mqa_attn(
         dst[lane + i * 32u] = bfloat(acc[i] * inv_l);
     }
 }
+
+#if __METAL_VERSION__ >= 400
+kernel void nc_sparse_mqa_attn_prefill(
+    device const bfloat* q [[buffer(0)]],
+    device const uchar* kv_cache [[buffer(1)]],
+    device const int* topk_indices [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    device const int* d_slots [[buffer(4)]],
+    constant NcSparseMqaParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint t = tgid.x;
+    if (t >= p.T || p.n_heads != 32u || p.head_dim != 256u) return;
+
+    const long cache_off = (p.is_batch != 0u) ? (long(d_slots[t]) * long(p.slot_stride)) : 0L;
+    device const int* idx_row = topk_indices + long(t) * long(p.topk);
+    device const bfloat* q_base = q + long(t) * 32L * 256L;
+
+    threadgroup half sQ[32 * 256];
+    threadgroup half sKV[16 * 256];
+    threadgroup float sS[32 * 16];
+    threadgroup half sP[32 * 16];
+    threadgroup float s_m[32];
+    threadgroup float s_l[32];
+    threadgroup float s_alpha[32];
+    threadgroup int s_idx[16];
+
+    for (uint i = tid; i < 32u * 256u; i += 128u) {
+        sQ[i] = half(float(q_base[i]));
+    }
+    if (tid < 32u) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup half, extents<int32_t, 256, 32>, tensor_inline>(sQ, extents<int32_t, 256, 32>());
+    auto tK = tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline>(sKV, extents<int32_t, 256, 16>());
+    constexpr auto desc_qk = matmul2d_descriptor(32, 16, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+
+    auto tP = tensor<threadgroup half, extents<int32_t, 16, 32>, tensor_inline>(sP, extents<int32_t, 16, 32>());
+    auto tV = tensor<threadgroup half, extents<int32_t, 256, 16>, tensor_inline>(sKV, extents<int32_t, 256, 16>());
+    constexpr auto desc_pv = matmul2d_descriptor(32, 256, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    auto cO = op_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    for (uint i = 0u; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    }
+
+    for (uint step0 = 0u; step0 < p.topk; step0 += 16u) {
+        if (tid < 16u) {
+            uint s = step0 + tid;
+            s_idx[tid] = (s < p.topk) ? idx_row[s] : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_idx[0] < 0) break;
+
+        for (uint b = 0u; b < 16u; ++b) {
+            int j = s_idx[b];
+            if (j >= 0) {
+                device const uchar* row = kv_cache + cache_off + long(j) * 528L;
+                device const float* scales = reinterpret_cast<device const float*>(row + 512u);
+                sKV[b * 256u + tid] = half(kNcE4M3Lut[row[tid]] * scales[0]);
+                sKV[b * 256u + tid + 128u] = half(kNcE4M3Lut[row[tid + 128u]] * scales[1]);
+            } else {
+                sKV[b * 256u + tid] = 0.0h;
+                sKV[b * 256u + tid + 128u] = 0.0h;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cS = op_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        op_qk.run(tQ, tK, cS);
+        for (uint i = 0u; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                sS[uint(idx[1]) * 16u + uint(idx[0])] = cS[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 32u) {
+            uint h = tid;
+            float m_old = s_m[h];
+            float m_new = m_old;
+            for (uint b = 0u; b < 16u; ++b) {
+                if (s_idx[b] >= 0) {
+                    float qk = sS[h * 16u + b] * p.scale;
+                    if (qk > m_new) m_new = qk;
+                }
+            }
+            float alpha = (s_l[h] > 0.0f) ? exp(m_old - m_new) : 0.0f;
+            float l_new = s_l[h] * alpha;
+            for (uint b = 0u; b < 16u; ++b) {
+                if (s_idx[b] >= 0) {
+                    float pv = exp(sS[h * 16u + b] * p.scale - m_new);
+                    sP[h * 16u + b] = half(pv);
+                    l_new += pv;
+                } else {
+                    sP[h * 16u + b] = 0.0h;
+                }
+            }
+            s_m[h] = m_new;
+            s_l[h] = l_new;
+            s_alpha[h] = alpha;
+        }
+        for (uint b = 0u; b < 16u; ++b) {
+            int j = s_idx[b];
+            if (j >= 0) {
+                device const uchar* row = kv_cache + cache_off + long(j) * 528L;
+                device const float* scales = reinterpret_cast<device const float*>(row + 512u);
+                sKV[b * 256u + tid] = half(kNcE4M3Lut[row[256u + tid]] * scales[2]);
+                sKV[b * 256u + tid + 128u] = half(kNcE4M3Lut[row[384u + tid]] * scales[3]);
+            } else {
+                sKV[b * 256u + tid] = 0.0h;
+                sKV[b * 256u + tid + 128u] = 0.0h;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                cO[i] *= s_alpha[uint(idx[1])];
+            }
+        }
+        op_pv.run(tP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device bfloat* dst = out + long(t) * 32L * 256L;
+    for (uint i = 0u; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) {
+            auto idx = cO.get_multidimensional_index(i);
+            uint h = uint(idx[1]);
+            uint d = uint(idx[0]);
+            float inv_l = (s_l[h] > 0.0f) ? (1.0f / s_l[h]) : 0.0f;
+            dst[long(h) * 256L + long(d)] = bfloat(cO[i] * inv_l);
+        }
+    }
+}
+#endif
 
 struct NcSparseMqaSplitParams {
     uint T;

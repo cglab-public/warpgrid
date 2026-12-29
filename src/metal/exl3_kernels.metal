@@ -49,7 +49,8 @@ template <uint BitsX2>
 struct Exl3TileDecoder {
     static constant constexpr uint kBitsX2Val = BitsX2;
     static constant constexpr uint kTileWords = BitsX2 * 4u;
-    static constant constexpr bool kPrefetch = (BitsX2 <= 8u);
+    static constant constexpr bool kPrefetch = false;
+    static constant constexpr bool kDirectL1 = true;
     static constant constexpr bool kAlignNeverZero = (BitsX2 != 9u);
     static constant constexpr bool kAlignConstant = (BitsX2 == 8u || BitsX2 == 16u);
     static constant constexpr uint kConstAlign = (BitsX2 == 8u) ? 20u : 24u;
@@ -62,10 +63,14 @@ struct Exl3TileDecoder {
     static constant constexpr uint kO5 = ((262u * BitsX2) >> 1u) - kBaseOff;
     static constant constexpr uint kO6 = ((263u * BitsX2) >> 1u) - kBaseOff;
     static constant constexpr uint kO7 = ((264u * BitsX2) >> 1u) - kBaseOff;
+    static constant constexpr bool kNeedU1 = (kO7 + 16u > 32u);
+    static constant constexpr bool kNeedU2 = (kO7 + 16u > 64u);
 
     struct Regs {
         uint w0;
         uint w1;
+        uint w2;
+        uint w3;
     };
 
     struct LaneCtx {
@@ -92,18 +97,41 @@ struct Exl3TileDecoder {
     }
 
     static inline void load_regs(device const uint* tptr, uint lane, thread Regs& r) {
-        if (BitsX2 < 8u) {
+        if (kDirectL1) {
+            LaneCtx c = make_ctx(lane);
+            r.w0 = tptr[c.w0i];
+            r.w1 = tptr[c.w1i];
+            r.w2 = kNeedU1 ? tptr[c.w2i] : 0u;
+            r.w3 = kNeedU2 ? tptr[c.w3i] : 0u;
+        } else if (BitsX2 < 8u) {
             r.w0 = (lane < kTileWords) ? tptr[lane] : 0u;
             r.w1 = 0u;
-        } else if (BitsX2 == 8u) {
-            r.w0 = tptr[lane];
-            r.w1 = 0u;
-        } else if (BitsX2 < 16u) {
-            r.w0 = tptr[lane];
-            r.w1 = (lane + 32u < kTileWords) ? tptr[lane + 32u] : 0u;
+            r.w2 = 0u;
+            r.w3 = 0u;
         } else {
             r.w0 = tptr[lane];
-            r.w1 = tptr[lane + 32u];
+            r.w1 = 0u;
+            r.w2 = 0u;
+            r.w3 = 0u;
+        }
+    }
+
+    static inline void load_regs_ctx(device const uint* tptr, uint lane, thread const LaneCtx& c, thread Regs& r) {
+        if (kDirectL1) {
+            r.w0 = tptr[c.w0i];
+            r.w1 = tptr[c.w1i];
+            r.w2 = kNeedU1 ? tptr[c.w2i] : 0u;
+            r.w3 = kNeedU2 ? tptr[c.w3i] : 0u;
+        } else if (BitsX2 < 8u) {
+            r.w0 = (lane < kTileWords) ? tptr[lane] : 0u;
+            r.w1 = 0u;
+            r.w2 = 0u;
+            r.w3 = 0u;
+        } else {
+            r.w0 = tptr[lane];
+            r.w1 = 0u;
+            r.w2 = 0u;
+            r.w3 = 0u;
         }
     }
 
@@ -114,39 +142,31 @@ struct Exl3TileDecoder {
         thread half4& w_hi)
     {
         uint a0, a1, a2, a3;
-        if (BitsX2 <= 8u) {
+        if (kDirectL1) {
+            a0 = r.w0;
+            a1 = r.w1;
+            a2 = r.w2;
+            a3 = r.w3;
+        } else {
             a0 = simd_shuffle(r.w0, c.w0i);
             a1 = simd_shuffle(r.w0, c.w1i);
-            a2 = simd_shuffle(r.w0, c.w2i);
+            a2 = kNeedU1 ? simd_shuffle(r.w0, c.w2i) : 0u;
             a3 = 0u;
-        } else {
-            uint lo0 = simd_shuffle(r.w0, ushort(c.w0i & 31u));
-            uint hi0 = simd_shuffle(r.w1, ushort(c.w0i & 31u));
-            uint lo1 = simd_shuffle(r.w0, ushort(c.w1i & 31u));
-            uint hi1 = simd_shuffle(r.w1, ushort(c.w1i & 31u));
-            uint lo2 = simd_shuffle(r.w0, ushort(c.w2i & 31u));
-            uint hi2 = simd_shuffle(r.w1, ushort(c.w2i & 31u));
-            uint lo3 = simd_shuffle(r.w0, ushort(c.w3i & 31u));
-            uint hi3 = simd_shuffle(r.w1, ushort(c.w3i & 31u));
-            a0 = (c.w0i < 32u) ? lo0 : hi0;
-            a1 = (c.w1i < 32u) ? lo1 : hi1;
-            a2 = (c.w2i < 32u) ? lo2 : hi2;
-            a3 = (c.w3i < 32u) ? lo3 : hi3;
         }
 
         uint u0, u1, u2;
         if (kAlignConstant) {
             u0 = (a0 << kConstAlign) | (a1 >> kConstInv);
-            u1 = (a1 << kConstAlign) | (a2 >> kConstInv);
-            u2 = (BitsX2 <= 8u) ? 0u : ((a2 << kConstAlign) | (a3 >> kConstInv));
+            u1 = kNeedU1 ? ((a1 << kConstAlign) | (a2 >> kConstInv)) : 0u;
+            u2 = kNeedU2 ? ((a2 << kConstAlign) | (a3 >> kConstInv)) : 0u;
         } else if (kAlignNeverZero) {
             u0 = (a0 << c.align) | (a1 >> c.inv);
-            u1 = (a1 << c.align) | (a2 >> c.inv);
-            u2 = (BitsX2 <= 8u) ? 0u : ((a2 << c.align) | (a3 >> c.inv));
+            u1 = kNeedU1 ? ((a1 << c.align) | (a2 >> c.inv)) : 0u;
+            u2 = kNeedU2 ? ((a2 << c.align) | (a3 >> c.inv)) : 0u;
         } else {
             u0 = (c.align == 0u) ? a0 : ((a0 << c.align) | (a1 >> c.inv));
-            u1 = (c.align == 0u) ? a1 : ((a1 << c.align) | (a2 >> c.inv));
-            u2 = (BitsX2 <= 8u) ? 0u : ((c.align == 0u) ? a2 : ((a2 << c.align) | (a3 >> c.inv)));
+            u1 = kNeedU1 ? ((c.align == 0u) ? a1 : ((a1 << c.align) | (a2 >> c.inv))) : 0u;
+            u2 = kNeedU2 ? ((c.align == 0u) ? a2 : ((a2 << c.align) | (a3 >> c.inv))) : 0u;
         }
 
         w_lo = exl3_decode_mul1_half4(
@@ -179,6 +199,17 @@ struct Exl3TileDecoder {
         else if ((BX2) == 14u) { FN(14u); } \
         else if ((BX2) == 15u) { FN(15u); } \
         else { FN(16u); } \
+    } while (false)
+
+#define EXL3_DISPATCH_BX2_LOW(BX2, FN) \
+    do { \
+        if ((BX2) == 2u) { FN(2u); } \
+        else if ((BX2) == 3u) { FN(3u); } \
+        else if ((BX2) == 4u) { FN(4u); } \
+        else if ((BX2) == 5u) { FN(5u); } \
+        else if ((BX2) == 6u) { FN(6u); } \
+        else if ((BX2) == 7u) { FN(7u); } \
+        else { FN(8u); } \
     } while (false)
 
 struct Exl3TileRegs {
@@ -370,6 +401,32 @@ kernel void exl3_qs_gemm_from_xh_f16(
     #define CALL_QS_GEMM(B) QuantLinearTile16DualCol<Exl3TileDecoder<B>>::gemm_mpp_f16(xh, trellis, yh, p.M, p.N, p.K, tgid, tid, sg_id, lane, sA, sB, sC)
     EXL3_DISPATCH_BX2(kBitsX2, CALL_QS_GEMM);
     #undef CALL_QS_GEMM
+}
+
+struct Exl3GemmRotParams {
+    uint M;
+    uint N;
+    uint K;
+    uint out_fp32;
+    float clamp_scale;
+};
+
+kernel void exl3_gemm_mpp64x128_rot128_f16(
+    device const half* xh       [[buffer(0)]],
+    device const uint* trellis  [[buffer(1)]],
+    device const half* svh      [[buffer(2)]],
+    device bfloat* y_bf         [[buffer(3)]],
+    device float* y_f32         [[buffer(4)]],
+    constant Exl3GemmRotParams& p [[buffer(5)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sg_id                  [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    threadgroup float sC[64 * 128];
+    #define CALL_GEMM64(B) QuantLinearTile16DualCol<Exl3TileDecoder<B>>::gemm_mpp64x128_rot128_f16(xh, trellis, svh, y_bf, y_f32, p.M, p.N, p.K, p.out_fp32, p.clamp_scale, tgid, tid, sg_id, lane, sC)
+    EXL3_DISPATCH_BX2(kBitsX2, CALL_GEMM64);
+    #undef CALL_GEMM64
 }
 
 struct Exl3GroupedParams {
@@ -1310,9 +1367,9 @@ kernel void exl3_moe_w1_grouped(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1337,9 +1394,9 @@ kernel void exl3_moe_w2_grouped(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1366,9 +1423,9 @@ kernel void exl3_moe_w1_grouped_mixed(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1396,9 +1453,9 @@ kernel void exl3_moe_w2_grouped_mixed(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1486,9 +1543,9 @@ kernel void exl3_moe_w1_grouped_var(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1517,9 +1574,9 @@ kernel void exl3_moe_w2_grouped_var(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1726,9 +1783,9 @@ kernel void exl3_moe_w1_grouped_fused_xh(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1756,9 +1813,9 @@ kernel void exl3_moe_w1_grouped_fused_xh_mixed(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1789,9 +1846,9 @@ kernel void exl3_moe_w1_grouped_fused_xh_var(
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
 {
-    threadgroup half sA[32 * 32];
-    threadgroup half sB[32 * 128];
-    threadgroup float sC[32 * 128];
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
     uint act_idx = tgid.y;
     if (act_idx >= active_count[0]) return;
     uint eid = uint(active_experts[act_idx]);
@@ -1800,4 +1857,139 @@ kernel void exl3_moe_w1_grouped_fused_xh_var(
     #define CALL_W1_G_FXH_VAR(B) QuantMoETile16DualCol<Exl3TileDecoder<B>>::moe_grouped_mpp_w1_to_xh_f16(xh, expert_offsets, sorted_pair_idx, tbase, svh, w2_suh, xh_out, p.N, p.K, p.clamp_val, eid, sA, sB, sC, tgid, tid, sg_id, lane, exp_inter[eid], p.K, exp_ioff[eid])
     EXL3_DISPATCH_BX2(bx2, CALL_W1_G_FXH_VAR);
     #undef CALL_W1_G_FXH_VAR
+}
+
+kernel void exl3_moe_w1_fused_rot128_to_xh_f16_var_low(
+    device const half* xh          [[buffer(0)]],
+    device const uchar* trellis_b  [[buffer(1)]],
+    device const half* svh         [[buffer(2)]],
+    device const half* w2_suh      [[buffer(3)]],
+    device const int* topk_ids     [[buffer(4)]],
+    device half* xh_out            [[buffer(5)]],
+    constant Exl3MoeParams& p      [[buffer(6)]],
+    device const uchar* exp_bx2    [[buffer(7)]],
+    device const ulong* exp_off    [[buffer(8)]],
+    device const uint* exp_inter   [[buffer(9)]],
+    device const ulong* exp_ioff   [[buffer(10)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint n_blk = tgid.x;
+    uint slot = tgid.y;
+    if (slot >= p.T * p.top_k || n_blk * 128u >= p.N) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+    uint N_e = exp_inter[le];
+    if (n_blk * 128u >= N_e) return;
+    uint bx2 = uint(exp_bx2[le]);
+    threadgroup float s_yh[128];
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[le]);
+    device const half* svh_e = svh + exp_ioff[le];
+    device const half* suh_e = w2_suh + exp_ioff[le];
+    device half* xh_row = xh_out + ulong(slot) * ulong(p.N);
+    #define CALL_MOE_W1_FUSED_VAR_LOW(B) QuantLinearTile16DualCol<Exl3TileDecoder<B>>::gemv_rot128_f16_relu2_to_xh_f16(xm, tbase, svh_e, suh_e, xh_row, N_e, p.K, p.clamp_val, n_blk, sg_id, lane, s_yh)
+    EXL3_DISPATCH_BX2_LOW(bx2, CALL_MOE_W1_FUSED_VAR_LOW);
+    #undef CALL_MOE_W1_FUSED_VAR_LOW
+}
+
+kernel void exl3_moe_gemv_splitk_from_xh_f16_var_low(
+    device const half* xh          [[buffer(0)]],
+    device const uchar* trellis_b  [[buffer(1)]],
+    device const int* topk_ids     [[buffer(2)]],
+    device float* yh_partial       [[buffer(3)]],
+    constant Exl3MoeSplitKParams& p [[buffer(4)]],
+    device const uchar* exp_bx2    [[buffer(5)]],
+    device const ulong* exp_off    [[buffer(6)]],
+    device const uint* exp_inter   [[buffer(7)]],
+    uint3 tgid                     [[threadgroup_position_in_grid]],
+    uint sg_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint tn = tgid.x * 4u + sg_id;
+    uint slot = tgid.y;
+    uint sk = tgid.z;
+    if (slot >= p.T * p.top_k || tn * 16u >= p.N || sk >= p.split_k) return;
+    int eid = topk_ids[slot];
+    if (eid < int(p.e_start) || eid >= int(p.e_start + p.e_count)) return;
+    uint le = uint(eid) - p.e_start;
+    uint K_e = exp_inter[le];
+    uint bx2 = uint(exp_bx2[le]);
+    uint tiles_n = p.N >> 4u;
+    uint tiles_k = K_e >> 4u;
+    uint chunk = (tiles_k + p.split_k - 1u) / p.split_k;
+    uint tk_start = sk * chunk;
+    uint tk_end = min(tk_start + chunk, tiles_k);
+    device const half* xm = xh + ulong(slot) * ulong(p.K);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[le]);
+    device float* yh_row = yh_partial + (ulong(sk) * ulong(p.T * p.top_k) + ulong(slot)) * ulong(p.N);
+    #define CALL_MOE_SK_VAR_LOW(B) QuantLinearTile16DualCol<Exl3TileDecoder<B>>::gemv_splitk_m1_f16(xm, tbase, yh_row, tiles_n, tn, tk_start, tk_end, lane)
+    EXL3_DISPATCH_BX2_LOW(bx2, CALL_MOE_SK_VAR_LOW);
+    #undef CALL_MOE_SK_VAR_LOW
+}
+
+kernel void exl3_moe_w1_grouped_fused_xh_var_low(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device const half* w2_suh        [[buffer(7)]],
+    device half* xh_out              [[buffer(8)]],
+    constant Exl3MoeGroupedParams& p [[buffer(9)]],
+    device const uchar* exp_bx2      [[buffer(10)]],
+    device const ulong* exp_off      [[buffer(11)]],
+    device const uint* exp_inter     [[buffer(12)]],
+    device const ulong* exp_ioff     [[buffer(13)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    uint bx2 = uint(exp_bx2[eid]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    #define CALL_W1_G_FXH_VAR_LOW(B) QuantMoETile16DualCol<Exl3TileDecoder<B>>::moe_grouped_mpp_w1_to_xh_f16(xh, expert_offsets, sorted_pair_idx, tbase, svh, w2_suh, xh_out, p.N, p.K, p.clamp_val, eid, sA, sB, sC, tgid, tid, sg_id, lane, exp_inter[eid], p.K, exp_ioff[eid])
+    EXL3_DISPATCH_BX2_LOW(bx2, CALL_W1_G_FXH_VAR_LOW);
+    #undef CALL_W1_G_FXH_VAR_LOW
+}
+
+kernel void exl3_moe_w2_grouped_var_low(
+    device const half* xh            [[buffer(0)]],
+    device const int* expert_offsets [[buffer(1)]],
+    device const int* sorted_pair_idx [[buffer(2)]],
+    device const int* active_experts [[buffer(3)]],
+    device const uint* active_count  [[buffer(4)]],
+    device const uchar* trellis_b    [[buffer(5)]],
+    device const half* svh           [[buffer(6)]],
+    device float* y                  [[buffer(7)]],
+    constant Exl3MoeGroupedParams& p [[buffer(8)]],
+    device const uchar* exp_bx2      [[buffer(9)]],
+    device const ulong* exp_off      [[buffer(10)]],
+    device const uint* exp_inter     [[buffer(11)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    threadgroup float sC[64 * 128];
+    threadgroup half* sA = reinterpret_cast<threadgroup half*>(sC);
+    threadgroup half* sB = sA;
+    uint act_idx = tgid.y;
+    if (act_idx >= active_count[0]) return;
+    uint eid = uint(active_experts[act_idx]);
+    uint bx2 = uint(exp_bx2[eid]);
+    device const uint* tbase = reinterpret_cast<device const uint*>(trellis_b + exp_off[eid]);
+    #define CALL_W2_G_VAR_LOW(B) QuantMoETile16DualCol<Exl3TileDecoder<B>>::moe_grouped_mpp_f16(xh, expert_offsets, sorted_pair_idx, tbase, svh, y, p.N, p.K, p.clamp_val, eid, false, sA, sB, sC, tgid, tid, sg_id, lane, p.N, exp_inter[eid], ulong(eid) * ulong(p.N))
+    EXL3_DISPATCH_BX2_LOW(bx2, CALL_W2_G_VAR_LOW);
+    #undef CALL_W2_G_VAR_LOW
 }

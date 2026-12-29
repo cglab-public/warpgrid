@@ -4137,6 +4137,11 @@ int main(int argc, char** argv) {
                     nmodel.reset_profile();
                     nmodel.profile_stages = true;
                 }
+#elif defined(WARPGRID_METAL)
+                if (profile_mode) {
+                    nmodel.reset_profile();
+                    nmodel.profile_stages = true;
+                }
 #endif
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t next_tok = nmodel.forward_and_greedy(pids.data(), (int)pids.size(), 0, 0);
@@ -4147,6 +4152,12 @@ int main(int argc, char** argv) {
 #ifdef WARPGRID_ROCM
                 if (profile_mode) {
                     nmodel.print_profile("prefill");
+                    nmodel.reset_profile();
+                }
+#elif defined(WARPGRID_METAL)
+                if (profile_mode) {
+                    fprintf(stderr, "[profile:prefill] ");
+                    nmodel.print_profile();
                     nmodel.reset_profile();
                 }
 #endif
@@ -4193,6 +4204,12 @@ int main(int argc, char** argv) {
 #ifdef WARPGRID_ROCM
                 if (profile_mode) {
                     nmodel.print_profile("decode");
+                    nmodel.profile_stages = false;
+                }
+#elif defined(WARPGRID_METAL)
+                if (profile_mode) {
+                    fprintf(stderr, "[profile:decode] ");
+                    nmodel.print_profile();
                     nmodel.profile_stages = false;
                 }
 #endif

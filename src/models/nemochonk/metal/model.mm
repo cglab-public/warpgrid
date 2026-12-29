@@ -161,12 +161,21 @@ struct Exl3MoeGroupedParams {
     float clamp_val;
 };
 
+struct Exl3GemmRotParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t out_fp32;
+    float clamp_scale;
+};
+
 struct Exl3PsoSet {
     id<MTLComputePipelineState> gemv = nil;
     id<MTLComputePipelineState> gemv_bf16 = nil;
     id<MTLComputePipelineState> gemv_splitk_m1 = nil;
     id<MTLComputePipelineState> gemv_splitk = nil;
     id<MTLComputePipelineState> gemm = nil;
+    id<MTLComputePipelineState> gemm64_rot = nil;
     id<MTLComputePipelineState> moe_w1 = nil;
     id<MTLComputePipelineState> moe_w1_fused_xh = nil;
     id<MTLComputePipelineState> moe_w2 = nil;
@@ -364,6 +373,8 @@ struct MetalBlockWeights {
     id<MTLBuffer> exp_inter_buf = nil;
     id<MTLBuffer> exp_inter_off_buf = nil;
     uint32_t exp_max_inter = 0;
+    uint32_t exp_w1_max_bx2 = 16;
+    uint32_t exp_w2_max_bx2 = 16;
     bool exp_w1_mixed = false;
     bool exp_w2_mixed = false;
     bool exp_var_inter = false;
@@ -469,6 +480,24 @@ struct NemoChonkModel::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
+    bool prof_enabled = false;
+    double prof_gdp_ms = 0.0;
+    double prof_dsa_ms = 0.0;
+    double prof_dense_ms = 0.0;
+    double prof_shared_ms = 0.0;
+    double prof_moe_ms = 0.0;
+    double prof_lm_head_ms = 0.0;
+    int prof_steps = 0;
+
+    void prof_flush(__strong id<MTLCommandBuffer>& cb, __strong id<MTLComputeCommandEncoder>& enc, double& acc_ms) {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        double dt = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+        if (dt > 0.0) acc_ms += dt;
+        cb = [queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+    }
 
     id<MTLComputePipelineState> p_embed_broadcast = nil;
     id<MTLComputePipelineState> p_wide_read = nil;
@@ -515,6 +544,7 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_df2_attn = nil;
     id<MTLComputePipelineState> p_df2_attn_sk = nil;
     id<MTLComputePipelineState> p_df2_attn_red = nil;
+    id<MTLComputePipelineState> p_sparse_mqa_prefill = nil;
     id<MTLComputePipelineState> p_sparse_mqa_sk = nil;
     id<MTLComputePipelineState> p_sparse_mqa_red = nil;
     id<MTLComputePipelineState> p_df2_swiglu = nil;
@@ -552,14 +582,18 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_exl3_moe_slot_pre_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_fused_xh_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_fused_xh_var_low = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_sk_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w2_sk_var_low = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_sm_fused_xh_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_sm_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_var = nil;
     id<MTLComputePipelineState> p_exl3_moe_w1_grp_fused_xh_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w1_grp_fused_xh_var_low = nil;
     id<MTLComputePipelineState> p_exl3_moe_w2_grp_var = nil;
+    id<MTLComputePipelineState> p_exl3_moe_w2_grp_var_low = nil;
     id<MTLComputePipelineState> p_exl3_moe_down_bf16 = nil;
     std::unordered_map<uint32_t, Exl3PsoSet> exl3_psos;
     bool has_exl3_weights = false;
@@ -851,6 +885,7 @@ struct NemoChonkModel::Impl {
         ps.gemv_splitk_m1 = load_pso_const_u32("exl3_gemv_splitk_m1_from_xh_f16", bits_x2);
         ps.gemv_splitk = load_pso_const_u32("exl3_gemv_splitk_from_xh_f16", bits_x2);
         ps.gemm = load_pso_const_u32("exl3_gemm_from_xh_f16", bits_x2);
+        ps.gemm64_rot = load_pso_const_u32("exl3_gemm_mpp64x128_rot128_f16", bits_x2);
         ps.moe_w1 = load_pso_const_u32("exl3_moe_gemv_from_xh_f16_clamped_relu2", bits_x2);
         ps.moe_w1_fused_xh = load_pso_const_u32("exl3_moe_w1_fused_rot128_to_xh_f16", bits_x2);
         ps.moe_w2 = load_pso_const_u32("exl3_moe_gemv_from_xh_f16", bits_x2);
@@ -908,6 +943,9 @@ struct NemoChonkModel::Impl {
         p_idx_topk = load_pso("nc_indexer_select_topk");
         p_kv_write = load_pso("nc_kv_fp8_cache_write");
         p_sparse_mqa = load_pso("nc_sparse_mqa_attn");
+        if ([lib newFunctionWithName:@"nc_sparse_mqa_attn_prefill"] != nil) {
+            p_sparse_mqa_prefill = load_pso("nc_sparse_mqa_attn_prefill");
+        }
         p_sparse_mqa_sk = load_pso("nc_sparse_mqa_attn_splitk");
         p_sparse_mqa_red = load_pso("nc_sparse_mqa_attn_reduce");
         p_router = load_pso("nc_moe_router_topk");
@@ -967,14 +1005,18 @@ struct NemoChonkModel::Impl {
         p_exl3_moe_slot_pre_var = load_pso("exl3_moe_slot_hadamard128_pre_f32_to_f16_var");
         p_exl3_moe_w1_var = load_pso("exl3_moe_gemv_from_xh_f16_clamped_relu2_var");
         p_exl3_moe_w1_fused_xh_var = load_pso("exl3_moe_w1_fused_rot128_to_xh_f16_var");
+        p_exl3_moe_w1_fused_xh_var_low = load_pso("exl3_moe_w1_fused_rot128_to_xh_f16_var_low");
         p_exl3_moe_w2_var = load_pso("exl3_moe_gemv_from_xh_f16_var");
         p_exl3_moe_w2_sk_var = load_pso("exl3_moe_gemv_splitk_from_xh_f16_var");
+        p_exl3_moe_w2_sk_var_low = load_pso("exl3_moe_gemv_splitk_from_xh_f16_var_low");
         p_exl3_moe_w1_grp_sm_var = load_pso("exl3_moe_w1_grouped_small_var");
         p_exl3_moe_w1_grp_sm_fused_xh_var = load_pso("exl3_moe_w1_grouped_small_fused_xh_var");
         p_exl3_moe_w2_grp_sm_var = load_pso("exl3_moe_w2_grouped_small_var");
         p_exl3_moe_w1_grp_var = load_pso("exl3_moe_w1_grouped_var");
         p_exl3_moe_w1_grp_fused_xh_var = load_pso("exl3_moe_w1_grouped_fused_xh_var");
+        p_exl3_moe_w1_grp_fused_xh_var_low = load_pso("exl3_moe_w1_grouped_fused_xh_var_low");
         p_exl3_moe_w2_grp_var = load_pso("exl3_moe_w2_grouped_var");
+        p_exl3_moe_w2_grp_var_low = load_pso("exl3_moe_w2_grouped_var_low");
         p_exl3_moe_down_bf16 = load_pso("exl3_moe_down_reduce_to_bf16");
         auto load_pso_opt = [&](const char* name) -> id<MTLComputePipelineState> {
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
@@ -1459,6 +1501,16 @@ struct NemoChonkModel::Impl {
                 [enc setBuffer:y offset:y_off atIndex:2];
                 [enc setBytes:&sp length:sizeof(sp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)W.rows + 127u) / 128u, (uint32_t)T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else if (T >= 32 && ((uint32_t)W.rows % 128u == 0u) && ps.gemm64_rot != nil) {
+                Exl3GemmRotParams gp{(uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, out_fp32 ? 1u : 0u, clamp_relu2_scale};
+                [enc setComputePipelineState:ps.gemm64_rot];
+                [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
+                [enc setBuffer:W.exl3_trellis offset:0 atIndex:1];
+                [enc setBuffer:W.exl3_svh offset:0 atIndex:2];
+                [enc setBuffer:y_bf offset:y_bf_off atIndex:3];
+                [enc setBuffer:y_f32 offset:y_f32_off atIndex:4];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)W.rows + 127u) / 128u, ((uint32_t)T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 Exl3GemvParams gp{(uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols};
                 [enc setComputePipelineState:ps.gemm];
@@ -2274,7 +2326,10 @@ struct NemoChonkModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)D_lat / 128u, (uint32_t)(T * K), 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             if (T == 1) {
-                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w1_fused_xh_var : (bw.exp_w1_mixed ? p_exl3_moe_w1_fused_xh_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_fused_xh))];
+                id<MTLComputePipelineState> pw1_t1 = bw.exp_var_inter
+                    ? (bw.exp_w1_max_bx2 <= 8u ? p_exl3_moe_w1_fused_xh_var_low : p_exl3_moe_w1_fused_xh_var)
+                    : (bw.exp_w1_mixed ? p_exl3_moe_w1_fused_xh_mixed : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_fused_xh);
+                [enc setComputePipelineState:pw1_t1];
                 [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
                 [enc setBuffer:bw.exp_w1_trellis offset:0 atIndex:1];
                 [enc setBuffer:bw.exp_w1_svh offset:0 atIndex:2];
@@ -2297,7 +2352,10 @@ struct NemoChonkModel::Impl {
                     (uint32_t)T, (uint32_t)K, (uint32_t)D_lat, (uint32_t)I_use,
                     0u, (uint32_t)E, bw.exp_w2_stride_words, sk2, 0.0f
                 };
-                [enc setComputePipelineState:(bw.exp_var_inter ? p_exl3_moe_w2_sk_var : (bw.exp_w2_mixed ? p_exl3_moe_w2_sk_mixed : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_splitk))];
+                id<MTLComputePipelineState> pw2_t1 = bw.exp_var_inter
+                    ? (bw.exp_w2_max_bx2 <= 8u ? p_exl3_moe_w2_sk_var_low : p_exl3_moe_w2_sk_var)
+                    : (bw.exp_w2_mixed ? p_exl3_moe_w2_sk_mixed : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_splitk);
+                [enc setComputePipelineState:pw2_t1];
                 [enc setBuffer:b_exl3_moe_inter offset:0 atIndex:0];
                 [enc setBuffer:bw.exp_w2_trellis offset:0 atIndex:1];
                 [enc setBuffer:d_moe_ids offset:0 atIndex:2];
@@ -2338,7 +2396,7 @@ struct NemoChonkModel::Impl {
                     bw.exp_w1_stride_words, cfg.clamped_relu2_scale
                 };
                 id<MTLComputePipelineState> pw1 = bw.exp_var_inter
-                    ? (use_large ? p_exl3_moe_w1_grp_fused_xh_var : p_exl3_moe_w1_grp_sm_fused_xh_var)
+                    ? (use_large ? (bw.exp_w1_max_bx2 <= 8u ? p_exl3_moe_w1_grp_fused_xh_var_low : p_exl3_moe_w1_grp_fused_xh_var) : p_exl3_moe_w1_grp_sm_fused_xh_var)
                     : (bw.exp_w1_mixed
                         ? (use_large ? p_exl3_moe_w1_grp_fused_xh_mixed : p_exl3_moe_w1_grp_sm_fused_xh_mixed)
                         : (use_large ? ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp_fused_xh : ensure_exl3_pso(bw.exp_w1_bits_x2).moe_w1_grp_sm_fused_xh));
@@ -2372,7 +2430,7 @@ struct NemoChonkModel::Impl {
                     bw.exp_w2_stride_words, 0.0f
                 };
                 id<MTLComputePipelineState> pw2 = bw.exp_var_inter
-                    ? (use_large ? p_exl3_moe_w2_grp_var : p_exl3_moe_w2_grp_sm_var)
+                    ? (use_large ? (bw.exp_w2_max_bx2 <= 8u ? p_exl3_moe_w2_grp_var_low : p_exl3_moe_w2_grp_var) : p_exl3_moe_w2_grp_sm_var)
                     : (bw.exp_w2_mixed
                         ? (use_large ? p_exl3_moe_w2_grp_mixed : p_exl3_moe_w2_grp_sm_mixed)
                         : (use_large ? ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_grp : ensure_exl3_pso(bw.exp_w2_bits_x2).moe_w2_grp_sm));
@@ -2574,32 +2632,47 @@ struct NemoChonkModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             if (max_pos_for_score > idx_topk) {
-                NcIdxScoreParams scp{
-                    (uint32_t)T, (uint32_t)start_pos, use_dpos, is_batch ? 1u : 0u,
-                    (uint32_t)idx_n_heads, (uint32_t)idx_head_dim, (uint32_t)idx_topk,
-                    (uint32_t)max_seq_len, (uint32_t)idx_cache_slot_bytes
-                };
-                [enc setComputePipelineState:p_idx_score];
-                [enc setBuffer:d_idx_q_fp8 offset:0 atIndex:0];
-                [enc setBuffer:d_idx_w_scaled offset:0 atIndex:1];
-                [enc setBuffer:idx_k_cache offset:idx_off atIndex:2];
-                [enc setBuffer:d_idx_scores offset:0 atIndex:3];
-                [enc setBuffer:pos_buf offset:pos_off atIndex:4];
-                [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:5];
-                [enc setBytes:&scp length:sizeof(scp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((max_pos_for_score + 127) / 128, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+                const int score_chunk = 256;
+                for (int t0 = 0; t0 < T; t0 += score_chunk) {
+                    const int tc = std::min(score_chunk, T - t0);
+                    NcIdxScoreParams scp{
+                        (uint32_t)tc, (uint32_t)(start_pos + t0), use_dpos, is_batch ? 1u : 0u,
+                        (uint32_t)idx_n_heads, (uint32_t)idx_head_dim, (uint32_t)idx_topk,
+                        (uint32_t)max_seq_len, (uint32_t)idx_cache_slot_bytes
+                    };
+                    [enc setComputePipelineState:p_idx_score];
+                    [enc setBuffer:d_idx_q_fp8 offset:(size_t)t0 * (size_t)idx_n_heads * (size_t)idx_head_dim atIndex:0];
+                    [enc setBuffer:d_idx_w_scaled offset:(size_t)t0 * (size_t)idx_n_heads * 4u atIndex:1];
+                    [enc setBuffer:idx_k_cache offset:idx_off atIndex:2];
+                    [enc setBuffer:d_idx_scores offset:0 atIndex:3];
+                    [enc setBuffer:pos_buf offset:pos_off + (is_batch ? (size_t)t0 * sizeof(int32_t) : 0u) atIndex:4];
+                    [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:(is_batch ? (size_t)t0 * sizeof(int32_t) : 0u) atIndex:5];
+                    [enc setBytes:&scp length:sizeof(scp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((max_pos_for_score + 127) / 128, tc, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            NcIdxTopkParams tkp{
-                (uint32_t)T, (uint32_t)start_pos, use_dpos, is_batch ? 1u : 0u,
-                (uint32_t)idx_topk, (uint32_t)max_seq_len
-            };
-            [enc setComputePipelineState:p_idx_topk];
-            [enc setBuffer:d_idx_scores offset:0 atIndex:0];
-            [enc setBuffer:d_topk_indices offset:0 atIndex:1];
-            [enc setBuffer:pos_buf offset:pos_off atIndex:2];
-            [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    NcIdxTopkParams tkp{
+                        (uint32_t)tc, (uint32_t)(start_pos + t0), use_dpos, is_batch ? 1u : 0u,
+                        (uint32_t)idx_topk, (uint32_t)max_seq_len
+                    };
+                    [enc setComputePipelineState:p_idx_topk];
+                    [enc setBuffer:d_idx_scores offset:0 atIndex:0];
+                    [enc setBuffer:d_topk_indices offset:(size_t)t0 * (size_t)idx_topk * 4u atIndex:1];
+                    [enc setBuffer:pos_buf offset:pos_off + (is_batch ? (size_t)t0 * sizeof(int32_t) : 0u) atIndex:2];
+                    [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(tc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else {
+                NcIdxTopkParams tkp{
+                    (uint32_t)T, (uint32_t)start_pos, use_dpos, is_batch ? 1u : 0u,
+                    (uint32_t)idx_topk, (uint32_t)max_seq_len
+                };
+                [enc setComputePipelineState:p_idx_topk];
+                [enc setBuffer:d_idx_scores offset:0 atIndex:0];
+                [enc setBuffer:d_topk_indices offset:0 atIndex:1];
+                [enc setBuffer:pos_buf offset:pos_off atIndex:2];
+                [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
 
         const int q_dim = cfg.n_heads * cfg.head_dim;
@@ -2674,6 +2747,19 @@ struct NemoChonkModel::Impl {
             [enc setBytes:&atp length:sizeof(atp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.n_heads, (uint32_t)T, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else if (cfg.n_heads == 32 && cfg.head_dim == 256 && p_sparse_mqa_prefill != nil) {
+            NcSparseMqaParams atp{
+                (uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.head_dim, (uint32_t)idx_topk,
+                is_batch ? 1u : 0u, (uint32_t)kv_cache_slot_bytes, attn_scale
+            };
+            [enc setComputePipelineState:p_sparse_mqa_prefill];
+            [enc setBuffer:q_buf offset:q_off atIndex:0];
+            [enc setBuffer:kv_cache offset:kv_off atIndex:1];
+            [enc setBuffer:d_topk_indices offset:0 atIndex:2];
+            [enc setBuffer:d_attn_out offset:0 atIndex:3];
+            [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:4];
+            [enc setBytes:&atp length:sizeof(atp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             NcSparseMqaParams atp{
                 (uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.head_dim, (uint32_t)idx_topk,
@@ -3344,8 +3430,23 @@ struct NemoChonkModel::Impl {
             }
 
             if (bw.spec.mixer == NemoChonkMixerType::GDP) {
+                if (prof_enabled) {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
                 encode_gdp_mixer(enc, cfg, bw, T, slot_id, false, save_verify_ckpts && spec_enabled);
+                if (prof_enabled) prof_flush(cb, enc, prof_gdp_ms);
             } else {
+                if (prof_enabled) {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
                 int d_idx = bw.spec.dsa_idx;
                 int ix = bw.spec.dsa_indexer_idx;
                 encode_dsa_mixer(
@@ -3355,19 +3456,36 @@ struct NemoChonkModel::Impl {
                     dsa_kv_cache[(size_t)d_idx], (size_t)slot_id * kv_cache_slot_bytes,
                     T, start_pos, max_seq_len, start_pos + T, false,
                     cfg.dsa.n_heads, cfg.dsa.head_dim, cfg.dsa.topk, cfg.dsa.norm_eps);
+                if (prof_enabled) prof_flush(cb, enc, prof_dsa_ms);
             }
 
             encode_wide_write(enc, d_streams, d_mixer_out, nil, bw.attn_write_logit, bw.attn_ret_logit, T, D, R, cfg.max_forget);
 
             if (bw.spec.ffn == NemoChonkFfnType::Dense) {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, T, D, R, eps);
+                if (prof_enabled) {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
                 encode_linear(enc, T, d_norm, 0, bw.dense_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, T, d_dense_inter, 0, bw.dense_w2, d_ffn_out, 0, false);
+                if (prof_enabled) prof_flush(cb, enc, prof_dense_ms);
                 encode_wide_write(enc, d_streams, d_ffn_out, nil, bw.ffn_write_logit, bw.ffn_ret_logit, T, D, R, cfg.max_forget);
             } else if (bw.spec.ffn == NemoChonkFfnType::MoE) {
                 encode_wide_read(enc, d_streams, 0, bw.ffn_read_logit, bw.ffn_norm, d_norm, 0, T, D, R, eps);
+                if (prof_enabled) {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
                 encode_linear(enc, T, d_norm, 0, bw.shared_w1, d_dense_inter, 0, false, cfg.clamped_relu2_scale);
                 encode_linear(enc, T, d_dense_inter, 0, bw.shared_w2, d_shared_out, 0, false);
+                if (prof_enabled) prof_flush(cb, enc, prof_shared_ms);
                 if (pool_seq != 0u) {
                     [enc endEncoding];
                     [cb commit];
@@ -3386,6 +3504,7 @@ struct NemoChonkModel::Impl {
                 } else {
                     run_moe_routed(cb, enc, cfg, bw, d_sc_norm, T);
                 }
+                if (prof_enabled) prof_flush(cb, enc, prof_moe_ms);
                 encode_wide_write(enc, d_streams, d_ffn_out, d_shared_out, bw.ffn_write_logit, bw.ffn_ret_logit, T, D, R, cfg.max_forget);
             }
             if (df2_loaded && b_aux_taps != nil) {
@@ -3399,7 +3518,18 @@ struct NemoChonkModel::Impl {
 
         if (all_t_logits && spec_enabled) {
             encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, d_verify_h, 0, T, D, R, eps);
+            if (prof_enabled) {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+            }
             encode_linear(enc, T, d_verify_h, 0, lm_head, d_logits, 0, true);
+            if (prof_enabled) {
+                prof_flush(cb, enc, prof_lm_head_ms);
+                prof_steps += 1;
+            }
             if (!need_full_logits) {
                 encode_argmax(enc, d_logits, d_argmax, 0, T, cfg.vocab_size);
             }
@@ -3417,11 +3547,22 @@ struct NemoChonkModel::Impl {
         if (mtp.loaded && !save_verify_ckpts && !defer_mtp_to_ring) {
             encode_wide_read(enc, d_streams, 0, final_read_logit, final_norm, d_mtp_h, 0, T, D, R, eps);
             if (compute_logits) {
+                if (prof_enabled) {
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    cb = [queue commandBuffer];
+                    enc = [cb computeCommandEncoder];
+                }
                 encode_linear(enc, 1, d_mtp_h, (size_t)(T - 1) * (size_t)D * 2u, lm_head, d_logits, 0, true);
+                if (prof_enabled) {
+                    prof_flush(cb, enc, prof_lm_head_ms);
+                }
                 if (!need_full_logits) {
                     encode_argmax(enc, d_logits, d_argmax, 0, 1, cfg.vocab_size);
                 }
             }
+            if (prof_enabled) prof_steps += 1;
             if (mtp.has_3tap && d_e3_taps != nil) {
                 encode_eagle3_fuse_in_place(enc, cfg, T, d_mtp_h, 0);
             }
@@ -3447,7 +3588,18 @@ struct NemoChonkModel::Impl {
         if (compute_logits) {
             size_t last_off = (size_t)(T - 1) * (size_t)R * (size_t)D * 2u;
             encode_wide_read(enc, d_streams, last_off, final_read_logit, final_norm, d_norm, 0, 1, D, R, eps);
+            if (prof_enabled) {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+            }
             encode_linear(enc, 1, d_norm, 0, lm_head, d_logits, 0, true);
+            if (prof_enabled) {
+                prof_flush(cb, enc, prof_lm_head_ms);
+                prof_steps += 1;
+            }
             if (!need_full_logits) {
                 encode_argmax(enc, d_logits, d_argmax, 0, 1, cfg.vocab_size);
             }
@@ -4219,7 +4371,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->d_idx_w = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.n_heads * 2u);
             impl->d_idx_q_fp8 = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.n_heads * (size_t)cfg.dsa.head_dim);
             impl->d_idx_w_scaled = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.n_heads * 4u);
-            impl->d_idx_scores = impl->alloc_buf((size_t)Tmax * (size_t)max_seq_len * 4u);
+            impl->d_idx_scores = impl->alloc_buf((size_t)std::min(Tmax, 256) * (size_t)max_seq_len * 4u);
             impl->d_topk_indices = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.topk * 4u);
             int max_inter = std::max(cfg.hidden_dim, cfg.moe.expert_hidden_dim);
             impl->d_dense_inter = impl->alloc_buf((size_t)Tmax * (size_t)max_inter * 2u);
@@ -4497,11 +4649,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             const int dyn_dim = dc.dyn_conv_dim();
 
             auto load_df2_lin = [&](const std::string& prefix, int rows, int cols) {
-                MetalLinearWeight w;
-                w.rows = rows;
-                w.cols = cols;
-                w.bf16 = impl->upload_bf16(df2_st, prefix + ".weight");
-                return w;
+                const bool use_nvfp4 = draft_nvfp4 && ((cols % 16) == 0) && rows >= 128;
+                return impl->upload_linear(df2_st, prefix, rows, cols, false, false, use_nvfp4);
             };
 
             impl->df2_fc = load_df2_lin("fc", D, n_taps * D);
@@ -4883,7 +5032,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         impl->d_idx_w = impl->alloc_buf((size_t)Tmax * (size_t)max_idx_h * 2u);
         impl->d_idx_q_fp8 = impl->alloc_buf((size_t)Tmax * (size_t)max_idx_h * (size_t)max_idx_d);
         impl->d_idx_w_scaled = impl->alloc_buf((size_t)Tmax * (size_t)max_idx_h * 4u);
-        impl->d_idx_scores = impl->alloc_buf((size_t)Tmax * (size_t)max_seq_len * 4u);
+        impl->d_idx_scores = impl->alloc_buf((size_t)std::min(Tmax, 256) * (size_t)max_seq_len * 4u);
         impl->d_topk_indices = impl->alloc_buf((size_t)Tmax * (size_t)max_idx_topk * 4u);
 
         const int max_router_E = mtp.loaded ? std::max(E, impl->mtp.num_experts) : E;
@@ -4894,7 +5043,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         impl->d_moe_slot_ids = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
         impl->d_moe_wts = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
         impl->d_h_lat = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.expert_latent_dim * 2u);
-        impl->d_moe_inter = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_hidden_dim * 2u);
+        if (!impl->has_exl3_weights) {
+            impl->d_moe_inter = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_hidden_dim * 2u);
+        }
         impl->d_moe_pair_out = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_latent_dim * 4u);
         impl->d_moe_exp_offsets = impl->alloc_buf((size_t)(max_router_E + 1) * 4u);
         impl->d_moe_sorted_pairs = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * 4u);
@@ -4939,6 +5090,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         };
         std::string sample_w1_tr = first_exp_tname("w1.trellis");
         const bool routed_is_exl3 = !sample_w1_tr.empty() && st.has(sample_w1_tr);
+        bool mtp_routed_is_exl3 = false;
         uint32_t max_w1_bx2 = 0u, max_w2_bx2 = 0u;
         uint32_t max_exl3_inter = 0u;
         size_t exact_full_exp_b = 0u;
@@ -5018,6 +5170,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         ? "mtp.layers.0.ffn.experts."
                         : "mtp_layers.0.experts.");
                 if (mst.has(mtp_pfx + "0.w1.trellis")) {
+                    mtp_routed_is_exl3 = true;
                     scan_layer(mst, impl->mtp.num_experts, false, mtp_resident_exp_b, [&](int e, const char* sfx) -> std::string {
                         return mtp_pfx + std::to_string(e) + "." + sfx;
                     });
@@ -5030,6 +5183,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             mtp_resident_exp_b = (size_t)impl->mtp.num_experts * (w1_bytes + w1s_bytes + w2_bytes + w2s_bytes);
         }
 
+        if ((!routed_is_exl3 || (mtp.loaded && !mtp_routed_is_exl3)) && impl->d_moe_inter == nil) {
+            impl->d_moe_inter = impl->alloc_buf((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)cfg.moe.expert_hidden_dim * 2u);
+        }
         if (impl->has_exl3_weights) {
             const int exl3_inter_cap = std::max(cfg.moe.expert_hidden_dim, (int)max_exl3_inter);
             const size_t max_lin_k = (size_t)std::max({
@@ -5057,7 +5213,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
 
         const size_t rec_ws = (size_t)[impl->dev recommendedMaxWorkingSetSize];
-        const size_t safe_budget = (rec_ws > 0u) ? (size_t)((double)rec_ws * 0.80) : (86ull * 1024ull * 1024ull * 1024ull);
+        const size_t safe_budget = nemochonk_metal_safe_budget_bytes(rec_ws);
         int num_target_moe_layers = 0;
         int num_peer_cold_moe_layers = 0;
         for (size_t b = 0; b < cfg.blocks.size(); ++b) {
@@ -5225,6 +5381,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                 const size_t l_w2_svh_b = (size_t)cfg.moe.expert_latent_dim * sizeof(uint16_t);
 
                 target.exp_max_inter = all_w1_layout.max_inter;
+                target.exp_w1_max_bx2 = all_w1_layout.max_bits_x2;
+                target.exp_w2_max_bx2 = all_w2_layout.max_bits_x2;
                 target.exp_var_inter = !all_w1_layout.is_uniform_inter;
                 target.exp_w1_mixed = !all_w1_layout.is_uniform;
                 target.exp_w2_mixed = !all_w2_layout.is_uniform;
@@ -7361,6 +7519,32 @@ void NemoChonkModel::forward_batch_verify_greedy(
     for (int b = 0; b < B; ++b) {
         forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
     }
+}
+
+void NemoChonkModel::reset_profile() {
+    impl->prof_enabled = true;
+    impl->prof_gdp_ms = 0.0;
+    impl->prof_dsa_ms = 0.0;
+    impl->prof_dense_ms = 0.0;
+    impl->prof_shared_ms = 0.0;
+    impl->prof_moe_ms = 0.0;
+    impl->prof_lm_head_ms = 0.0;
+    impl->prof_steps = 0;
+}
+
+void NemoChonkModel::print_profile() const {
+    const int n = std::max(1, impl->prof_steps);
+    const double tot = impl->prof_gdp_ms + impl->prof_dsa_ms + impl->prof_dense_ms +
+                       impl->prof_shared_ms + impl->prof_moe_ms + impl->prof_lm_head_ms;
+    fprintf(stderr,
+            "[nemochonk-metal profile] steps=%d avg_gpu=%.2f ms/step | GDP=%.2f ms (%.1f%%) DSA=%.2f ms (%.1f%%) Dense=%.2f ms (%.1f%%) Shared=%.2f ms (%.1f%%) MoE=%.2f ms (%.1f%%) LMHead=%.2f ms (%.1f%%)\n",
+            impl->prof_steps, tot / n,
+            impl->prof_gdp_ms / n, tot > 0 ? 100.0 * impl->prof_gdp_ms / tot : 0.0,
+            impl->prof_dsa_ms / n, tot > 0 ? 100.0 * impl->prof_dsa_ms / tot : 0.0,
+            impl->prof_dense_ms / n, tot > 0 ? 100.0 * impl->prof_dense_ms / tot : 0.0,
+            impl->prof_shared_ms / n, tot > 0 ? 100.0 * impl->prof_shared_ms / tot : 0.0,
+            impl->prof_moe_ms / n, tot > 0 ? 100.0 * impl->prof_moe_ms / tot : 0.0,
+            impl->prof_lm_head_ms / n, tot > 0 ? 100.0 * impl->prof_lm_head_ms / tot : 0.0);
 }
 
 }

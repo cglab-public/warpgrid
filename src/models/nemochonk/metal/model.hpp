@@ -196,6 +196,8 @@ public:
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+    void reset_profile() override;
+    void print_profile() const override;
 
 private:
     struct Impl;

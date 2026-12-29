@@ -821,6 +821,11 @@ struct NemoChonkMetalColdBudget {
     bool fits = true;
 };
 
+inline size_t nemochonk_metal_safe_budget_bytes(size_t rec_ws) {
+    if (rec_ws == 0u) return 86ull * 1024ull * 1024ull * 1024ull;
+    return (size_t)((double)rec_ws * 0.96);
+}
+
 inline NemoChonkMetalColdBudget nemochonk_plan_metal_cold_moe(
     int requested_cold_pct,
     int num_experts,
