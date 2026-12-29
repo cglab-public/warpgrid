@@ -20352,6 +20352,255 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
         dory2_metal_test::run_all();
         muse_glimmer_kvqsa_metal_test::run_all();
         pinforge_kv_metal_test::run_all();
+        run_test("muse_glimmer_metal_gqa_splitk_attn_parity", []() {
+            auto p_attn_d = g_ctx.pso("mg_attn_gated_decode");
+            auto p_attn_b = g_ctx.pso("mg_attn_gated_batch");
+            auto p_attn_red = g_ctx.pso("mg_attn_gated_splitk_reduce");
+            id<MTLComputePipelineState> p_gqa_d[5] = {};
+            id<MTLComputePipelineState> p_gqa_b[5] = {};
+            for (uint32_t hpw : {1u, 2u, 4u}) {
+                p_gqa_d[hpw] = g_ctx.pso_const_u32("mg_attn_gated_gqa_splitk_decode", hpw, 2);
+                p_gqa_b[hpw] = g_ctx.pso_const_u32("mg_attn_gated_gqa_splitk_batch", hpw, 2);
+                EXPECT_TRUE(p_gqa_d[hpw] != nil && p_gqa_b[hpw] != nil);
+            }
+            EXPECT_TRUE(p_attn_d != nil && p_attn_b != nil && p_attn_red != nil);
+
+            struct MgAttnP {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t sliding_window; uint32_t slot_id; uint64_t slot_stride;
+            };
+            struct MgAttnSkP {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t sliding_window; uint32_t slot_id; uint64_t slot_stride;
+                uint32_t num_splits;
+            };
+
+            const uint32_t HD = 128u;
+            const uint32_t max_B = 8u;
+            const uint32_t max_Hq = 32u;
+            const uint32_t max_Hkv = 2u;
+            const uint32_t kv_cap = 20032u;
+            const uint32_t max_splits = (uint32_t)ink::kMgAttnMaxSplits;
+            const uint64_t slot_stride = (uint64_t)kv_cap * max_Hkv * HD;
+
+            std::mt19937 rng(42463u);
+            std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+
+            const size_t q_elems = (size_t)max_B * max_Hq * HD;
+            std::vector<uint16_t> hq(q_elems), hg(q_elems);
+            for (auto& v : hq) v = f32_to_bf16(fdist(rng));
+            for (auto& v : hg) v = f32_to_bf16(fdist(rng) * 2.0f);
+
+            const size_t kv_total_elems = (size_t)max_B * slot_stride;
+            auto bq = g_ctx.buf(q_elems * 2u, hq.data());
+            auto bg = g_ctx.buf(q_elems * 2u, hg.data());
+            auto bk = g_ctx.buf(kv_total_elems * 2u);
+            auto bv = g_ctx.buf(kv_total_elems * 2u);
+            uint16_t* kp = (uint16_t*)bk.contents;
+            uint16_t* vp = (uint16_t*)bv.contents;
+            for (size_t i = 0; i < kv_total_elems; ++i) {
+                kp[i] = f32_to_bf16(fdist(rng));
+                vp[i] = f32_to_bf16(fdist(rng));
+            }
+
+            auto bo_ref = g_ctx.buf(q_elems * 2u);
+            auto bo_sk = g_ctx.buf(q_elems * 2u);
+            const size_t ml_elems = (size_t)max_B * max_Hq * max_splits;
+            auto bm = g_ctx.buf(ml_elems * sizeof(float));
+            auto bl = g_ctx.buf(ml_elems * sizeof(float));
+            auto bo_p = g_ctx.buf(ml_elems * HD * sizeof(float));
+            auto b_slots = g_ctx.buf(max_B * sizeof(int32_t));
+            auto b_pos = g_ctx.buf(max_B * sizeof(int32_t));
+
+            auto max_diff = [&](size_t elems) {
+                const uint16_t* a = (const uint16_t*)bo_ref.contents;
+                const uint16_t* b = (const uint16_t*)bo_sk.contents;
+                float md = 0.0f;
+                for (size_t i = 0; i < elems; ++i) {
+                    const float va = bf16_to_f32(a[i]);
+                    const float vb = bf16_to_f32(b[i]);
+                    if (!std::isfinite(va) || !std::isfinite(vb)) return INFINITY;
+                    md = std::max(md, std::fabs(va - vb));
+                }
+                return md;
+            };
+
+            const uint32_t cfgs[4][2] = {{16u, 1u}, {32u, 2u}, {16u, 2u}, {8u, 2u}};
+            const uint32_t single_pos[3] = {64u, 2048u, 20000u};
+            for (uint32_t pi = 0; pi < 3u; ++pi) {
+                const uint32_t pos = single_pos[pi];
+                for (uint32_t ci = 0; ci < 4u; ++ci) {
+                    const uint32_t Hq = cfgs[ci][0];
+                    const uint32_t Hkv = cfgs[ci][1];
+                    const uint32_t hpw = (Hq / Hkv) / 4u;
+                    const uint64_t stride = (uint64_t)kv_cap * Hkv * HD;
+                    for (uint32_t sw : {0u, 2048u}) {
+                        const uint32_t n_splits = (uint32_t)ink::muse_glimmer_gqa_splitk_num_splits(
+                            1, (int)Hkv, (int)pos, (int)sw, false, true, (int)max_splits);
+                        MgAttnP ap{1u, pos, Hq, Hkv, HD, kv_cap, sw, 0u, stride};
+                        MgAttnSkP skp{1u, pos, Hq, Hkv, HD, kv_cap, sw, 0u, stride, n_splits};
+
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:p_attn_d];
+                        [enc setBuffer:bq offset:0 atIndex:0];
+                        [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bk offset:0 atIndex:2];
+                        [enc setBuffer:bv offset:0 atIndex:3];
+                        [enc setBuffer:bo_ref offset:0 atIndex:4];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:p_gqa_d[hpw]];
+                        [enc setBuffer:bq offset:0 atIndex:0];
+                        [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bk offset:0 atIndex:2];
+                        [enc setBuffer:bv offset:0 atIndex:3];
+                        [enc setBuffer:bo_sk offset:0 atIndex:4];
+                        [enc setBuffer:bm offset:0 atIndex:5];
+                        [enc setBuffer:bl offset:0 atIndex:6];
+                        [enc setBuffer:bo_p offset:0 atIndex:7];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (n_splits > 1u) {
+                            [enc setComputePipelineState:p_attn_red];
+                            [enc setBuffer:bg offset:0 atIndex:0];
+                            [enc setBuffer:bm offset:0 atIndex:1];
+                            [enc setBuffer:bl offset:0 atIndex:2];
+                            [enc setBuffer:bo_p offset:0 atIndex:3];
+                            [enc setBuffer:bo_sk offset:0 atIndex:4];
+                            [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(Hq, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        }
+                        [enc endEncoding];
+                        EXPECT_TRUE(g_ctx.run_cb(cb));
+                        const float md = max_diff((size_t)Hq * HD);
+                        if (md >= 1e-3f) {
+                            fprintf(stderr, "c=1 parity fail Hq=%u Hkv=%u pos=%u sw=%u splits=%u md=%.6f\n",
+                                    Hq, Hkv, pos, sw, n_splits, md);
+                        }
+                        EXPECT_TRUE(md < 1e-3f);
+                    }
+                }
+            }
+
+            {
+                const uint32_t T = 4u;
+                const uint32_t Hq = 32u;
+                const uint32_t Hkv = 2u;
+                const uint32_t hpw = 4u;
+                const uint32_t pos = 19990u;
+                const uint64_t stride = (uint64_t)kv_cap * Hkv * HD;
+                for (uint32_t sw : {0u, 2048u}) {
+                    const uint32_t n_splits = (uint32_t)ink::muse_glimmer_gqa_splitk_num_splits(
+                        (int)T, (int)Hkv, (int)(pos + T - 1u), (int)sw, false, true, (int)max_splits);
+                    MgAttnP ap{T, pos, Hq, Hkv, HD, kv_cap, sw, 0u, stride};
+                    MgAttnSkP skp{T, pos, Hq, Hkv, HD, kv_cap, sw, 0u, stride, n_splits};
+
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_attn_d];
+                    [enc setBuffer:bq offset:0 atIndex:0];
+                    [enc setBuffer:bg offset:0 atIndex:1];
+                    [enc setBuffer:bk offset:0 atIndex:2];
+                    [enc setBuffer:bv offset:0 atIndex:3];
+                    [enc setBuffer:bo_ref offset:0 atIndex:4];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:p_gqa_d[hpw]];
+                    [enc setBuffer:bq offset:0 atIndex:0];
+                    [enc setBuffer:bg offset:0 atIndex:1];
+                    [enc setBuffer:bk offset:0 atIndex:2];
+                    [enc setBuffer:bv offset:0 atIndex:3];
+                    [enc setBuffer:bo_sk offset:0 atIndex:4];
+                    [enc setBuffer:bm offset:0 atIndex:5];
+                    [enc setBuffer:bl offset:0 atIndex:6];
+                    [enc setBuffer:bo_p offset:0 atIndex:7];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (n_splits > 1u) {
+                        [enc setComputePipelineState:p_attn_red];
+                        [enc setBuffer:bg offset:0 atIndex:0];
+                        [enc setBuffer:bm offset:0 atIndex:1];
+                        [enc setBuffer:bl offset:0 atIndex:2];
+                        [enc setBuffer:bo_p offset:0 atIndex:3];
+                        [enc setBuffer:bo_sk offset:0 atIndex:4];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                    EXPECT_TRUE(max_diff((size_t)T * Hq * HD) < 1e-3f);
+                }
+            }
+
+            const uint32_t batch_sizes[4] = {1u, 2u, 4u, 8u};
+            const int32_t slot_pool[8] = {0, 3, 1, 7, 2, 5, 4, 6};
+            const int32_t pos_pool[8] = {20000, 64, 2048, 19999, 0, 4096, 18500, 512};
+            std::memcpy(b_slots.contents, slot_pool, sizeof(slot_pool));
+            std::memcpy(b_pos.contents, pos_pool, sizeof(pos_pool));
+            for (uint32_t bi = 0; bi < 4u; ++bi) {
+                const uint32_t B = batch_sizes[bi];
+                for (uint32_t ci = 0; ci < 2u; ++ci) {
+                    const uint32_t Hq = cfgs[ci][0];
+                    const uint32_t Hkv = cfgs[ci][1];
+                    const uint32_t hpw = (Hq / Hkv) / 4u;
+                    const uint64_t stride = (uint64_t)kv_cap * Hkv * HD;
+                    for (uint32_t sw : {0u, 2048u}) {
+                        const uint32_t n_splits = (uint32_t)ink::muse_glimmer_gqa_splitk_num_splits(
+                            (int)B, (int)Hkv, 0, (int)sw, true, true, (int)max_splits);
+                        MgAttnP ap{B, 0u, Hq, Hkv, HD, kv_cap, sw, 0u, stride};
+                        MgAttnSkP skp{B, 0u, Hq, Hkv, HD, kv_cap, sw, 0u, stride, n_splits};
+
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:p_attn_b];
+                        [enc setBuffer:bq offset:0 atIndex:0];
+                        [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bk offset:0 atIndex:2];
+                        [enc setBuffer:bv offset:0 atIndex:3];
+                        [enc setBuffer:bo_ref offset:0 atIndex:4];
+                        [enc setBuffer:b_slots offset:0 atIndex:5];
+                        [enc setBuffer:b_pos offset:0 atIndex:6];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                        [enc setComputePipelineState:p_gqa_b[hpw]];
+                        [enc setBuffer:bq offset:0 atIndex:0];
+                        [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bk offset:0 atIndex:2];
+                        [enc setBuffer:bv offset:0 atIndex:3];
+                        [enc setBuffer:bo_sk offset:0 atIndex:4];
+                        [enc setBuffer:bm offset:0 atIndex:5];
+                        [enc setBuffer:bl offset:0 atIndex:6];
+                        [enc setBuffer:bo_p offset:0 atIndex:7];
+                        [enc setBuffer:b_slots offset:0 atIndex:8];
+                        [enc setBuffer:b_pos offset:0 atIndex:9];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (n_splits > 1u) {
+                            [enc setComputePipelineState:p_attn_red];
+                            [enc setBuffer:bg offset:0 atIndex:0];
+                            [enc setBuffer:bm offset:0 atIndex:1];
+                            [enc setBuffer:bl offset:0 atIndex:2];
+                            [enc setBuffer:bo_p offset:0 atIndex:3];
+                            [enc setBuffer:bo_sk offset:0 atIndex:4];
+                            [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        }
+                        [enc endEncoding];
+                        EXPECT_TRUE(g_ctx.run_cb(cb));
+                        const float md = max_diff((size_t)B * Hq * HD);
+                        if (md >= 1e-3f) {
+                            fprintf(stderr, "batch parity fail B=%u Hq=%u Hkv=%u sw=%u splits=%u md=%.6f\n",
+                                    B, Hq, Hkv, sw, n_splits, md);
+                        }
+                        EXPECT_TRUE(md < 1e-3f);
+                    }
+                }
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

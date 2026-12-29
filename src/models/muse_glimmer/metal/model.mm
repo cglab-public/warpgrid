@@ -348,6 +348,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_attn_d = nil;
     id<MTLComputePipelineState> p_attn_d_sk = nil;
     id<MTLComputePipelineState> p_attn_d_sk_red = nil;
+    id<MTLComputePipelineState> p_attn_gqa_d[5] = {};
+    id<MTLComputePipelineState> p_attn_gqa_b[5] = {};
     id<MTLComputePipelineState> p_attn_b = nil;
     id<MTLComputePipelineState> p_attn_p = nil;
     id<MTLComputePipelineState> p_kvqsa_q_norm = nil;
@@ -421,7 +423,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLBuffer> d_attn_sk_m = nil;
     id<MTLBuffer> d_attn_sk_l = nil;
     id<MTLBuffer> d_attn_sk_o = nil;
-    static constexpr uint32_t kAttnMaxSplits = 16u;
+    uint32_t attn_sk_max_rows = 16u;
+    static constexpr uint32_t kAttnMaxSplits = (uint32_t)kMgAttnMaxSplits;
     id<MTLBuffer> d_sub_out = nil;
     id<MTLBuffer> d_mlp_gate = nil;
     id<MTLBuffer> d_mlp_up = nil;
@@ -537,9 +540,9 @@ struct MuseGlimmerModel::Impl {
         return [dev newComputePipelineStateWithFunction:fn error:&err];
     }
 
-    id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
+    id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0, NSUInteger index = 1) {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:1];
+        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:index];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1257,6 +1260,39 @@ struct MuseGlimmerModel::Impl {
             return;
         }
         const uint32_t max_pos = start_pos + T - 1u;
+        if (muse_glimmer_use_gqa_splitk_attn((int)T, (int)Hq, (int)Hkv, (int)HD) &&
+            T <= attn_sk_max_rows && p_attn_d_sk_red != nil) {
+            const uint32_t hpw = (Hq / Hkv) / 4u;
+            if (hpw <= 4u && p_attn_gqa_d[hpw] != nil) {
+                const uint32_t n_splits = (uint32_t)muse_glimmer_gqa_splitk_num_splits(
+                    (int)T, (int)Hkv, (int)max_pos, (int)sw, false, true, (int)kAttnMaxSplits);
+                MgAttnSplitKParams skp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride, n_splits};
+                [enc setComputePipelineState:p_attn_gqa_d[hpw]];
+                [enc setBuffer:d_q offset:0 atIndex:0];
+                [enc setBuffer:d_gate offset:0 atIndex:1];
+                [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+                [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+                [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                [enc setBuffer:d_attn_sk_m offset:0 atIndex:5];
+                [enc setBuffer:d_attn_sk_l offset:0 atIndex:6];
+                [enc setBuffer:d_attn_sk_o offset:0 atIndex:7];
+                [enc setBytes:&skp length:sizeof(skp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, T)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (n_splits > 1u) {
+                    [enc setComputePipelineState:p_attn_d_sk_red];
+                    [enc setBuffer:d_gate offset:0 atIndex:0];
+                    [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
+                    [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
+                    [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
+                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                return;
+            }
+        }
         const uint32_t eff_k_len = (sw > 0u) ? std::min<uint32_t>(max_pos + 1u, sw) : (max_pos + 1u);
         if (eff_k_len >= 1024u && HD == 128u && p_attn_d_sk != nil && p_attn_d_sk_red != nil) {
             uint32_t n_splits = std::min<uint32_t>(kAttnMaxSplits, std::max<uint32_t>(2u, (eff_k_len + 511u) / 512u));
@@ -1806,21 +1842,58 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                MgAttnParams attnp{
-                    B, 0u, Hq, Hkv, HD, lw.kv_cap,
-                    lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
-                    0u, lw.slot_stride
-                };
-                [enc setComputePipelineState:p_attn_b];
-                [enc setBuffer:d_q offset:0 atIndex:0];
-                [enc setBuffer:d_gate offset:0 atIndex:1];
-                [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                [enc setBuffer:d_slots offset:0 atIndex:5];
-                [enc setBuffer:d_positions offset:0 atIndex:6];
-                [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
+                bool used_gqa_batch = false;
+                if (muse_glimmer_use_gqa_splitk_attn((int)B, (int)Hq, (int)Hkv, (int)HD) &&
+                    B <= attn_sk_max_rows && p_attn_d_sk_red != nil) {
+                    const uint32_t hpw = (Hq / Hkv) / 4u;
+                    if (hpw <= 4u && p_attn_gqa_b[hpw] != nil) {
+                        const uint32_t n_splits = (uint32_t)muse_glimmer_gqa_splitk_num_splits(
+                            (int)B, (int)Hkv, 0, (int)sw, true, true, (int)kAttnMaxSplits);
+                        MgAttnSplitKParams skp{B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride, n_splits};
+                        [enc setComputePipelineState:p_attn_gqa_b[hpw]];
+                        [enc setBuffer:d_q offset:0 atIndex:0];
+                        [enc setBuffer:d_gate offset:0 atIndex:1];
+                        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+                        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+                        [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                        [enc setBuffer:d_attn_sk_m offset:0 atIndex:5];
+                        [enc setBuffer:d_attn_sk_l offset:0 atIndex:6];
+                        [enc setBuffer:d_attn_sk_o offset:0 atIndex:7];
+                        [enc setBuffer:d_slots offset:0 atIndex:8];
+                        [enc setBuffer:d_positions offset:0 atIndex:9];
+                        [enc setBytes:&skp length:sizeof(skp) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, B)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (n_splits > 1u) {
+                            [enc setComputePipelineState:p_attn_d_sk_red];
+                            [enc setBuffer:d_gate offset:0 atIndex:0];
+                            [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
+                            [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
+                            [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
+                            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                            [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        }
+                        used_gqa_batch = true;
+                    }
+                }
+                if (!used_gqa_batch) {
+                    MgAttnParams attnp{
+                        B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride
+                    };
+                    [enc setComputePipelineState:p_attn_b];
+                    [enc setBuffer:d_q offset:0 atIndex:0];
+                    [enc setBuffer:d_gate offset:0 atIndex:1];
+                    [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+                    [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                    [enc setBuffer:d_slots offset:0 atIndex:5];
+                    [enc setBuffer:d_positions offset:0 atIndex:6];
+                    [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 encode_linear(enc, B, d_attn_out, lw.o_proj, d_sub_out);
 
@@ -1992,6 +2065,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_attn_d = impl_->make_pso("mg_attn_gated_decode");
     impl_->p_attn_d_sk = impl_->make_pso("mg_attn_gated_decode_splitk");
     impl_->p_attn_d_sk_red = impl_->make_pso("mg_attn_gated_splitk_reduce");
+    for (uint32_t hpw : {1u, 2u, 4u}) {
+        impl_->p_attn_gqa_d[hpw] = impl_->make_pso_u32("mg_attn_gated_gqa_splitk_decode", hpw, 2);
+        impl_->p_attn_gqa_b[hpw] = impl_->make_pso_u32("mg_attn_gated_gqa_splitk_batch", hpw, 2);
+    }
     impl_->p_attn_b = impl_->make_pso("mg_attn_gated_batch");
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_kvqsa_q_norm = impl_->make_pso_optional("mg_kvqsa_q_norm");
@@ -2170,7 +2247,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_v = impl_->alloc_private(max_T * (size_t)KVdim * 2u);
     impl_->d_gate = impl_->alloc_private(max_T * (size_t)Qdim * 2u);
     impl_->d_attn_out = impl_->alloc_private(max_T * (size_t)Qdim * 2u);
-    const size_t sk_slots = (size_t)16u * (size_t)cfg.num_attention_heads * (size_t)Impl::kAttnMaxSplits;
+    impl_->attn_sk_max_rows = (uint32_t)std::max<int>(kMgAttnSplitkMaxT, max_batch_rows_);
+    const size_t sk_slots = (size_t)impl_->attn_sk_max_rows * (size_t)cfg.num_attention_heads * (size_t)Impl::kAttnMaxSplits;
     impl_->d_attn_sk_m = impl_->alloc_private(sk_slots * sizeof(float));
     impl_->d_attn_sk_l = impl_->alloc_private(sk_slots * sizeof(float));
     impl_->d_attn_sk_o = impl_->alloc_private(sk_slots * (size_t)cfg.head_dim * sizeof(float));

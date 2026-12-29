@@ -106,7 +106,7 @@ public:
         return pol;
     }
     int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (!df2.loaded && !spec_ngram) return 0;
+        if ((!df2.loaded && !spec_ngram) || (batch_size != 1 && !pp_cfg.enabled())) return 0;
         return elastic_batch_draft_k(
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }

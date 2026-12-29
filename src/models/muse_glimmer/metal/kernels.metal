@@ -2385,7 +2385,9 @@ kernel void mg_attn_gated_splitk_reduce(
     ulong base = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits);
     float m_all = -FLT_MAX;
     for (uint s = 0u; s < p.num_splits; ++s) {
-        m_all = max(m_all, sk_m[base + ulong(s)]);
+        if (sk_l[base + ulong(s)] > 0.0f) {
+            m_all = max(m_all, sk_m[base + ulong(s)]);
+        }
     }
     float l_all = 0.0f;
     float4 o_all = float4(0.0f);
@@ -2403,6 +2405,192 @@ kernel void mg_attn_gated_splitk_reduce(
     float4 gv = float4(reinterpret_cast<device const bfloat4*>(gate + q_off)[lane]);
     float4 sig = 1.0f / (1.0f + exp(-gv));
     reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_all * inv_l) * sig);
+}
+
+constant uint kMgAttnGqaHpw [[function_constant(2)]];
+
+inline void mg_attn_gated_gqa_splitk_impl(
+    device const bfloat* q,
+    device const bfloat* gate,
+    device const bfloat* kc,
+    device const bfloat* vc,
+    device bfloat* out,
+    device float* sk_m,
+    device float* sk_l,
+    device float* sk_o,
+    threadgroup uint4* sh_k,
+    threadgroup uint4* sh_v,
+    int32_t pos_i,
+    uint kv_head,
+    uint split_id,
+    uint b,
+    constant MgAttnSplitKParams& p,
+    uint tid,
+    uint sg_id,
+    uint lane)
+{
+    constexpr uint HD = 128u;
+    constexpr uint BK = 16u;
+    constexpr uint NWARPS = 4u;
+
+    const uint h_base = kv_head * (NWARPS * kMgAttnGqaHpw) + sg_id * kMgAttnGqaHpw;
+    const uint k_all_end = (pos_i >= 0) ? (uint(pos_i) + 1u) : 0u;
+    const uint k_all_start = (p.sliding_window > 0u && pos_i >= 0 && uint(pos_i) >= p.sliding_window)
+                                 ? (uint(pos_i) - p.sliding_window + 1u)
+                                 : 0u;
+    const uint total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0u;
+    const uint raw_chunk = (total_k + p.num_splits - 1u) / p.num_splits;
+    const uint aligned_chunk = (raw_chunk + BK - 1u) & ~(BK - 1u);
+    const uint chunk = (aligned_chunk > 0u) ? aligned_chunk : BK;
+    const uint k_begin = k_all_start + split_id * chunk;
+    const uint k_end = min(k_all_end, k_begin + chunk);
+
+    if (k_begin >= k_end) {
+        if (p.num_splits > 1u) {
+            if (lane == 0u) {
+                for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+                    const uint h = h_base + hi;
+                    const ulong ml_idx = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(split_id);
+                    sk_m[ml_idx] = -FLT_MAX;
+                    sk_l[ml_idx] = 0.0f;
+                }
+            }
+        } else {
+            for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+                const uint h = h_base + hi;
+                const ulong q_off = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(HD);
+                reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4(float4(0.0f));
+            }
+        }
+        return;
+    }
+
+    const float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
+    float4 q_reg[4];
+    float4 o_reg[4];
+    float m_w[4];
+    float l_w[4];
+    for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+        const uint h = h_base + hi;
+        const ulong q_off = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(HD);
+        q_reg[hi] = float4(reinterpret_cast<device const bfloat4*>(q + q_off)[lane]) * scale2;
+        o_reg[hi] = float4(0.0f);
+        m_w[hi] = -FLT_MAX;
+        l_w[hi] = 0.0f;
+    }
+
+    threadgroup const bfloat4* shk4 = reinterpret_cast<threadgroup const bfloat4*>(sh_k);
+    threadgroup const bfloat4* shv4 = reinterpret_cast<threadgroup const bfloat4*>(sh_v);
+
+    for (uint kb = k_begin; kb < k_end; kb += BK) {
+        const uint tile_len = min(BK, k_end - kb);
+        for (uint idx = tid; idx < tile_len * 16u; idx += NWARPS * 32u) {
+            const uint tk = idx >> 4u;
+            const uint c16 = idx & 15u;
+            const uint k_idx = kb + tk;
+            const uint slot_k = (k_idx >= p.kv_cap) ? (k_idx % p.kv_cap) : k_idx;
+            const ulong base = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(HD);
+            sh_k[idx] = reinterpret_cast<device const uint4*>(kc + base)[c16];
+            sh_v[idx] = reinterpret_cast<device const uint4*>(vc + base)[c16];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint tk = 0u; tk < tile_len; ++tk) {
+            const float4 kv = float4(shk4[tk * 32u + lane]);
+            const float4 vv = float4(shv4[tk * 32u + lane]);
+            for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+                const float dot_v = simd_sum(dot(q_reg[hi], kv));
+                const float m_new = max(m_w[hi], dot_v);
+                const float alpha = (l_w[hi] > 0.0f) ? exp2(m_w[hi] - m_new) : 0.0f;
+                const float pv = exp2(dot_v - m_new);
+                l_w[hi] = l_w[hi] * alpha + pv;
+                o_reg[hi] = fma(float4(pv), vv, o_reg[hi] * alpha);
+                m_w[hi] = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.num_splits == 1u) {
+        for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+            const uint h = h_base + hi;
+            const ulong q_off = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(HD);
+            const float inv_l = (l_w[hi] > 0.0f) ? (1.0f / l_w[hi]) : 0.0f;
+            const float4 gv = float4(reinterpret_cast<device const bfloat4*>(gate + q_off)[lane]);
+            const float4 sig = 1.0f / (1.0f + exp(-gv));
+            reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_reg[hi] * inv_l) * sig);
+        }
+    } else {
+        for (uint hi = 0u; hi < kMgAttnGqaHpw; ++hi) {
+            const uint h = h_base + hi;
+            const ulong ml_idx = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(split_id);
+            reinterpret_cast<device float4*>(sk_o + ml_idx * ulong(HD))[lane] = o_reg[hi];
+            if (lane == 0u) {
+                sk_m[ml_idx] = m_w[hi];
+                sk_l[ml_idx] = l_w[hi];
+            }
+        }
+    }
+}
+
+kernel void mg_attn_gated_gqa_splitk_decode(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float* sk_m               [[buffer(5)]],
+    device float* sk_l               [[buffer(6)]],
+    device float* sk_o               [[buffer(7)]],
+    constant MgAttnSplitKParams& p   [[buffer(8)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint kv_head = tgid.x;
+    const uint split_id = tgid.y;
+    const uint t = tgid.z;
+    if (kv_head >= p.Hkv || split_id >= p.num_splits || t >= p.T) return;
+
+    threadgroup uint4 sh_k[16 * 16];
+    threadgroup uint4 sh_v[16 * 16];
+    const ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    mg_attn_gated_gqa_splitk_impl(
+        q, gate, k_cache + base_slot, v_cache + base_slot, out,
+        sk_m, sk_l, sk_o, sh_k, sh_v,
+        int32_t(p.start_pos + t), kv_head, split_id, t, p, tid, sg_id, lane);
+}
+
+kernel void mg_attn_gated_gqa_splitk_batch(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float* sk_m               [[buffer(5)]],
+    device float* sk_l               [[buffer(6)]],
+    device float* sk_o               [[buffer(7)]],
+    device const int32_t* d_slots    [[buffer(8)]],
+    device const int32_t* d_pos      [[buffer(9)]],
+    constant MgAttnSplitKParams& p   [[buffer(10)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint kv_head = tgid.x;
+    const uint split_id = tgid.y;
+    const uint b = tgid.z;
+    if (kv_head >= p.Hkv || split_id >= p.num_splits || b >= p.T) return;
+
+    threadgroup uint4 sh_k[16 * 16];
+    threadgroup uint4 sh_v[16 * 16];
+    const ulong base_slot = ulong(uint(d_slots[b])) * p.slot_stride;
+    mg_attn_gated_gqa_splitk_impl(
+        q, gate, k_cache + base_slot, v_cache + base_slot, out,
+        sk_m, sk_l, sk_o, sh_k, sh_v,
+        d_pos[b], kv_head, split_id, b, p, tid, sg_id, lane);
 }
 
 kernel void mg_attn_gated_batch(
