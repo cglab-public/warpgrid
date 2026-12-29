@@ -28268,10 +28268,12 @@ int main(int argc, char** argv) {
         }
         for (int32_t id : fx.tok->encode("{\"ok\":false} GARBAGE", false)) think_script.push_back(id);
         fx.model->set_script(think_script);
+        const int jumps_before = fx.model->multi_decode_calls.load();
         auto r_think = cov::http_req(oai_port, "POST", "/v1/chat/completions",
                                      cov::chat_body("hi", "\"temperature\":0.0,\"max_tokens\":64,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"flag\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}"));
         EXPECT_EQ(r_think.status, 200);
         auto j_think = json::parse(r_think.body);
+        EXPECT_TRUE(fx.model->multi_decode_calls.load() > jumps_before);
         auto parsed_think = json::parse(j_think["choices"].arr[0]["message"]["content"].as_str());
         EXPECT_TRUE(parsed_think.is_object());
         EXPECT_TRUE(parsed_think.contains("ok"));
@@ -48272,6 +48274,101 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
     run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
     run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
+
+    run_test("json_schema_jump_forward_forced_tokens", []() {
+        std::vector<std::string> vocab;
+        vocab.push_back("<|im_end|>");
+        for (int c = 0x20; c <= 0x7E; ++c) vocab.push_back(std::string(1, (char)c));
+        std::vector<int32_t> ttypes(vocab.size(), 1);
+        ttypes[0] = 3;
+        ink::Tokenizer tok;
+        tok.load_from_vectors(vocab, {}, ttypes, 0, 0, ink::ChatFormat::DeepSeek);
+        ink::JsonSchemaVocabIndex idx;
+        idx.build(tok);
+
+        std::string err;
+        auto schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            R"({
+              "type": "object",
+              "properties": {
+                "schema_version": {"const": "warpgrid-v2"},
+                "status": {"type": "boolean"}
+              },
+              "required": ["schema_version", "status"],
+              "additionalProperties": false
+            })"), err);
+        EXPECT_TRUE(schema != nullptr);
+
+        ink::JsonSchemaMatcher m(schema, &idx);
+        // Opening `{"s` has two keys ("schema_version", "status") -> not forced yet.
+        EXPECT_TRUE(m.accept_bytes("{\"s"));
+        EXPECT_TRUE(m.extract_forced_bytes().empty());
+        // After `c`, only "schema_version" remains.
+        EXPECT_TRUE(m.accept_bytes("c"));
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("hema_version\""));
+        // After full `"schema_version":"` -> const value `"warpgrid-v2"` is forced.
+        EXPECT_TRUE(m.accept_bytes("hema_version\":\""));
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("warpgrid-v2\""));
+        std::vector<int32_t> forced_toks;
+        EXPECT_TRUE(m.extract_forced_tokens(tok, forced_toks, 16));
+        // Must stop before trailing `"` so BPE token `": "` / `",\n` is preserved.
+        EXPECT_EQ(tok.decode(forced_toks), std::string("warpgrid-v2"));
+        for (int32_t ft : forced_toks) m.on_token(ft);
+        EXPECT_TRUE(m.accept_bytes("\",\"status\":t"));
+        // Boolean suffix `rue` is forced.
+        EXPECT_EQ(m.extract_forced_bytes(), std::string("rue"));
+        EXPECT_TRUE(m.extract_forced_tokens(tok, forced_toks, 16));
+        EXPECT_EQ(tok.decode(forced_toks), std::string("rue"));
+        for (int32_t ft : forced_toks) m.on_token(ft);
+        EXPECT_TRUE(m.accept_bytes("}"));
+        EXPECT_TRUE(m.is_complete());
+        EXPECT_TRUE(m.extract_forced_bytes().empty());
+
+        // Non-ASCII UTF-8 alternative (e.g. {"enum": ["cafe", "café"]} or {"enum": ["ok", "日本語"]}):
+        // must NOT falsely force the ASCII branch.
+        auto utf8_schema = ink::JsonSchemaMatcher::compile_schema(json::parse(
+            "{\"enum\":[\"cafe\",\"caf\xC3\xA9\"]}"), err);
+        EXPECT_TRUE(utf8_schema != nullptr);
+        ink::JsonSchemaMatcher mu(utf8_schema, &idx);
+        EXPECT_TRUE(mu.accept_bytes("\"caf"));
+        EXPECT_TRUE(mu.extract_forced_bytes().empty());
+
+        auto numeric = ink::JsonSchemaMatcher::compile_schema(json::parse(R"({"enum":[1,1234]})"), err);
+        EXPECT_TRUE(numeric != nullptr);
+        ink::JsonSchemaMatcher number(numeric, &idx);
+        // Leading JSON whitespace may also be legal. Never force past 1.
+        const auto prefix = number.extract_forced_bytes();
+        EXPECT_TRUE(prefix.empty() || prefix == "1");
+        EXPECT_TRUE(number.accept_bytes("1"));
+        EXPECT_TRUE(number.is_accepting());
+        EXPECT_TRUE(!number.is_complete()); // EOS and additional digits are both legal.
+        auto nested = ink::JsonSchemaMatcher::compile_schema(json::parse(R"({"enum":[12,1234]})"), err);
+        EXPECT_TRUE(nested != nullptr);
+        ink::JsonSchemaMatcher partial(nested, &idx);
+        EXPECT_TRUE(partial.accept_bytes("1"));
+        EXPECT_EQ(partial.extract_forced_bytes(), std::string("2"));
+        auto longer = number;
+        EXPECT_TRUE(longer.accept_bytes("234"));
+        EXPECT_TRUE(longer.is_accepting());
+        EXPECT_TRUE(number.extract_forced_bytes().empty());
+
+        vocab.push_back("abx");
+        vocab.push_back("aby");
+        ttypes.resize(vocab.size(), 1);
+        ink::Tokenizer bpe;
+        bpe.load_from_vectors(vocab, {}, ttypes, 0, 0, ink::ChatFormat::DeepSeek);
+        ink::JsonSchemaVocabIndex multi;
+        multi.build(bpe);
+        auto choices = ink::JsonSchemaMatcher::compile_schema(json::parse(R"({"enum":["abx","aby"]})"), err);
+        EXPECT_TRUE(choices != nullptr);
+        ink::JsonSchemaMatcher fork(choices, &multi);
+        EXPECT_TRUE(fork.accept_bytes(std::string(1, '"')));
+        EXPECT_EQ(fork.extract_forced_bytes(), std::string("ab"));
+        EXPECT_TRUE(!fork.extract_forced_tokens(bpe, forced_toks));
+        EXPECT_TRUE(forced_toks.empty());
+        EXPECT_TRUE(fork.accept_bytes("aby"));
+
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

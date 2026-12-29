@@ -951,15 +951,28 @@ struct ScriptedModel : ink::GenericTransformerModel {
         prefill_end.at((size_t)slot) = end_pos;
     }
     int32_t forward_and_greedy(const int32_t* toks, int T, int start_pos, int slot_id = 0) {
+        next_forward_is_prefill.store(false, std::memory_order_relaxed);
         prefill_pause();
         note_prefill(slot_id, start_pos + T);
         begin(slot_id, toks, T);
         return next(slot_id);
     }
+    std::atomic<int> multi_decode_calls{0};
+    std::atomic<bool> next_forward_is_prefill{false};
+    void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill.store(pf, std::memory_order_relaxed); }
     void forward_logits(const int32_t* toks, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
-        prefill_pause();
-        note_prefill(slot_id, start_pos + T);
-        begin(slot_id, toks, T);
+        const bool is_prefill = next_forward_is_prefill.exchange(false, std::memory_order_relaxed);
+        if (!is_prefill) {
+            if (T > 1) {
+                std::lock_guard<std::mutex> lk(script_mu);
+                ++multi_decode_calls;
+                cursor.at((size_t)slot_id) += (T - 1);
+            }
+        } else {
+            prefill_pause();
+            note_prefill(slot_id, start_pos + T);
+            begin(slot_id, toks, T);
+        }
         h_logits.assign((size_t)cfg.vocab_size, 0.0f);
         one_hot(next(slot_id), h_logits.data());
     }

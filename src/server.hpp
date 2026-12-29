@@ -2670,6 +2670,92 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (batch_idx.empty()) break;
                 int B = (int)batch_idx.size();
+                // 4a. Token-unique Jump-Forward Decoding for grammar-constrained JSON Schema:
+                // when the grammar uniquely forces >= 2 tokens (e.g. remaining object
+                // keys, const/enum literals, true/false/null suffixes), batch-forward [last_tok,
+                // forced_0..forced_{K-1}] in a single GPU pass and sample the next free token.
+                if (B == 1 && active[batch_idx[0]]->grammar_constraining() &&
+                    model_.draft_k == 0 && !supports_mtp_tap_ring_compat(model_) &&
+                    !active[batch_idx[0]]->dry_tracker.is_armed() &&
+                    active[batch_idx[0]]->think_tracker.budget == 0) {
+                    auto& r = active[batch_idx[0]];
+                    int rem = r->max_tokens - r->generated;
+                    int ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
+                    int batch_rem = std::max(0, model_.max_batch_tokens - 1);
+                    int max_jump = std::min(16, std::min(batch_rem, std::min(std::max(0, rem - 1), ctx_rem)));
+                    std::vector<int32_t> forced_toks;
+                    // Only fire Jump-Forward when at least 2 forced tokens can be batched
+                    // (emitting >= 3 tokens in one forward_logits pass); 1-token jumps pay
+                    // T=2 prefill overhead and can split natural BPE boundaries.
+                    if (max_jump >= 2 && r->grammar->extract_forced_tokens(tok_, forced_toks, max_jump) &&
+                        forced_toks.size() >= 2 &&
+                        *std::max_element(forced_toks.begin(), forced_toks.end()) < model_.cfg.unpadded_vocab_size) {
+                        int K = (int)forced_toks.size();
+                        if (ensure_blocks(r->slot_id, r->pos + K + 1)) {
+                            r->dspark_ready = false;
+                            slot_dspark_valid[r->slot_id] = false;
+                            slot_dspark_start[r->slot_id] = -1;
+                            std::vector<int32_t> jump_in;
+                            jump_in.reserve((size_t)K + 1);
+                            jump_in.push_back(r->last_tok);
+                            jump_in.insert(jump_in.end(), forced_toks.begin(), forced_toks.end());
+                            if constexpr (requires(ModelT& m) { m.set_next_forward_is_prefill(false); })
+                                model_.set_next_forward_is_prefill(false);
+                            model_.forward_logits(jump_in.data(), K + 1, r->pos, logits, r->slot_id);
+                            if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                                slot_inplace_toks[r->slot_id].insert(
+                                    slot_inplace_toks[r->slot_id].end(), jump_in.begin(), jump_in.end());
+                            }
+                            if (r->cancelled.load(std::memory_order_relaxed)) {
+                                r->mark_done();
+                                release_slot(r->slot_id);
+                                active.erase(active.begin() + (ptrdiff_t)batch_idx[0]);
+                                continue;
+                            }
+                            for (int j = 0; j < K; ++j) {
+                                int32_t ft = forced_toks[(size_t)j];
+                                // Even a singleton distribution consumes a draw in sample_token.
+                                if (r->temperature > 0.0f)
+                                    (void)std::uniform_real_distribution<double>(0.0, 1.0)(r->rng);
+                                r->think_tracker.on_token(ft);
+                                r->dry_tracker.on_token(ft);
+                                r->grammar->on_token(ft);
+                                r->push_token(ft);
+                                r->generated += 1;
+                            }
+                            const int vocab_n = std::min((int)logits.size(), model_.cfg.unpadded_vocab_size);
+                            if (r->grammar_constraining()) {
+                                r->grammar->apply_mask(logits.data(), vocab_n);
+                            }
+                            float tb = r->think_tracker.end_message_bias();
+                            int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
+                            std::vector<std::pair<int32_t, float>> dry_pens;
+                            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+                            if (r->dry_tracker.is_armed()) {
+                                r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
+                                if (!dry_pens.empty()) dp = &dry_pens;
+                            }
+                            int32_t next_tok = sample_token(logits.data(), vocab_n,
+                                                            r->temperature, r->top_p, r->rng,
+                                                            model_.cfg.final_logit_softcapping,
+                                                            btok, tb, r->top_k, r->min_p, dp);
+                            r->last_tok = next_tok;
+                            r->think_tracker.on_token(r->last_tok);
+                            r->dry_tracker.on_token(r->last_tok);
+                            if (r->grammar) r->grammar->on_token(r->last_tok);
+                            r->pos += (K + 1);
+                            r->generated += 1;
+                            r->push_token(r->last_tok);
+                            publish_slot(r);
+                            if (tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens) {
+                                r->mark_done();
+                                release_slot(r->slot_id);
+                                active.erase(active.begin() + (ptrdiff_t)batch_idx[0]);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 std::vector<int32_t> h_toks(B), h_slots(B), h_pos(B), h_out(B);
                 std::vector<uint8_t> keep_ds(B, 0);
                 bool any_stochastic = false;
