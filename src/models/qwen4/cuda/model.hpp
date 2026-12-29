@@ -464,6 +464,7 @@ struct Qwen4BoundarySnapshot {
     bool df2_valid = false;
     std::vector<__nv_bfloat16*> lin_conv_state;
     std::vector<float*>         lin_ssm_state;
+    std::vector<uint16_t*>      lin_ssm_state_fp16; // compact FP16 host-backed DeltaNet SSM state
     std::vector<__nv_bfloat16*> idx_k_tail;
     int64_t*                    ple_tok_hist = nullptr;
     __nv_bfloat16*              ple_conv_state = nullptr;
@@ -861,6 +862,9 @@ public:
     // SPEC-23: 3-Tier HiCache (Tier-2 Host RAM + Tier-3 NVMe SSD) runtime state
     bool hicache_host_backed = false;
     bool hicache_host_pinned = false;
+    bool hicache_ssm_fp16 = false;
+    float* h_ssm_stage_f32[2] = {nullptr, nullptr};
+    cudaEvent_t hicache_stage_ev[2] = {nullptr, nullptr};
     cudaEvent_t hicache_io_ev = nullptr; // fences both D2H save and H2D restore on stream
     SsdPrefixCacheStore ssd_cache;
     uint64_t hicache_saves = 0;
