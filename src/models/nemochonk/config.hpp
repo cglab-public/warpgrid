@@ -95,6 +95,33 @@ struct NemoChonkMtpConfig {
     bool dsa_fp8_indexer = true;
 };
 
+struct NemoChonkVisionConfig {
+    bool enabled = false;
+    int hidden_size = 2048;
+    int num_hidden_layers = 30;
+    int num_attention_heads = 16;
+    int head_dim = 128;
+    int intermediate_size = 6144;
+    int patch_size = 14;
+    int spatial_merge_size = 2;
+    int num_channels = 3;
+    int image_size = 1540;
+    int max_image_size = 1540;
+    float rope_theta = 10000.0f;
+    float rms_norm_eps = 1e-5f;
+    int image_token_id = 10;
+    int image_break_token_id = 12;
+    int image_end_token_id = 13;
+    bool add_pre_mm_projector_layer_norm = true;
+    bool adapter_bias = false;
+    bool projector_gelu_tanh_approximate = true;
+
+    int max_edge_features() const {
+        int edge = (max_image_size > 0 ? max_image_size : image_size);
+        return std::max(1, edge / std::max(1, patch_size));
+    }
+};
+
 struct NemoChonkBlockSpec {
     int block_idx = 0;
     int mixer_sublayer = -1;
@@ -133,6 +160,7 @@ struct NemoChonkConfig {
     NemoChonkDsaConfig dsa;
     NemoChonkMoeConfig moe;
     NemoChonkMtpConfig mtp;
+    NemoChonkVisionConfig vision;
 
     std::vector<int> sublayer_blocks;
     std::vector<NemoChonkBlockSpec> blocks;
@@ -262,6 +290,37 @@ struct NemoChonkConfig {
             }
         }
 
+        if (root.contains("vision_encoder") && root["vision_encoder"].is_object()) {
+            const auto& v = root["vision_encoder"];
+            auto& vc = c.vision;
+            vc.enabled = true;
+            vc.hidden_size = v["hidden_size"].as_int(vc.hidden_size);
+            vc.num_hidden_layers = v["num_hidden_layers"].as_int(vc.num_hidden_layers);
+            vc.num_attention_heads = v["num_attention_heads"].as_int(vc.num_attention_heads);
+            vc.intermediate_size = v["intermediate_size"].as_int(vc.intermediate_size);
+            vc.patch_size = v["patch_size"].as_int(vc.patch_size);
+            vc.spatial_merge_size = v["spatial_merge_size"].as_int(vc.spatial_merge_size);
+            vc.num_channels = v["num_channels"].as_int(vc.num_channels);
+            vc.image_size = v["image_size"].as_int(vc.image_size);
+            vc.max_image_size = v["max_image_size"].as_int(vc.image_size);
+            vc.rope_theta = (float)v["rope_theta"].as_double(vc.rope_theta);
+            vc.rms_norm_eps = (float)v["rms_norm_eps"].as_double(vc.rms_norm_eps);
+            vc.image_token_id = v["image_token_id"].as_int(vc.image_token_id);
+            vc.image_break_token_id = v["image_break_token_id"].as_int(vc.image_break_token_id);
+            vc.image_end_token_id = v["image_end_token_id"].as_int(vc.image_end_token_id);
+            if (v.contains("add_pre_mm_projector_layer_norm") && v["add_pre_mm_projector_layer_norm"].is_bool()) {
+                vc.add_pre_mm_projector_layer_norm = v["add_pre_mm_projector_layer_norm"].as_bool();
+            }
+            if (v.contains("adapter_bias") && v["adapter_bias"].is_bool()) {
+                vc.adapter_bias = v["adapter_bias"].as_bool();
+            }
+            if (v.contains("projector_gelu_tanh_approximate") && v["projector_gelu_tanh_approximate"].is_bool()) {
+                vc.projector_gelu_tanh_approximate = v["projector_gelu_tanh_approximate"].as_bool();
+            }
+            vc.head_dim = v.contains("head_dim") ? v["head_dim"].as_int(vc.head_dim)
+                                                  : (vc.hidden_size / std::max(1, vc.num_attention_heads));
+        }
+
         c.build_block_layout();
         return c;
     }
@@ -346,6 +405,44 @@ struct NemoChonkConfig {
             c.mtp.dsa_n_heads = cfg::get_int(tc, "mtp_dsa_n_heads", c.dsa.n_heads);
             c.mtp.dsa_head_dim = cfg::get_int(tc, "mtp_dsa_head_dim", c.dsa.head_dim);
             c.mtp.dsa_norm_eps = cfg::get_float(tc, "mtp_dsa_norm_eps", c.dsa.norm_eps);
+        }
+
+        if (root.contains("vision_config") && root["vision_config"].is_object()) {
+            const auto& v = root["vision_config"];
+            auto& vc = c.vision;
+            vc.enabled = true;
+            vc.hidden_size = v["hidden_size"].as_int(vc.hidden_size);
+            vc.num_hidden_layers = v["num_hidden_layers"].as_int(vc.num_hidden_layers);
+            vc.num_attention_heads = v["num_attention_heads"].as_int(vc.num_attention_heads);
+            vc.intermediate_size = v["intermediate_size"].as_int(vc.intermediate_size);
+            vc.patch_size = v["patch_size"].as_int(vc.patch_size);
+            vc.spatial_merge_size = root.contains("spatial_merge_size")
+                ? root["spatial_merge_size"].as_int(vc.spatial_merge_size)
+                : v["spatial_merge_size"].as_int(vc.spatial_merge_size);
+            vc.num_channels = v["num_channels"].as_int(vc.num_channels);
+            vc.image_size = v["image_size"].as_int(vc.image_size);
+            vc.max_image_size = v["max_image_size"].as_int(vc.image_size);
+            vc.rope_theta = (float)v["rope_theta"].as_double(vc.rope_theta);
+            vc.rms_norm_eps = (float)v["rms_norm_eps"].as_double(vc.rms_norm_eps);
+            vc.image_token_id = root.contains("image_token_id")
+                ? root["image_token_id"].as_int(vc.image_token_id)
+                : v["image_token_id"].as_int(vc.image_token_id);
+            vc.image_break_token_id = root.contains("image_break_token_id")
+                ? root["image_break_token_id"].as_int(vc.image_break_token_id)
+                : v["image_break_token_id"].as_int(vc.image_break_token_id);
+            vc.image_end_token_id = root.contains("image_end_token_id")
+                ? root["image_end_token_id"].as_int(vc.image_end_token_id)
+                : v["image_end_token_id"].as_int(vc.image_end_token_id);
+            if (root.contains("projector_hidden_act") && root["projector_hidden_act"].is_string()) {
+                vc.projector_gelu_tanh_approximate = (root["projector_hidden_act"].as_str() != "gelu");
+            }
+            if (root.contains("multimodal_projector_bias") && root["multimodal_projector_bias"].is_bool()) {
+                vc.adapter_bias = root["multimodal_projector_bias"].as_bool();
+            } else if (v.contains("adapter_bias") && v["adapter_bias"].is_bool()) {
+                vc.adapter_bias = v["adapter_bias"].as_bool();
+            }
+            if (v.contains("head_dim")) vc.head_dim = v["head_dim"].as_int(vc.head_dim);
+            else vc.head_dim = vc.hidden_size / std::max(1, vc.num_attention_heads);
         }
 
         c.build_block_layout();

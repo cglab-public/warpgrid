@@ -67,6 +67,13 @@ inline bool preprocess_request_images(
         int merge = 2;
         if constexpr (requires { model.vision_patch_size(); }) patch = model.vision_patch_size();
         if constexpr (requires { model.vision_merge_size(); }) merge = model.vision_merge_size();
+        bool pixtral = false;
+        int longest_edge = 1540;
+        if constexpr (requires { model.vision_pixtral_preprocess(); }) pixtral = model.vision_pixtral_preprocess();
+        if constexpr (requires { model.vision_longest_edge(); }) longest_edge = model.vision_longest_edge();
+        if (pixtral) {
+            return extract_and_preprocess_nemochonk_images(req, images, longest_edge, patch, merge);
+        }
         return extract_and_preprocess_images(req, images, 576, patch, merge);
     }
 }
@@ -2513,16 +2520,20 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> img_counts;
         img_counts.reserve(images.size());
         for (const auto& img : images) img_counts.push_back(img.num_tokens());
+        std::vector<std::pair<int,int>> img_grids;
+        img_grids.reserve(images.size());
+        for (const auto& img : images) img_grids.push_back({img.grid_h, img.grid_w});
         const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
+        const std::vector<std::pair<int,int>>* grids = img_grids.empty() ? nullptr : &img_grids;
         const int req_max_tokens = resolve_requested_max_tokens(chat_req, model_.max_seq_len);
         const int reserve_ans = parse_reserve_answer_tokens(chat_req, default_reserve_answer_tokens_);
         if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
             Tokenizer::hy4_flash_skips_short_thinking(chat_req, req_max_tokens, reserve_ans)) {
             json::Value direct_req = chat_req;
             direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
-            out_tokens = tok_.encode_chat(direct_req, counts);
+            out_tokens = tok_.encode_chat(direct_req, counts, grids);
         } else {
-            out_tokens = tok_.encode_chat(chat_req, counts);
+            out_tokens = tok_.encode_chat(chat_req, counts, grids);
         }
         return true;
     }
@@ -2660,15 +2671,19 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> img_counts;
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
+        std::vector<std::pair<int,int>> img_grids;
+        img_grids.reserve(st->images.size());
+        for (const auto& img : st->images) img_grids.push_back({img.grid_h, img.grid_w});
+        const std::vector<std::pair<int,int>>* grids = img_grids.empty() ? nullptr : &img_grids;
         const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
         const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
         if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
             Tokenizer::hy4_flash_skips_short_thinking(req, st->max_tokens, reserve_ans)) {
             json::Value direct_req = req;
             direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
-            st->prompt_ids = tok_.encode_chat(direct_req, counts);
+            st->prompt_ids = tok_.encode_chat(direct_req, counts, grids);
         } else {
-            st->prompt_ids = tok_.encode_chat(req, counts);
+            st->prompt_ids = tok_.encode_chat(req, counts, grids);
         }
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,

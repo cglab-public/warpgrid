@@ -991,6 +991,284 @@ static void test_vision_preprocess_and_multimodal_render() {
     EXPECT_TRUE(rendered.find("<|message_user|><|content_text|>What color is this?<|end_message|>") != std::string::npos);
 }
 
+static void test_nemochonk_vision_config_parsing() {
+    const std::string base_json = R"JSON({
+        "dim": 256,
+        "n_layers": 2,
+        "vocab_size": 1000,
+        "hybrid_layer_pattern": "M-",
+        "model_type": "nemochonk"
+    })JSON";
+    auto base_cfg = ink::NemoChonkConfig::from_json_str(base_json);
+    EXPECT_TRUE(!base_cfg.vision.enabled);
+    EXPECT_EQ(base_cfg.vision.max_edge_features(), 110);
+
+    const std::string params_json = R"JSON({
+        "dim": 5632,
+        "n_layers": 2,
+        "vocab_size": 131072,
+        "hybrid_layer_pattern": "M-",
+        "vision_encoder": {
+            "hidden_size": 2048,
+            "num_hidden_layers": 30,
+            "num_attention_heads": 16,
+            "intermediate_size": 6144,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "num_channels": 3,
+            "image_size": 1540,
+            "max_image_size": 1008,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-5,
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "add_pre_mm_projector_layer_norm": false,
+            "adapter_bias": true,
+            "projector_gelu_tanh_approximate": false
+        }
+    })JSON";
+    auto pcfg = ink::NemoChonkConfig::from_json_str(params_json);
+    EXPECT_TRUE(pcfg.vision.enabled);
+    EXPECT_EQ(pcfg.vision.hidden_size, 2048);
+    EXPECT_EQ(pcfg.vision.num_hidden_layers, 30);
+    EXPECT_EQ(pcfg.vision.num_attention_heads, 16);
+    EXPECT_EQ(pcfg.vision.head_dim, 128);
+    EXPECT_EQ(pcfg.vision.intermediate_size, 6144);
+    EXPECT_EQ(pcfg.vision.patch_size, 14);
+    EXPECT_EQ(pcfg.vision.spatial_merge_size, 2);
+    EXPECT_EQ(pcfg.vision.num_channels, 3);
+    EXPECT_EQ(pcfg.vision.image_size, 1540);
+    EXPECT_EQ(pcfg.vision.max_image_size, 1008);
+    EXPECT_EQ(pcfg.vision.max_edge_features(), 72);
+    EXPECT_EQ(pcfg.vision.image_token_id, 10);
+    EXPECT_EQ(pcfg.vision.image_break_token_id, 12);
+    EXPECT_EQ(pcfg.vision.image_end_token_id, 13);
+    EXPECT_TRUE(!pcfg.vision.add_pre_mm_projector_layer_norm);
+    EXPECT_TRUE(pcfg.vision.adapter_bias);
+    EXPECT_TRUE(!pcfg.vision.projector_gelu_tanh_approximate);
+
+    const std::string hf_json = R"JSON({
+        "architectures": ["Mistral3ForConditionalGeneration"],
+        "spatial_merge_size": 3,
+        "image_token_id": 77,
+        "image_break_token_id": 78,
+        "image_end_token_id": 79,
+        "multimodal_projector_bias": true,
+        "text_config": {
+            "hidden_size": 5632,
+            "num_hidden_layers": 2,
+            "vocab_size": 131072,
+            "hybrid_layer_pattern": "M-"
+        },
+        "vision_config": {
+            "hidden_size": 1024,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 16,
+            "head_dim": 64,
+            "intermediate_size": 4096,
+            "patch_size": 14,
+            "num_channels": 3,
+            "image_size": 1024,
+            "max_image_size": 1540,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-5
+        }
+    })JSON";
+    auto hf_cfg = ink::NemoChonkConfig::from_hf_json(json::parse(hf_json));
+    EXPECT_TRUE(hf_cfg.vision.enabled);
+    EXPECT_EQ(hf_cfg.vision.hidden_size, 1024);
+    EXPECT_EQ(hf_cfg.vision.num_hidden_layers, 24);
+    EXPECT_EQ(hf_cfg.vision.head_dim, 64);
+    EXPECT_EQ(hf_cfg.vision.spatial_merge_size, 3);
+    EXPECT_EQ(hf_cfg.vision.max_image_size, 1540);
+    EXPECT_EQ(hf_cfg.vision.max_edge_features(), 110);
+    EXPECT_EQ(hf_cfg.vision.image_token_id, 77);
+    EXPECT_EQ(hf_cfg.vision.image_break_token_id, 78);
+    EXPECT_EQ(hf_cfg.vision.image_end_token_id, 79);
+    EXPECT_TRUE(hf_cfg.vision.adapter_bias);
+}
+
+static void test_nemochonk_pixtral_vision_preprocess() {
+    EXPECT_TRUE(std::fabs(ink::nemochonk_bicubic_weight(0.0f) - 1.0f) < 1e-6f);
+    EXPECT_TRUE(std::fabs(ink::nemochonk_bicubic_weight(1.0f)) < 1e-6f);
+    EXPECT_TRUE(std::fabs(ink::nemochonk_bicubic_weight(-1.5f) - (-0.0625f)) < 1e-5f);
+    EXPECT_TRUE(std::fabs(ink::nemochonk_bicubic_weight(2.5f)) < 1e-6f);
+
+    ink::PreprocessedImage bad_img;
+    EXPECT_TRUE(!ink::decode_and_preprocess_nemochonk_image("https://example.com/blocked.png", bad_img));
+
+    const char* png_1x1_red =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    ink::PreprocessedImage img;
+    EXPECT_TRUE(ink::decode_and_preprocess_nemochonk_image(png_1x1_red, img, 1540, 14, 2));
+    EXPECT_EQ(img.grid_h, 1);
+    EXPECT_EQ(img.grid_w, 1);
+    EXPECT_EQ(img.vit_grid_h, 2);
+    EXPECT_EQ(img.vit_grid_w, 2);
+    EXPECT_EQ(img.total_tokens, 1);
+    EXPECT_EQ(img.num_tokens(), 1);
+    EXPECT_EQ(img.patches_f32.size(), (size_t)(2 * 2 * 14 * 14 * 3));
+    const int plane = 14 * 14;
+    EXPECT_TRUE(img.patches_f32[0] > 1.9f);
+    EXPECT_TRUE(img.patches_f32[plane] < -1.7f);
+    EXPECT_TRUE(img.patches_f32[2 * plane] < -1.4f);
+
+    const std::string vp8l_4x4_quad =
+        "data:image/webp;base64,UklGRiwAAABXRUJQVlA4TB8AAAAvA8AAAB8gEEjeHzqN+RcQFPwf3fxHZA/gWvAR/Q8GAA==";
+    ink::PreprocessedImage downscaled;
+    EXPECT_TRUE(ink::decode_and_preprocess_nemochonk_image(vp8l_4x4_quad, downscaled, 2, 1, 1));
+    EXPECT_EQ(downscaled.grid_h, 2);
+    EXPECT_EQ(downscaled.grid_w, 2);
+    EXPECT_EQ(downscaled.total_tokens, 4);
+    EXPECT_EQ(downscaled.patches_f32.size(), (size_t)(4 * 3));
+
+    auto req = json::parse(std::string(R"JSON({
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ")JSON") + png_1x1_red + R"JSON("}},
+                    {"type": "input_image", "image_url": ")JSON" + vp8l_4x4_quad + R"JSON("},
+                    {"type": "text", "text": "Compare both images"}
+                ]
+            }
+        ]
+    })JSON");
+    std::vector<ink::PreprocessedImage> imgs;
+    EXPECT_TRUE(ink::extract_and_preprocess_nemochonk_images(req, imgs, 1540, 14, 2));
+    EXPECT_EQ(imgs.size(), (size_t)2);
+    EXPECT_EQ(imgs[0].total_tokens, 1);
+    EXPECT_EQ(imgs[1].total_tokens, 1);
+
+    struct MockPixtralModel {
+        int vision_patch_size() const { return 14; }
+        int vision_merge_size() const { return 2; }
+        bool vision_pixtral_preprocess() const { return true; }
+        int vision_longest_edge() const { return 56; }
+    };
+    MockPixtralModel mock_model;
+    std::vector<ink::PreprocessedImage> routed_imgs;
+    EXPECT_TRUE(ink::preprocess_request_images(mock_model, req, routed_imgs));
+    EXPECT_EQ(routed_imgs.size(), (size_t)2);
+    EXPECT_EQ(routed_imgs[0].patches_f32.size(), (size_t)(2 * 2 * 14 * 14 * 3));
+
+    auto bad_req = json::parse(R"JSON({
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/nope.png"}}]
+        }]
+    })JSON");
+    EXPECT_TRUE(!ink::extract_and_preprocess_nemochonk_images(bad_req, imgs, 1540, 14, 2));
+}
+
+static void test_nemochonk_mistral5_image_token_rendering() {
+    auto req = json::parse(R"JSON({
+        "messages": [
+            {"role": "system", "content": "Be concise."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "text", "text": "Literal [IMG] here"},
+                    {"type": "image", "image_url": "data:image/png;base64,AA=="}
+                ]
+            }
+        ]
+    })JSON");
+    std::vector<std::pair<int, int>> grids = {{2, 3}, {1, 2}};
+    auto segs = ink::Tokenizer::render_mistral5_chat_segments(req, &grids);
+    std::string combined;
+    bool found_literal_user_text = false;
+    int img_break_rows = 0;
+    int img_end_count = 0;
+    for (const auto& s : segs) {
+        combined += s.text;
+        if (s.text == "Literal [IMG] here") {
+            found_literal_user_text = !s.allow_special;
+        }
+        if (s.allow_special && s.text == "[IMG][IMG][IMG][IMG_BREAK]") {
+            ++img_break_rows;
+        }
+        if (s.allow_special && s.text.find("[IMG_END]") != std::string::npos) {
+            ++img_end_count;
+        }
+    }
+    EXPECT_TRUE(found_literal_user_text);
+    EXPECT_EQ(img_break_rows, 1);
+    EXPECT_EQ(img_end_count, 2);
+    EXPECT_TRUE(combined.find("[IMG][IMG][IMG][IMG_BREAK][IMG][IMG][IMG][IMG_END]Literal [IMG] here[IMG][IMG][IMG_END]") != std::string::npos);
+
+    namespace fs = std::filesystem;
+    const auto tmp = fs::temp_directory_path() / ("wg_test_mistral5_img_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    auto b64_enc = [](const std::string& in) {
+        static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        for (size_t i = 0; i < in.size(); i += 3) {
+            uint32_t v = ((uint8_t)in[i]) << 16;
+            if (i + 1 < in.size()) v |= ((uint8_t)in[i + 1]) << 8;
+            if (i + 2 < in.size()) v |= ((uint8_t)in[i + 2]);
+            out.push_back(T[(v >> 18) & 63]);
+            out.push_back(T[(v >> 12) & 63]);
+            out.push_back(i + 1 < in.size() ? T[(v >> 6) & 63] : '=');
+            out.push_back(i + 2 < in.size() ? T[v & 63] : '=');
+        }
+        return out;
+    };
+    std::ostringstream js;
+    js << "{\"config\":{\"default_num_special_tokens\":100},"
+          "\"special_tokens\":["
+          "{\"rank\":1,\"token_str\":\"<s>\"},"
+          "{\"rank\":2,\"token_str\":\"</s>\"},"
+          "{\"rank\":3,\"token_str\":\"[INST]\"},"
+          "{\"rank\":4,\"token_str\":\"[/INST]\"},"
+          "{\"rank\":10,\"token_str\":\"[IMG]\"},"
+          "{\"rank\":12,\"token_str\":\"[IMG_BREAK]\"},"
+          "{\"rank\":13,\"token_str\":\"[IMG_END]\"},"
+          "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\"},"
+          "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\"}"
+          "],\"vocab\":[";
+    for (int b = 0; b < 256; ++b) {
+        if (b > 0) js << ",";
+        std::string s(1, (char)b);
+        js << "{\"rank\":" << b << ",\"token_bytes\":\"" << b64_enc(s) << "\"}";
+    }
+    js << "]}";
+    const std::string tok_path = (tmp / "tekken.json").string();
+    {
+        std::ofstream ofs(tok_path);
+        ofs << js.str();
+    }
+    ink::Tokenizer tok;
+    tok.load_tekken(tok_path);
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+
+    auto single_img_req = json::parse(R"JSON({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "Hi"}
+            ]
+        }]
+    })JSON");
+    std::vector<std::pair<int, int>> one_grid = {{2, 2}};
+    auto ids = tok.encode_chat(single_img_req, nullptr, &one_grid);
+    int img_count = 0, brk_count = 0, end_count = 0;
+    for (int32_t id : ids) {
+        if (id == 10) ++img_count;
+        else if (id == 12) ++brk_count;
+        else if (id == 13) ++end_count;
+    }
+    EXPECT_EQ(img_count, 4);
+    EXPECT_EQ(brk_count, 1);
+    EXPECT_EQ(end_count, 1);
+    fs::remove_all(tmp);
+}
+
 static void test_vision_webp_decode_and_error_handling() {
     const std::string vp8l_1x1_red =
         "data:image/webp;base64,UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA";
@@ -47840,6 +48118,9 @@ int main(int argc, char** argv) {
     run_test("sampling_parity_deepseek_server", openai_sampling_parity_tests::test_deepseek_server_sampling_parity);
     run_test("sampling_parity_deepseek_sse_streaming_logprobs", openai_sampling_parity_tests::test_deepseek_sse_streaming_logprobs);
     run_test("sampling_parity_softcap_penalty_and_suppressed_special_tokens", openai_sampling_parity_tests::test_softcap_penalty_and_suppressed_special_tokens);
+    run_test("nemochonk_vision_config_parsing", test_nemochonk_vision_config_parsing);
+    run_test("nemochonk_pixtral_vision_preprocess", test_nemochonk_pixtral_vision_preprocess);
+    run_test("nemochonk_mistral5_image_token_rendering", test_nemochonk_mistral5_image_token_rendering);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

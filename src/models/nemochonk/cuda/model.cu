@@ -135,6 +135,8 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
     for (auto& sl : slots) {
+        // Vision buffers are gpu_alloc() members of owned_allocs and are freed with them below.
+        sl.vis_count = 0;
         if (sl.decode_graph_exec) cudaGraphExecDestroy(sl.decode_graph_exec);
         if (sl.decode_graph) cudaGraphDestroy(sl.decode_graph);
         if (sl.decode_logits_graph_exec) cudaGraphExecDestroy(sl.decode_logits_graph_exec);
@@ -1583,6 +1585,56 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         st.open(model_path);
     }
 
+    if (!disable_vision && cfg.vision.enabled) {
+        std::vector<uint8_t> vis_scratch;
+        if (use_st) {
+            vision.try_load(st, cfg, vis_scratch);
+            if (stream_to_peer) {
+                int32_t vflag = vision.loaded ? 1 : 0;
+                tp_comm.ctrl.broadcast_bytes(&vflag, sizeof(vflag));
+                if (vflag != 0) {
+                    vision.stream_weights_to_peer([&](const void* data, size_t bytes) {
+                        send_peer_blob(data, bytes);
+                    });
+                }
+            }
+        } else if (recv_from_peer) {
+            int32_t vflag = 0;
+            tp_comm.ctrl.recv_bytes(&vflag, sizeof(vflag));
+            if (vflag != 0) {
+                vision.try_load_from_peer(cfg, [&](void* data, size_t bytes) {
+                    recv_peer_blob(data, bytes);
+                });
+            }
+        } else {
+            SafetensorsFile vst;
+            bool opened = false;
+            try {
+                vst.open(model_path);
+                opened = true;
+            } catch (...) {
+                opened = false;
+            }
+            if (opened) {
+                vision.try_load(vst, cfg, vis_scratch);
+                vst.evict_pages();
+            }
+        }
+    } else if (disable_vision && cfg.vision.enabled && tp_rank == 0) {
+        fprintf(stderr, "[nemochonk] Vision encoder skipped (--no-vision)\n");
+    }
+    if (tp_size > 1) {
+        int32_t vflag = vision.loaded ? 1 : 0;
+        if (tp_rank == 0) {
+            tp_comm.ctrl.broadcast_bytes(&vflag, sizeof(vflag));
+        } else {
+            tp_comm.ctrl.recv_bytes(&vflag, sizeof(vflag));
+        }
+        if ((vflag != 0) != vision.loaded) {
+            throw std::runtime_error("nemochonk: vision tower load state differs across TP ranks");
+        }
+    }
+
     const auto st_has = [&](const std::string& k) {
         return (is_fitq2_model && fitq2_manifest.tensors.count(k) > 0u) || st.has(k);
     };
@@ -3011,6 +3063,16 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     batch_graphs.assign((size_t)(max_slots + 1), nullptr);
     batch_graph_execs.assign((size_t)(max_slots + 1), nullptr);
     batch_graph_captured.assign((size_t)(max_slots + 1), false);
+    if (vision.loaded) {
+        // Preallocate bounded per-slot vision buffers so image requests never allocate at request time.
+        constexpr int kInitialVisCap = 4096;
+        for (int s = 0; s < max_slots; ++s) {
+            auto& vsl = slots[(size_t)s];
+            vsl.d_vis_embeds = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)kInitialVisCap * (size_t)cfg.dim * sizeof(__nv_bfloat16)));
+            vsl.d_vis_pos = reinterpret_cast<int32_t*>(gpu_alloc((size_t)kInitialVisCap * sizeof(int32_t)));
+            vsl.vis_cap = kInitialVisCap;
+        }
+    }
 
     const int elastic_min_t = supports_mtp_tap_ring()
         ? std::max(kMtpTapRingCap, max_packed_verify_rows)
@@ -3424,6 +3486,26 @@ void NemoChonkModel::run_tp_worker_loop() {
         }
         if (cmd.op == DsTpOp::ResetCache) {
             execute_reset_cache_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::ClearSlotVision) {
+            clear_slot_vision_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::PrepareSlotVision) {
+            std::vector<PreprocessedImage> imgs((size_t)std::max(0, cmd.T));
+            const int merge = cfg.vision.spatial_merge_size > 0 ? cfg.vision.spatial_merge_size : 2;
+            for (int i = 0; i < cmd.T; ++i) {
+                int32_t hdr[3] = {0, 0, 0};
+                tp_comm.ctrl.recv_bytes(hdr, sizeof(hdr));
+                auto& im = imgs[(size_t)i];
+                im.grid_h = hdr[0];
+                im.grid_w = hdr[1];
+                im.vit_grid_h = im.grid_h * merge;
+                im.vit_grid_w = im.grid_w * merge;
+                im.total_tokens = im.grid_h * im.grid_w;
+                im.patches_f32.resize((size_t)std::max(0, hdr[2]));
+                if (hdr[2] > 0) {
+                    tp_comm.ctrl.recv_bytes(im.patches_f32.data(), (size_t)hdr[2] * sizeof(float));
+                }
+            }
+            prepare_slot_vision_local(cmd.slot_id, imgs, tok_buf, cmd.start_pos);
         } else if (cmd.op == DsTpOp::ForwardGreedy) {
             execute_forward_greedy_local(tok_buf.data(), cmd.T, cmd.start_pos, cmd.slot_id);
         } else if (cmd.op == DsTpOp::ForwardLogits) {
@@ -3546,6 +3628,7 @@ void NemoChonkModel::run_tp_worker_loop() {
 
 void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    clear_slot_vision_local(slot_id);
     if (slot_id == 0) {
         cold_hits = 0;
         cold_misses = 0;
@@ -3581,6 +3664,104 @@ void NemoChonkModel::execute_reset_cache_local(int slot_id) {
     sl.prefilled_pos = 0;
     sl.saved_blocks = 0;
     nc_cuda_check(cudaStreamSynchronize(stream), "reset_cache_sync");
+}
+
+void NemoChonkModel::clear_slot_vision_local(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int)slots.size()) return;
+    slots[(size_t)slot_id].vis_count = 0;
+    slots[(size_t)slot_id].vis_max_pos = -1;
+}
+
+void NemoChonkModel::clear_slot_vision(int slot_id) {
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::ClearSlotVision;
+        cmd.slot_id = slot_id;
+        bcast_tp_cmd(cmd);
+    }
+    clear_slot_vision_local(slot_id);
+}
+
+void NemoChonkModel::prepare_slot_vision_local(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (slot_id < 0 || slot_id >= (int)slots.size()) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    clear_slot_vision_local(slot_id);
+    if (images.empty() || !vision.loaded) return;
+    auto& sl = slots[(size_t)slot_id];
+    std::vector<int32_t> pos_list;
+    for (int32_t p = 0; p < (int32_t)prompt_ids.size(); ++p) {
+        if (prompt_ids[(size_t)p] == image_token_id) pos_list.push_back(p);
+    }
+    long long total_vis = 0;
+    for (const auto& img : images) total_vis += (long long)img.num_tokens();
+    if ((long long)pos_list.size() != total_vis) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+    if (total_vis <= 0) return;
+    if (!sl.d_vis_embeds || !sl.d_vis_pos || total_vis > (long long)sl.vis_cap) {
+        throw std::runtime_error("prepare_slot_vision: request needs " + std::to_string(total_vis) +
+                                 " vision tokens but slot buffer holds " + std::to_string(sl.vis_cap));
+    }
+    const int D = cfg.dim;
+    nc_cuda_check(cudaMemcpyAsync(sl.d_vis_pos, pos_list.data(), (size_t)total_vis * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream), "vis_pos_copy");
+    int offset = 0;
+    for (const auto& img : images) {
+        vision.encode_image(img, sl.d_vis_embeds + (int64_t)offset * D, cublas, stream);
+        offset += img.num_tokens();
+    }
+    sl.vis_count = (int)total_vis;
+    sl.vis_max_pos = pos_list.empty() ? -1 : pos_list.back();
+}
+
+void NemoChonkModel::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    // Validate before broadcasting: a throw after the broadcast would leave worker ranks
+    // throwing inside the TP command loop (std::terminate).
+    if (slot_id < 0 || slot_id >= (int)slots.size()) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (!images.empty() && vision.loaded) {
+        long long total_vis = 0;
+        for (const auto& img : images) total_vis += (long long)img.num_tokens();
+        long long image_tokens = 0;
+        for (int32_t id : prompt_ids) image_tokens += (id == image_token_id);
+        if (image_tokens != total_vis) {
+            throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+        }
+        if (total_vis > (long long)slots[(size_t)slot_id].vis_cap) {
+            throw std::runtime_error("prepare_slot_vision: request needs " + std::to_string(total_vis) +
+                                     " vision tokens but slot buffer holds " +
+                                     std::to_string(slots[(size_t)slot_id].vis_cap));
+        }
+    }
+    if (tp_size > 1 && tp_rank == 0) {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::PrepareSlotVision;
+        cmd.slot_id = slot_id;
+        cmd.T = (int32_t)images.size();
+        cmd.n_toks = (int32_t)prompt_ids.size();
+        cmd.start_pos = image_token_id;
+        bcast_tp_cmd(cmd, prompt_ids.data(), cmd.n_toks);
+        for (const auto& img : images) {
+            int32_t hdr[3] = {img.grid_h, img.grid_w, (int32_t)img.patches_f32.size()};
+            tp_comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+            if (hdr[2] > 0) {
+                tp_comm.ctrl.broadcast_bytes(img.patches_f32.data(), (size_t)hdr[2] * sizeof(float));
+            }
+        }
+    }
+    prepare_slot_vision_local(slot_id, images, prompt_ids, image_token_id);
 }
 
 void NemoChonkModel::reset_cache(int slot_id) {
@@ -4738,6 +4919,14 @@ void NemoChonkModel::run_forward_chunk(
     const int v_dim_loc = tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim;
 
     launch_nemochonk_embed_broadcast(d_tok_ids, d_tok_embeddings, d_streams, T, D, R, stream);
+    // Vision embeddings only live in prefill (d_pos_ptr == nullptr). Decode/verify graphs replay
+    // with a device position pointer; skipping scatter there keeps a captured graph from replaying
+    // stale vision pointers after clear_slot_vision resets the host-side count to zero.
+    if (sl.vis_count > 0 && sl.d_vis_embeds && sl.d_vis_pos && d_pos_ptr == nullptr) {
+        launch_nemochonk_vision_scatter(
+            d_streams, sl.d_vis_embeds, sl.d_vis_pos, sl.vis_count,
+            start_pos, T, D, R, stream, d_pos_ptr);
+    }
 
     struct PoolChunkReq {
         uint64_t seq = 0u;
@@ -6450,7 +6639,8 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         ngram_drafters[(size_t)slot_id].observe(start_pos, h_tokens, T);
     }
 
-    if (T == 1 && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0) {
+    if (T == 1 && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 &&
+        !(sl.vis_count > 0 && start_pos <= sl.vis_max_pos)) {
         if (supports_mtp_tap_ring() && sl.mtp_context_valid && sl.mtp_ring.needs_flush_before_push()) {
             flush_mtp_tap_ring(slot_id);
         }
@@ -6536,7 +6726,8 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
     if (df2.loaded && slot_id >= 0 && slot_id < (int)df2_precommitted_len.size()) {
         df2_precommitted_len[(size_t)slot_id] = 0;
     }
-    if (T == 1 && valid_slot && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0) {
+    if (T == 1 && valid_slot && use_cuda_graph && (!mtp.loaded || supports_mtp_tap_ring()) && cold_plan.n_cold == 0 &&
+        !(slots[(size_t)slot_id].vis_count > 0 && start_pos <= slots[(size_t)slot_id].vis_max_pos)) {
         auto& sl = slots[(size_t)slot_id];
         if (supports_mtp_tap_ring() && sl.mtp_context_valid && sl.mtp_ring.needs_flush_before_push()) {
             flush_mtp_tap_ring(slot_id);
@@ -7257,6 +7448,11 @@ void NemoChonkModel::forward_batch_verify_ragged_greedy(
     int B,
     int32_t* h_out_tokens) {
     if (B <= 0) return;
+    for (int b = 0; b < B; ++b) {
+        if (h_lens[b] < 0 || h_lens[b] > verify_cp_width) {
+            throw std::runtime_error("forward_batch_verify_ragged_greedy: slot length exceeds verify_cp_width");
+        }
+    }
     int total_rows = 0;
     for (int b = 0; b < B; ++b) total_rows += h_lens[b];
     if (total_rows <= 0) return;
@@ -7321,6 +7517,11 @@ void NemoChonkModel::forward_batch_verify_ragged_logits(
     int B,
     std::vector<float>& h_logits_flat) {
     if (B <= 0) return;
+    for (int b = 0; b < B; ++b) {
+        if (h_lens[b] < 0 || h_lens[b] > verify_cp_width) {
+            throw std::runtime_error("forward_batch_verify_ragged_logits: slot length exceeds verify_cp_width");
+        }
+    }
     int total_rows = 0;
     for (int b = 0; b < B; ++b) total_rows += h_lens[b];
     if (total_rows <= 0) return;

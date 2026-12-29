@@ -347,6 +347,7 @@ public:
     }
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
+    bool disable_vision = false;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
     double model_load_s = 0.0;

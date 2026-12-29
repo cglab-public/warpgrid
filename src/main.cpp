@@ -4041,6 +4041,7 @@ int main(int argc, char** argv) {
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
+            nmodel.disable_vision = disable_vision;
             nmodel.use_cuda_graph = !no_graph;
             nmodel.prefix_cache_enabled = ink::resolve_prefix_cache_enabled(no_prefix_cache, expert_bank_serve_port);
             nmodel.reap_profile_enabled = reap_profile_enabled;

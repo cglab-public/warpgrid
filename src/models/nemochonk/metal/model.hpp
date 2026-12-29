@@ -49,6 +49,7 @@ public:
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
+    bool disable_vision = false;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
     bool use_cuda_graph = false;
