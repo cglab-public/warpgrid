@@ -66,6 +66,11 @@ struct MuseGlimmerLayerWeightsRocm {
 struct MuseGlimmerSlotCacheRocm {
     std::vector<__hip_bfloat16*> k_caches;
     std::vector<__hip_bfloat16*> v_caches;
+    std::vector<uint8_t*> k_caches_i2;
+    std::vector<uint8_t*> v_caches_i2;
+    std::vector<uint16_t*> k_scales_i2;
+    std::vector<uint16_t*> v_scales_i2;
+    std::vector<uint16_t*> mu_k_i2;
     std::vector<__hip_bfloat16*> kvqsa_k_tails;
     std::vector<__hip_bfloat16*> kvqsa_blk_caches;
     std::vector<__hip_bfloat16*> kvqsa_tail_snaps;
@@ -152,6 +157,7 @@ public:
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
     bool disable_vision = false;
+    bool kv_int2 = false;
     KvqsaConfig kvqsa_cfg;
     bool kvqsa_loaded_ = false;
     int kvqsa_max_blocks_ = 0;
@@ -217,12 +223,27 @@ public:
     __hip_bfloat16** d_batch_v_ptrs = nullptr;
     std::vector<__hip_bfloat16*> h_batch_k_ptrs;
     std::vector<__hip_bfloat16*> h_batch_v_ptrs;
+    uint16_t** d_batch_pf_mu_ptrs = nullptr;
+    uint8_t** d_batch_pf_k_ptrs = nullptr;
+    uint8_t** d_batch_pf_v_ptrs = nullptr;
+    uint16_t** d_batch_pf_ksc_ptrs = nullptr;
+    uint16_t** d_batch_pf_vsc_ptrs = nullptr;
+    std::vector<uint16_t*> h_batch_pf_mu_ptrs;
+    std::vector<uint8_t*> h_batch_pf_k_ptrs;
+    std::vector<uint8_t*> h_batch_pf_v_ptrs;
+    std::vector<uint16_t*> h_batch_pf_ksc_ptrs;
+    std::vector<uint16_t*> h_batch_pf_vsc_ptrs;
 
     bool use_hip_graph = true;
     std::vector<hipGraphExec_t> decode_graphs;
     std::vector<std::array<hipGraphExec_t, 17>> verify_graphs;
     std::vector<std::array<hipGraphExec_t, 17>> verify_logits_graphs;
     std::vector<hipGraphExec_t> batch_decode_graphs;
+    std::vector<hipGraphExec_t> batch_cascade_graphs;
+    std::vector<int> batch_cascade_prefix_lens;
+    std::vector<std::vector<int32_t>> slot_tok_history;
+    std::vector<bool> slot_tok_history_valid;
+    std::vector<bool> slot_has_cached_vision;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
     std::vector<NgramGateState> slot_ngram_gate;
     std::vector<size_t> slot_ngram_pre_verify_len;
@@ -484,7 +505,8 @@ private:
                                   bool force_full_replay = false);
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
                                           bool run_embed = true, bool run_lm_head = true,
-                                          int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr);
+                                          int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
+                                          int common_prefix_len = 0);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,

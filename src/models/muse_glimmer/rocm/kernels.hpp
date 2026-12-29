@@ -164,6 +164,92 @@ void launch_mg_attn_gated_batch(
     int kv_cap,
     int sliding_window,
     hipStream_t stream,
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr,
+    int common_prefix_len = 0);
+
+void launch_mg_pinforge_compute_mu_k(
+    const __hip_bfloat16* k_in,
+    uint16_t* mu_k_f16,
+    int T,
+    int Hkv,
+    int HD,
+    float eps,
+    hipStream_t stream);
+
+void launch_mg_qk_norm_pinforge_kv_write(
+    __hip_bfloat16* q,
+    const __hip_bfloat16* k_in,
+    const __hip_bfloat16* v_in,
+    const uint16_t* mu_k_f16,
+    uint8_t* k_cache_i2,
+    uint8_t* v_cache_i2,
+    uint16_t* k_scale_i2,
+    uint16_t* v_scale_i2,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float eps,
+    float qk_scale_factor,
+    hipStream_t stream);
+
+void launch_mg_qk_norm_pinforge_kv_write_batch(
+    __hip_bfloat16* q,
+    const __hip_bfloat16* k_in,
+    const __hip_bfloat16* v_in,
+    uint16_t* const* d_mu_k_ptrs,
+    uint8_t* const* d_k_i2_ptrs,
+    uint8_t* const* d_v_i2_ptrs,
+    uint16_t* const* d_k_sc_ptrs,
+    uint16_t* const* d_v_sc_ptrs,
+    const int32_t* d_positions,
+    int B,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float eps,
+    float qk_scale_factor,
+    hipStream_t stream);
+
+void launch_mg_pinforge_attn_gated(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* gate,
+    const uint16_t* mu_k_f16,
+    const uint8_t* k_cache_i2,
+    const uint8_t* v_cache_i2,
+    const uint16_t* k_scale_i2,
+    const uint16_t* v_scale_i2,
+    __hip_bfloat16* out,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    hipStream_t stream,
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
+
+void launch_mg_pinforge_attn_gated_batch(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* gate,
+    uint16_t* const* d_mu_k_ptrs,
+    uint8_t* const* d_k_i2_ptrs,
+    uint8_t* const* d_v_i2_ptrs,
+    uint16_t* const* d_k_sc_ptrs,
+    uint16_t* const* d_v_sc_ptrs,
+    __hip_bfloat16* out,
+    const int32_t* d_positions,
+    int B,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    hipStream_t stream,
     const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
 
 void launch_mg_nvfp4_lm_head_softcap(

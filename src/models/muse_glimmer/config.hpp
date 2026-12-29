@@ -372,6 +372,51 @@ inline constexpr bool muse_glimmer_rocm_use_gqa_wmma_attn(
            Hkv > 0 && Hq > 0 && (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
 }
 
+inline constexpr bool muse_glimmer_rocm_use_gqa_wmma_batch_attn(
+    int B, int Hq, int Hkv, int HD, bool is_gfx11_wmma) {
+    return is_gfx11_wmma && B >= 1 && B <= kMgAttnSplitkMaxT && HD == 128 &&
+           Hkv > 0 && Hq > 0 && (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
+}
+
+inline constexpr bool muse_glimmer_rocm_pinforge_global_kv_eligible(
+    bool kv_int2, bool is_sliding, float rope_theta, int head_dim, int Hq = 32, int Hkv = 2) {
+    if (!kv_int2 || is_sliding || rope_theta > 0.0f || head_dim != 128) return false;
+    if (Hkv <= 0 || Hq <= 0 || (Hq % Hkv) != 0) return false;
+    const int g = Hq / Hkv;
+    return g <= 4 || g == 8 || g == 16;
+}
+
+inline constexpr bool muse_glimmer_rocm_cascade_prefix_eligible(
+    int B, int common_prefix_len, int sliding_window, int Hq, int Hkv, int HD, bool is_gfx11_wmma) {
+    return is_gfx11_wmma && B >= 2 && B <= kMgAttnSplitkMaxT && sliding_window == 0 &&
+           common_prefix_len >= 512 && HD == 128 && Hkv > 0 && Hq > 0 &&
+           (Hq % Hkv) == 0 && (Hq / Hkv) == 16;
+}
+
+inline int muse_glimmer_common_prefix_len(
+    const std::vector<int32_t>* const* seqs, const int32_t* positions, int B) {
+    if (!seqs || !positions || B < 2) return 0;
+    int max_len = positions[0];
+    for (int b = 0; b < B; ++b) {
+        if (!seqs[b] || positions[b] <= 0) return 0;
+        const int lim = std::min(positions[b], static_cast<int>(seqs[b]->size()));
+        if (lim < max_len) max_len = lim;
+    }
+    if (max_len < 16) return 0;
+    const auto& ref = *seqs[0];
+    int common = max_len;
+    for (int b = 1; b < B; ++b) {
+        const auto& cur = *seqs[b];
+        int match = 0;
+        while (match < common && cur[match] == ref[match]) {
+            ++match;
+        }
+        common = match;
+        if (common < 16) return 0;
+    }
+    return common & ~15;
+}
+
 inline constexpr int muse_glimmer_rocm_gqa_attn_num_splits(
     int T, int start_pos, int sliding_window, bool has_device_pos, bool has_scratch, int max_splits) {
     if (!has_scratch || T < 1 || T > kMgAttnSplitkMaxT || max_splits < 8) return 1;

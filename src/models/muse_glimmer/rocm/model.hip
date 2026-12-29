@@ -80,6 +80,14 @@ void MuseGlimmerModel::destroy_graphs() {
         }
     }
     batch_decode_graphs.clear();
+    for (auto& g : batch_cascade_graphs) {
+        if (g) {
+            (void)hipGraphExecDestroy(g);
+            g = nullptr;
+        }
+    }
+    batch_cascade_graphs.clear();
+    batch_cascade_prefix_lens.clear();
 }
 
 void* MuseGlimmerModel::gpu_alloc(size_t bytes) {
@@ -529,11 +537,29 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         gpu_alloc((size_t)cfg.num_hidden_layers * (size_t)max_L * sizeof(__hip_bfloat16*)));
     h_batch_k_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_L);
     h_batch_v_ptrs.resize((size_t)cfg.num_hidden_layers * (size_t)max_L);
+    if (kv_int2) {
+        const size_t pf_n = (size_t)cfg.num_hidden_layers * (size_t)max_L;
+        d_batch_pf_mu_ptrs = reinterpret_cast<uint16_t**>(gpu_alloc(pf_n * sizeof(uint16_t*)));
+        d_batch_pf_k_ptrs = reinterpret_cast<uint8_t**>(gpu_alloc(pf_n * sizeof(uint8_t*)));
+        d_batch_pf_v_ptrs = reinterpret_cast<uint8_t**>(gpu_alloc(pf_n * sizeof(uint8_t*)));
+        d_batch_pf_ksc_ptrs = reinterpret_cast<uint16_t**>(gpu_alloc(pf_n * sizeof(uint16_t*)));
+        d_batch_pf_vsc_ptrs = reinterpret_cast<uint16_t**>(gpu_alloc(pf_n * sizeof(uint16_t*)));
+        h_batch_pf_mu_ptrs.resize(pf_n, nullptr);
+        h_batch_pf_k_ptrs.resize(pf_n, nullptr);
+        h_batch_pf_v_ptrs.resize(pf_n, nullptr);
+        h_batch_pf_ksc_ptrs.resize(pf_n, nullptr);
+        h_batch_pf_vsc_ptrs.resize(pf_n, nullptr);
+    }
 
     decode_graphs.assign(max_slots, nullptr);
     verify_graphs.assign(max_slots, {});
     verify_logits_graphs.assign(max_slots, {});
     batch_decode_graphs.assign(max_slots + 1, nullptr);
+    batch_cascade_graphs.assign(max_slots + 1, nullptr);
+    batch_cascade_prefix_lens.assign(max_slots + 1, 0);
+    slot_tok_history.assign(max_slots, {});
+    slot_tok_history_valid.assign(max_slots, true);
+    slot_has_cached_vision.assign(max_slots, false);
     slot_ngram_hist.assign(max_slots, {});
     slot_ngram_gate.assign(max_slots, {});
     slot_ngram_pre_verify_len.assign(max_slots, 0);
@@ -631,18 +657,35 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     model_load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer ROCm loaded on %s: %d layers (%d sliding/%d full), D=%d, I=%d, "
-            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs, hip_graph=%s\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB%s (%d slots, max_seq=%d), load=%.2fs, hip_graph=%s\n",
             gpu_name_.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
             D, I, vis.loaded ? "on" : "off", (double)weight_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
             (double)kv_bytes_total_ / (1024.0 * 1024.0 * 1024.0),
+            kv_int2 ? " (PinForge-INT2)" : "",
             max_slots, max_seq_len, model_load_s_, use_hip_graph ? "ON" : "OFF");
 }
 
 void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
-    p.kv_format = kvqsa_loaded_ ? "BF16+KVQSA" : "BF16";
-    p.kv_compression_ratio = 1.0;
-    p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
-                           (double)cfg.head_dim * 2.0 * 2.0;
+    const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    int pf_full = 0;
+    int bf16_full = 0;
+    for (int l = 0; l < (int)layers.size(); ++l) {
+        if (layers[l].is_sliding) continue;
+        if (muse_glimmer_rocm_pinforge_global_kv_eligible(kv_int2, false, layers[l].rope_theta, cfg.head_dim, Hq, Hkv)) {
+            ++pf_full;
+        } else {
+            ++bf16_full;
+        }
+    }
+    const double bf16_bpt = (double)(pf_full + bf16_full) * (double)Hkv * (double)cfg.head_dim * 2.0 * 2.0;
+    const double actual_bpt = (double)pf_full * (double)Hkv * 68.0 +
+                              (double)bf16_full * (double)Hkv * (double)cfg.head_dim * 2.0 * 2.0;
+    p.kv_format = (pf_full > 0 && bf16_full == 0) ? "PinForge-INT2"
+                : (pf_full > 0) ? "PinForge-INT2+BF16"
+                : (kvqsa_loaded_ ? "BF16+KVQSA" : "BF16");
+    p.kv_compression_ratio = (actual_bpt > 0.0) ? (bf16_bpt / actual_bpt) : 1.0;
+    p.kv_bytes_per_token = actual_bpt;
     p.kv_total_mib = (double)kv_bytes_total_ / (1024.0 * 1024.0);
     p.weight_format = "NVFP4";
     p.model_load_s = model_load_s_;
@@ -724,6 +767,25 @@ bool MuseGlimmerModel::load_pp_layer_range(
                 if (kv_bytes_total_ >= bytes * 2u) kv_bytes_total_ -= bytes * 2u;
                 else kv_bytes_total_ = 0;
             }
+            if (l < (int)slots[s].k_caches_i2.size() && slots[s].k_caches_i2[l]) {
+                const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+                const size_t pk_b = (size_t)lw.kv_cap * (size_t)Hkv * 32u;
+                const size_t sc_b = (size_t)lw.kv_cap * (size_t)Hkv * sizeof(uint16_t);
+                const size_t mu_b = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+                const size_t tot_b = pk_b * 2u + sc_b * 2u + mu_b;
+                gpu_free(slots[s].k_caches_i2[l]);
+                gpu_free(slots[s].v_caches_i2[l]);
+                gpu_free(slots[s].k_scales_i2[l]);
+                gpu_free(slots[s].v_scales_i2[l]);
+                gpu_free(slots[s].mu_k_i2[l]);
+                slots[s].k_caches_i2[l] = nullptr;
+                slots[s].v_caches_i2[l] = nullptr;
+                slots[s].k_scales_i2[l] = nullptr;
+                slots[s].v_scales_i2[l] = nullptr;
+                slots[s].mu_k_i2[l] = nullptr;
+                if (kv_bytes_total_ >= tot_b) kv_bytes_total_ -= tot_b;
+                else kv_bytes_total_ = 0;
+            }
         }
     }
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -766,8 +828,34 @@ bool MuseGlimmerModel::load_pp_layer_range(
         if ((int)slots[s].k_caches.size() < cfg.num_hidden_layers) {
             slots[s].k_caches.resize(cfg.num_hidden_layers, nullptr);
             slots[s].v_caches.resize(cfg.num_hidden_layers, nullptr);
+            slots[s].k_caches_i2.resize(cfg.num_hidden_layers, nullptr);
+            slots[s].v_caches_i2.resize(cfg.num_hidden_layers, nullptr);
+            slots[s].k_scales_i2.resize(cfg.num_hidden_layers, nullptr);
+            slots[s].v_scales_i2.resize(cfg.num_hidden_layers, nullptr);
+            slots[s].mu_k_i2.resize(cfg.num_hidden_layers, nullptr);
         }
+        const int Hq_l = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
+        const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
         for (int l = load_start; l <= load_end; ++l) {
+            if (muse_glimmer_rocm_pinforge_global_kv_eligible(
+                    kv_int2, layers[l].is_sliding, layers[l].rope_theta, cfg.head_dim, Hq_l, Hkv)) {
+                if (slots[s].k_caches_i2[l]) continue;
+                const size_t pk_b = (size_t)layers[l].kv_cap * (size_t)Hkv * 32u;
+                const size_t sc_b = (size_t)layers[l].kv_cap * (size_t)Hkv * sizeof(uint16_t);
+                const size_t mu_b = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+                slots[s].k_caches_i2[l] = reinterpret_cast<uint8_t*>(gpu_alloc(pk_b));
+                slots[s].v_caches_i2[l] = reinterpret_cast<uint8_t*>(gpu_alloc(pk_b));
+                slots[s].k_scales_i2[l] = reinterpret_cast<uint16_t*>(gpu_alloc(sc_b));
+                slots[s].v_scales_i2[l] = reinterpret_cast<uint16_t*>(gpu_alloc(sc_b));
+                slots[s].mu_k_i2[l] = reinterpret_cast<uint16_t*>(gpu_alloc(mu_b));
+                MG_CHECK_HIP(hipMemsetAsync(slots[s].k_caches_i2[l], 0, pk_b, stream));
+                MG_CHECK_HIP(hipMemsetAsync(slots[s].v_caches_i2[l], 0, pk_b, stream));
+                MG_CHECK_HIP(hipMemsetAsync(slots[s].k_scales_i2[l], 0, sc_b, stream));
+                MG_CHECK_HIP(hipMemsetAsync(slots[s].v_scales_i2[l], 0, sc_b, stream));
+                MG_CHECK_HIP(hipMemsetAsync(slots[s].mu_k_i2[l], 0, mu_b, stream));
+                kv_bytes_total_ += pk_b * 2u + sc_b * 2u + mu_b;
+                continue;
+            }
             if (slots[s].k_caches[l] && slots[s].v_caches[l]) continue;
             const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
             slots[s].k_caches[l] = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(bytes));
@@ -787,8 +875,20 @@ bool MuseGlimmerModel::load_pp_layer_range(
 
 void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
-    const int KVdim = (tp_kv_heads_ > 0 ? tp_kv_heads_ : cfg.num_key_value_heads) * cfg.head_dim;
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    const int KVdim = Hkv * cfg.head_dim;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (l < (int)slots[slot_id].k_caches_i2.size() && slots[slot_id].k_caches_i2[l]) {
+            const size_t pk_b = (size_t)layers[l].kv_cap * (size_t)Hkv * 32u;
+            const size_t sc_b = (size_t)layers[l].kv_cap * (size_t)Hkv * sizeof(uint16_t);
+            const size_t mu_b = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].k_caches_i2[l], 0, pk_b, stream));
+            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].v_caches_i2[l], 0, pk_b, stream));
+            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].k_scales_i2[l], 0, sc_b, stream));
+            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].v_scales_i2[l], 0, sc_b, stream));
+            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].mu_k_i2[l], 0, mu_b, stream));
+            continue;
+        }
         if (!slots[slot_id].k_caches[l] || !slots[slot_id].v_caches[l]) continue;
         const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
         MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].k_caches[l], 0, bytes, stream));
@@ -805,7 +905,25 @@ void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
 }
 
 void MuseGlimmerModel::pp_record_slot_tokens(int slot_id, int start_pos, const int32_t* toks, int n) {
-    if (!toks || n <= 0 || slot_id < 0 || slot_id >= (int)pp_slot_history.size()) return;
+    if (!toks || n <= 0 || slot_id < 0) return;
+    if (slot_id < (int)slot_tok_history.size()) {
+        auto& sh = slot_tok_history[slot_id];
+        if (start_pos == 0) {
+            sh.clear();
+            if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[slot_id] = true;
+        }
+        const bool valid = (slot_id >= (int)slot_tok_history_valid.size()) || slot_tok_history_valid[slot_id];
+        if (valid && (int)sh.size() >= start_pos) {
+            if ((int)sh.size() > start_pos) sh.resize((size_t)start_pos);
+            const int avail = std::max(0, max_seq_len - (int)sh.size());
+            const int take = std::min(n, avail);
+            if (take > 0) sh.insert(sh.end(), toks, toks + take);
+        } else {
+            sh.clear();
+            if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[slot_id] = false;
+        }
+    }
+    if (slot_id >= (int)pp_slot_history.size()) return;
     const bool track = pp_cfg.local_fallback || (tp_rank > 0) || (pp_comm && pp_comm->max_world_size() > 2u);
     if (!track) return;
     auto& hist = pp_slot_history[slot_id];
@@ -819,6 +937,9 @@ void MuseGlimmerModel::pp_record_slot_tokens(int slot_id, int start_pos, const i
 void MuseGlimmerModel::pp_rollback_slot_state(int slot_id, int new_pos) {
     if (slot_id < 0 || slot_id >= max_slots) return;
     if (new_pos < 0) new_pos = 0;
+    if (slot_id < (int)slot_tok_history.size() && (int)slot_tok_history[slot_id].size() > new_pos) {
+        slot_tok_history[slot_id].resize((size_t)new_pos);
+    }
     if (slot_id < (int)pp_slot_history.size() && (int)pp_slot_history[slot_id].size() > new_pos) {
         pp_slot_history[slot_id].resize((size_t)new_pos);
     }
@@ -826,6 +947,23 @@ void MuseGlimmerModel::pp_rollback_slot_state(int slot_id, int new_pos) {
 
 void MuseGlimmerModel::record_ngram_tokens(int slot_id, int start_pos, const int32_t* toks, int n) {
     if (!toks || n <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    if (slot_id < (int)slot_tok_history.size()) {
+        auto& sh = slot_tok_history[slot_id];
+        if (start_pos == 0) {
+            sh.clear();
+            if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[slot_id] = true;
+        }
+        const bool valid = (slot_id >= (int)slot_tok_history_valid.size()) || slot_tok_history_valid[slot_id];
+        if (valid && (int)sh.size() >= start_pos) {
+            if ((int)sh.size() > start_pos) sh.resize((size_t)start_pos);
+            const int avail = std::max(0, max_seq_len - (int)sh.size());
+            const int take = std::min(n, avail);
+            if (take > 0) sh.insert(sh.end(), toks, toks + take);
+        } else {
+            sh.clear();
+            if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[slot_id] = false;
+        }
+    }
     if (slot_id < (int)slot_edit_copy.size()) {
         slot_edit_copy[(size_t)slot_id].observe(start_pos, toks, n);
     }
@@ -1124,25 +1262,14 @@ void MuseGlimmerModel::reset_cache_local(int slot_id) {
     if (slot_id < (int)slot_edit_copy.size()) {
         slot_edit_copy[(size_t)slot_id].reset();
     }
+    if (slot_id < (int)slot_tok_history.size()) slot_tok_history[slot_id].clear();
+    if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[slot_id] = true;
+    if (slot_id < (int)slot_has_cached_vision.size()) slot_has_cached_vision[slot_id] = false;
     if (slot_id < (int)pp_slot_history.size()) pp_slot_history[slot_id].clear();
     if (slot_id < (int)pp_slot_needs_replay.size()) pp_slot_needs_replay[slot_id] = false;
     pp_spec_gate.reset_slot(slot_id);
     if (df2.loaded) df2.reset_slot(slot_id);
-    const int KVdim = (tp_kv_heads_ > 0 ? tp_kv_heads_ : cfg.num_key_value_heads) * cfg.head_dim;
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-        if (!slots[slot_id].k_caches[l] || !slots[slot_id].v_caches[l]) continue;
-        const size_t bytes = (size_t)layers[l].kv_cap * (size_t)KVdim * sizeof(__hip_bfloat16);
-        MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].k_caches[l], 0, bytes, stream));
-        MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].v_caches[l], 0, bytes, stream));
-        if (kvqsa_loaded_ && layers[l].has_kvqsa &&
-            l < (int)slots[slot_id].kvqsa_k_tails.size() && slots[slot_id].kvqsa_k_tails[l]) {
-            const size_t tb = (size_t)kvqsa_cfg.effective_ratio() * (size_t)kvqsa_cfg.idx_dim * sizeof(__hip_bfloat16);
-            const size_t bb = (size_t)kvqsa_max_blocks_ * (size_t)kvqsa_cfg.idx_dim * sizeof(__hip_bfloat16);
-            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].kvqsa_k_tails[l], 0, tb, stream));
-            MG_CHECK_HIP(hipMemsetAsync(slots[slot_id].kvqsa_blk_caches[l], 0, bb, stream));
-        }
-    }
-    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    reset_cache_kv_only(slot_id);
 }
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
@@ -1312,6 +1439,26 @@ void MuseGlimmerModel::forward_tokens_gpu(
         prof_stop(prof.qkvg_ms);
 
         prof_start();
+        const bool use_pf = muse_glimmer_rocm_pinforge_global_kv_eligible(
+            kv_int2, lw.is_sliding, lw.rope_theta, HD, Hq, Hkv) &&
+            l < (int)slots[slot_id].k_caches_i2.size() && slots[slot_id].k_caches_i2[l];
+        if (use_pf) {
+            if (!graph_t1 && start_pos == 0) {
+                launch_mg_pinforge_compute_mu_k(
+                    d_k, slots[slot_id].mu_k_i2[l], T, Hkv, HD, cfg.rms_norm_eps, stream);
+            }
+            launch_mg_qk_norm_pinforge_kv_write(
+                d_q, d_k, d_v, slots[slot_id].mu_k_i2[l],
+                slots[slot_id].k_caches_i2[l], slots[slot_id].v_caches_i2[l],
+                slots[slot_id].k_scales_i2[l], slots[slot_id].v_scales_i2[l],
+                pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
+                cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+            launch_mg_pinforge_attn_gated(
+                d_q, d_gate, slots[slot_id].mu_k_i2[l],
+                slots[slot_id].k_caches_i2[l], slots[slot_id].v_caches_i2[l],
+                slots[slot_id].k_scales_i2[l], slots[slot_id].v_scales_i2[l],
+                d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, stream, &attn_splitk);
+        } else {
         launch_mg_qk_norm_rope_kv_write(
             d_q, d_k, d_v, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
             pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta,
@@ -1377,6 +1524,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                 d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
                 lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
+        }
         }
         prof_stop(prof.attn_ms);
 
@@ -2044,7 +2192,7 @@ void MuseGlimmerModel::forward_logits_impl(
 
 void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
     int B, int layer_begin, int layer_end, bool run_embed, bool run_lm_head,
-    int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers) {
+    int aux_tok_offset, const std::vector<uint16_t>* pp_tap_layers, int common_prefix_len) {
     const int D = cfg.hidden_size;
     const int I = (tp_inter_local_ > 0) ? tp_inter_local_ : cfg.intermediate_size;
     const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
@@ -2067,8 +2215,9 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
 
     for (int l = eff_begin; l <= eff_end; ++l) {
         const auto& lw = layers[l];
-        __hip_bfloat16** k_ptrs_l = d_batch_k_ptrs + (size_t)l * (size_t)B;
-        __hip_bfloat16** v_ptrs_l = d_batch_v_ptrs + (size_t)l * (size_t)B;
+        const size_t ptr_off = (size_t)l * (size_t)B;
+        __hip_bfloat16** k_ptrs_l = d_batch_k_ptrs + ptr_off;
+        __hip_bfloat16** v_ptrs_l = d_batch_v_ptrs + ptr_off;
 
         launch_mg_nvfp4_gemv_qkvg(
             d_norm,
@@ -2078,13 +2227,29 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
             B, D, stream);
 
-        launch_mg_qk_norm_rope_kv_write_batch(
-            d_q, d_k, d_v, k_ptrs_l, v_ptrs_l, d_batch_positions,
-            B, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+        const bool use_pf = muse_glimmer_rocm_pinforge_global_kv_eligible(
+            kv_int2, lw.is_sliding, lw.rope_theta, HD, Hq, Hkv) && d_batch_pf_k_ptrs != nullptr;
+        if (use_pf) {
+            launch_mg_qk_norm_pinforge_kv_write_batch(
+                d_q, d_k, d_v,
+                d_batch_pf_mu_ptrs + ptr_off, d_batch_pf_k_ptrs + ptr_off, d_batch_pf_v_ptrs + ptr_off,
+                d_batch_pf_ksc_ptrs + ptr_off, d_batch_pf_vsc_ptrs + ptr_off,
+                d_batch_positions, B, Hq, Hkv, HD, lw.kv_cap, cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+            launch_mg_pinforge_attn_gated_batch(
+                d_q, d_gate,
+                d_batch_pf_mu_ptrs + ptr_off, d_batch_pf_k_ptrs + ptr_off, d_batch_pf_v_ptrs + ptr_off,
+                d_batch_pf_ksc_ptrs + ptr_off, d_batch_pf_vsc_ptrs + ptr_off,
+                d_attn_out, d_batch_positions, B, Hq, Hkv, HD, lw.kv_cap, stream, &attn_splitk);
+        } else {
+            launch_mg_qk_norm_rope_kv_write_batch(
+                d_q, d_k, d_v, k_ptrs_l, v_ptrs_l, d_batch_positions,
+                B, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
 
-        launch_mg_attn_gated_batch(
-            d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
-            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
+            launch_mg_attn_gated_batch(
+                d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
+                B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk,
+                lw.is_sliding ? 0 : common_prefix_len);
+        }
 
         linear_proj(B, d_attn_out, lw.o_proj, d_sub_out);
         if (tp_size > 1) {
@@ -2159,6 +2324,27 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
                                         : std::min(layer_end, cfg.num_hidden_layers - 1);
     const bool full_local = run_embed && run_lm_head &&
                             eff_begin == 0 && eff_end == cfg.num_hidden_layers - 1;
+    if (run_embed && h_tokens) {
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            if (sid >= 0 && sid < (int)slot_tok_history.size()) {
+                auto& sh = slot_tok_history[(size_t)sid];
+                const int p = h_positions[b];
+                if (p == 0) {
+                    sh.clear();
+                    if (sid < (int)slot_tok_history_valid.size()) slot_tok_history_valid[(size_t)sid] = true;
+                }
+                const bool valid = (sid >= (int)slot_tok_history_valid.size()) || slot_tok_history_valid[(size_t)sid];
+                if (valid && (int)sh.size() >= p) {
+                    if ((int)sh.size() > p) sh.resize((size_t)p);
+                    if ((int)sh.size() < max_seq_len) sh.push_back(h_tokens[b]);
+                } else {
+                    sh.clear();
+                    if (sid < (int)slot_tok_history_valid.size()) slot_tok_history_valid[(size_t)sid] = false;
+                }
+            }
+        }
+    }
     if (record_ngram && run_embed && h_tokens) {
         for (int b = 0; b < B; ++b) {
             const int sid = h_slots[b];
@@ -2186,15 +2372,91 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
             for (int b = 0; b < B; ++b) {
                 h_batch_k_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].k_caches[l];
                 h_batch_v_ptrs[(size_t)l * (size_t)B + (size_t)b] = slots[h_slots[b]].v_caches[l];
+                if (kv_int2 && d_batch_pf_k_ptrs) {
+                    const size_t idx = (size_t)l * (size_t)B + (size_t)b;
+                    h_batch_pf_mu_ptrs[idx] = slots[h_slots[b]].mu_k_i2[l];
+                    h_batch_pf_k_ptrs[idx] = slots[h_slots[b]].k_caches_i2[l];
+                    h_batch_pf_v_ptrs[idx] = slots[h_slots[b]].v_caches_i2[l];
+                    h_batch_pf_ksc_ptrs[idx] = slots[h_slots[b]].k_scales_i2[l];
+                    h_batch_pf_vsc_ptrs[idx] = slots[h_slots[b]].v_scales_i2[l];
+                }
             }
         }
         const size_t ptr_off = (size_t)eff_begin * (size_t)B;
-        const size_t ptr_bytes = (size_t)(eff_end - eff_begin + 1) * (size_t)B * sizeof(__hip_bfloat16*);
+        const size_t ptr_cnt = (size_t)(eff_end - eff_begin + 1) * (size_t)B;
+        const size_t ptr_bytes = ptr_cnt * sizeof(__hip_bfloat16*);
         MG_CHECK_HIP(hipMemcpyAsync(d_batch_k_ptrs + ptr_off, h_batch_k_ptrs.data() + ptr_off, ptr_bytes, hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_batch_v_ptrs + ptr_off, h_batch_v_ptrs.data() + ptr_off, ptr_bytes, hipMemcpyHostToDevice, stream));
+        if (kv_int2 && d_batch_pf_k_ptrs) {
+            MG_CHECK_HIP(hipMemcpyAsync(d_batch_pf_mu_ptrs + ptr_off, h_batch_pf_mu_ptrs.data() + ptr_off, ptr_cnt * sizeof(uint16_t*), hipMemcpyHostToDevice, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(d_batch_pf_k_ptrs + ptr_off, h_batch_pf_k_ptrs.data() + ptr_off, ptr_cnt * sizeof(uint8_t*), hipMemcpyHostToDevice, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(d_batch_pf_v_ptrs + ptr_off, h_batch_pf_v_ptrs.data() + ptr_off, ptr_cnt * sizeof(uint8_t*), hipMemcpyHostToDevice, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(d_batch_pf_ksc_ptrs + ptr_off, h_batch_pf_ksc_ptrs.data() + ptr_off, ptr_cnt * sizeof(uint16_t*), hipMemcpyHostToDevice, stream));
+            MG_CHECK_HIP(hipMemcpyAsync(d_batch_pf_vsc_ptrs + ptr_off, h_batch_pf_vsc_ptrs.data() + ptr_off, ptr_cnt * sizeof(uint16_t*), hipMemcpyHostToDevice, stream));
+        }
+    }
+
+    int common_prefix_len = 0;
+    if (!kv_int2 && B >= 2 && B <= max_slots && !slot_tok_history.empty()) {
+        std::vector<const std::vector<int32_t>*> seq_ptrs((size_t)B, nullptr);
+        bool ok = true;
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            if (sid < 0 || sid >= (int)slot_tok_history.size()) {
+                ok = false;
+                break;
+            }
+            if (sid < (int)slot_tok_history_valid.size() && !slot_tok_history_valid[(size_t)sid]) {
+                ok = false;
+                break;
+            }
+            if (sid < (int)slot_has_cached_vision.size() && slot_has_cached_vision[(size_t)sid]) {
+                ok = false;
+                break;
+            }
+            if (vis.loaded && sid < (int)vis.slots.size() && !vis.slots[(size_t)sid].spans.empty()) {
+                ok = false;
+                break;
+            }
+            seq_ptrs[(size_t)b] = &slot_tok_history[(size_t)sid];
+        }
+        if (ok) {
+            int max_pos = 0;
+            for (int b = 0; b < B; ++b) {
+                if (h_positions[b] > max_pos) max_pos = h_positions[b];
+            }
+            const int cand = muse_glimmer_common_prefix_len(seq_ptrs.data(), h_positions, B);
+            if (cand >= 512 && cand * 2 >= max_pos) {
+                common_prefix_len = cand;
+            }
+        }
     }
 
     if (full_local && use_hip_graph && B >= 2 && B <= max_slots && !profile_stages) {
+        if (!kv_int2 && common_prefix_len >= 512) {
+            const int prev_plen = batch_cascade_prefix_lens[B];
+            const bool reuse_graph = (batch_cascade_graphs[B] != nullptr) &&
+                                     (prev_plen >= 512) &&
+                                     (prev_plen <= common_prefix_len) &&
+                                     ((common_prefix_len - prev_plen) < 512);
+            if (batch_cascade_graphs[B] && !reuse_graph) {
+                (void)hipGraphExecDestroy(batch_cascade_graphs[B]);
+                batch_cascade_graphs[B] = nullptr;
+                batch_cascade_prefix_lens[B] = 0;
+            }
+            if (!batch_cascade_graphs[B]) {
+                hipGraph_t graph = nullptr;
+                MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+                forward_batch_decode_kernels_gpu(B, 0, -1, true, true, 0, nullptr, common_prefix_len);
+                launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
+                MG_CHECK_HIP(hipStreamEndCapture(stream, &graph));
+                MG_CHECK_HIP(hipGraphInstantiate(&batch_cascade_graphs[B], graph, nullptr, nullptr, 0));
+                MG_CHECK_HIP(hipGraphDestroy(graph));
+                batch_cascade_prefix_lens[B] = common_prefix_len;
+            }
+            MG_CHECK_HIP(hipGraphLaunch(batch_cascade_graphs[B], stream));
+            return;
+        }
         if (!batch_decode_graphs[B]) {
             hipGraph_t graph = nullptr;
             MG_CHECK_HIP(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
@@ -2208,7 +2470,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
         return;
     }
 
-    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head, aux_tok_offset, pp_tap_layers);
+    forward_batch_decode_kernels_gpu(B, eff_begin, eff_end, run_embed, run_lm_head, aux_tok_offset, pp_tap_layers, common_prefix_len);
     if (run_lm_head && do_argmax) {
         launch_mg_argmax_f32(d_logits_f32, B, cfg.vocab_size, d_out_ids, stream);
     }

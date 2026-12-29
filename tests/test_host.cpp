@@ -48325,6 +48325,37 @@ int main(int argc, char** argv) {
     run_test("pinforge_kv_memory_budget_and_smallbox", pinforge_kv_tests::test_kv_memory_budget_and_smallbox);
     run_test("pinforge_kv_config_file_kv_int2_flag", pinforge_kv_tests::test_config_file_kv_int2_flag);
     run_test("pinforge_kv_host_niah_retrieval_100pct", pinforge_kv_tests::test_host_niah_retrieval_100pct);
+    run_test("muse_glimmer_rocm_c_stack_policies", []() {
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(4, 32, 2, 128, true));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(16, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(16, 32, 2, 128, false));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(0, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(17, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(4, 16, 2, 128, true));
+
+        EXPECT_TRUE(ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 0.0f, 128, 32, 2));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 0.0f, 128, 2, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 0.0f, 128, 64, 2));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(false, false, 0.0f, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, true, 0.0f, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 500000.0f, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 0.0f, 64));
+
+        EXPECT_TRUE(ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 1024, 0, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(1, 1024, 0, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 256, 0, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 1024, 2048, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 1024, 0, 32, 2, 128, false));
+
+        std::vector<int32_t> s0(600, 42);
+        std::vector<int32_t> s1(600, 42);
+        s1[530] = 99;
+        const std::vector<int32_t>* ptrs[2] = {&s0, &s1};
+        const int32_t pos[2] = {599, 599};
+        EXPECT_EQ(ink::muse_glimmer_common_prefix_len(ptrs, pos, 2), 528);
+        const int32_t pos_short[2] = {599, 500};
+        EXPECT_EQ(ink::muse_glimmer_common_prefix_len(ptrs, pos_short, 2), 496);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -655,6 +655,9 @@ void MuseGlimmerModel::prepare_slot_vision(
         sv.embeds = nullptr;
     }
     sv.spans = muse_glimmer_vision::find_spans(prompt_ids, images, image_token_id);
+    if (!sv.spans.empty() && slot_id < static_cast<int>(slot_has_cached_vision.size())) {
+        slot_has_cached_vision[static_cast<size_t>(slot_id)] = true;
+    }
     size_t total_rows = 0;
     for (const auto& sp : sv.spans) total_rows += static_cast<size_t>(sp.tokens);
     const size_t row_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(__hip_bfloat16);
