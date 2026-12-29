@@ -194,4 +194,41 @@ static void test_nemochonk_pca_lm_head_loader_and_config() {
     EXPECT_EQ(parsed.entries.size(), (size_t)1);
     EXPECT_EQ(parsed.entries[0].key, std::string("draft-pca-head"));
     EXPECT_EQ(parsed.entries[0].value, st_bf16_path);
+
+    ink::PcaLmHeadPrepared prep;
+    std::string prep_err;
+    EXPECT_TRUE(ink::try_load_pca_lm_head_transposed(st_bf16_path, H, V, V / 2, prep, &prep_err));
+    EXPECT_EQ(prep.hidden_size, H);
+    EXPECT_EQ(prep.vocab_size, V / 2);
+    EXPECT_EQ(prep.rank, r);
+    EXPECT_EQ(prep.u_t_bf16.size(), (size_t)r * H);
+    EXPECT_EQ(prep.v_bf16.size(), (size_t)(V / 2) * r);
+    for (int d = 0; d < H; ++d) {
+        for (int j = 0; j < r; ++j) {
+            EXPECT_EQ(prep.u_t_bf16[(size_t)j * H + d], u_bf16[(size_t)d * r + j]);
+        }
+    }
+    for (int row = 0; row < V / 2; ++row) {
+        for (int j = 0; j < r; ++j) {
+            EXPECT_EQ(prep.v_bf16[(size_t)row * r + j], v_bf16[(size_t)row * r + j]);
+        }
+    }
+
+    EXPECT_TRUE(ink::try_load_pca_lm_head_transposed(bin_bf16_path, H, V, V, prep, &prep_err));
+    EXPECT_EQ(prep.vocab_size, V);
+    EXPECT_EQ(prep.rank, r);
+
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed("", H, V, V, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed(tmp_dir + "/missing.wgpca", H, V, V, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
+    EXPECT_TRUE(!prep_err.empty());
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed(st_bf16_path, H + 1, V, V, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed(st_bf16_path, H, V, V + 1, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed(st_bf16_path, H, V, 0, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
+    EXPECT_TRUE(!ink::try_load_pca_lm_head_transposed(trunc_bin, H, V, V, prep, &prep_err));
+    EXPECT_EQ(prep.rank, 0);
 }

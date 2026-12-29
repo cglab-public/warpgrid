@@ -5685,3 +5685,191 @@ kernel void nc_mtp_tap_ring_extract_h(
         dst[d] = src[d];
     }
 }
+
+struct NcPcaLmHeadParams {
+    uint M;
+    uint D;
+    uint R;
+    uint V;
+    uint has_bias;
+};
+
+kernel void nc_pca_lm_head_stage1(
+    device const bfloat* H [[buffer(0)]],
+    device const bfloat* W1 [[buffer(1)]],
+    device float* Z [[buffer(2)]],
+    constant NcPcaLmHeadParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint r = tgid.x * 4u + sgitg;
+    uint m_base = tgid.y * 8u;
+    if (r >= p.R || m_base >= p.M) return;
+    uint m_cnt = min(8u, p.M - m_base);
+
+    device const bfloat* w_row = W1 + long(r) * long(p.D);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if ((p.D & 3u) == 0u) {
+        uint d4 = p.D >> 2u;
+        device const bfloat4* w4 = reinterpret_cast<device const bfloat4*>(w_row);
+        device const bfloat4* h4_base = reinterpret_cast<device const bfloat4*>(H + long(m_base) * long(p.D));
+        if (m_cnt == 1u) {
+            float a0 = 0.0f;
+            for (uint i = lane; i < d4; i += 32u) {
+                a0 += dot(float4(h4_base[i]), float4(w4[i]));
+            }
+            acc[0] = a0;
+        } else if (m_cnt == 4u) {
+            device const bfloat4* h1 = h4_base + long(d4);
+            device const bfloat4* h2 = h4_base + 2L * long(d4);
+            device const bfloat4* h3 = h4_base + 3L * long(d4);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint i = lane; i < d4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                a0 += dot(float4(h4_base[i]), wv);
+                a1 += dot(float4(h1[i]), wv);
+                a2 += dot(float4(h2[i]), wv);
+                a3 += dot(float4(h3[i]), wv);
+            }
+            acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+        } else if (m_cnt == 8u) {
+            device const bfloat4* h1 = h4_base + long(d4);
+            device const bfloat4* h2 = h4_base + 2L * long(d4);
+            device const bfloat4* h3 = h4_base + 3L * long(d4);
+            device const bfloat4* h4 = h4_base + 4L * long(d4);
+            device const bfloat4* h5 = h4_base + 5L * long(d4);
+            device const bfloat4* h6 = h4_base + 6L * long(d4);
+            device const bfloat4* h7 = h4_base + 7L * long(d4);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (uint i = lane; i < d4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                a0 += dot(float4(h4_base[i]), wv);
+                a1 += dot(float4(h1[i]), wv);
+                a2 += dot(float4(h2[i]), wv);
+                a3 += dot(float4(h3[i]), wv);
+                a4 += dot(float4(h4[i]), wv);
+                a5 += dot(float4(h5[i]), wv);
+                a6 += dot(float4(h6[i]), wv);
+                a7 += dot(float4(h7[i]), wv);
+            }
+            acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+            acc[4] = a4; acc[5] = a5; acc[6] = a6; acc[7] = a7;
+        } else {
+            for (uint i = lane; i < d4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                for (uint k = 0u; k < m_cnt; ++k) {
+                    acc[k] += dot(float4(h4_base[long(k) * long(d4) + long(i)]), wv);
+                }
+            }
+        }
+    } else {
+        device const bfloat* h_base = H + long(m_base) * long(p.D);
+        for (uint d = lane; d < p.D; d += 32u) {
+            float wv = float(w_row[d]);
+            for (uint k = 0u; k < m_cnt; ++k) {
+                acc[k] = fma(float(h_base[long(k) * long(p.D) + long(d)]), wv, acc[k]);
+            }
+        }
+    }
+
+    for (uint k = 0u; k < m_cnt; ++k) {
+        float s = simd_sum(acc[k]);
+        if (lane == 0u) {
+            Z[long(m_base + k) * long(p.R) + long(r)] = s;
+        }
+    }
+}
+
+kernel void nc_pca_lm_head_stage2(
+    device const float* Z [[buffer(0)]],
+    device const bfloat* W2 [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* logits [[buffer(3)]],
+    constant NcPcaLmHeadParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint v = tgid.x * 4u + sgitg;
+    uint m_base = tgid.y * 8u;
+    if (v >= p.V || m_base >= p.M) return;
+    uint m_cnt = min(8u, p.M - m_base);
+
+    device const bfloat* w_row = W2 + long(v) * long(p.R);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if ((p.R & 3u) == 0u) {
+        uint r4 = p.R >> 2u;
+        device const bfloat4* w4 = reinterpret_cast<device const bfloat4*>(w_row);
+        device const float4* z4_base = reinterpret_cast<device const float4*>(Z + long(m_base) * long(p.R));
+        if (m_cnt == 1u) {
+            float a0 = 0.0f;
+            for (uint i = lane; i < r4; i += 32u) {
+                a0 += dot(z4_base[i], float4(w4[i]));
+            }
+            acc[0] = a0;
+        } else if (m_cnt == 4u) {
+            device const float4* z1 = z4_base + long(r4);
+            device const float4* z2 = z4_base + 2L * long(r4);
+            device const float4* z3 = z4_base + 3L * long(r4);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint i = lane; i < r4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                a0 += dot(z4_base[i], wv);
+                a1 += dot(z1[i], wv);
+                a2 += dot(z2[i], wv);
+                a3 += dot(z3[i], wv);
+            }
+            acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+        } else if (m_cnt == 8u) {
+            device const float4* z1 = z4_base + long(r4);
+            device const float4* z2 = z4_base + 2L * long(r4);
+            device const float4* z3 = z4_base + 3L * long(r4);
+            device const float4* z4 = z4_base + 4L * long(r4);
+            device const float4* z5 = z4_base + 5L * long(r4);
+            device const float4* z6 = z4_base + 6L * long(r4);
+            device const float4* z7 = z4_base + 7L * long(r4);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (uint i = lane; i < r4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                a0 += dot(z4_base[i], wv);
+                a1 += dot(z1[i], wv);
+                a2 += dot(z2[i], wv);
+                a3 += dot(z3[i], wv);
+                a4 += dot(z4[i], wv);
+                a5 += dot(z5[i], wv);
+                a6 += dot(z6[i], wv);
+                a7 += dot(z7[i], wv);
+            }
+            acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+            acc[4] = a4; acc[5] = a5; acc[6] = a6; acc[7] = a7;
+        } else {
+            for (uint i = lane; i < r4; i += 32u) {
+                float4 wv = float4(w4[i]);
+                for (uint k = 0u; k < m_cnt; ++k) {
+                    acc[k] += dot(z4_base[long(k) * long(r4) + long(i)], wv);
+                }
+            }
+        }
+    } else {
+        device const float* z_base = Z + long(m_base) * long(p.R);
+        for (uint j = lane; j < p.R; j += 32u) {
+            float wv = float(w_row[j]);
+            for (uint k = 0u; k < m_cnt; ++k) {
+                acc[k] = fma(z_base[long(k) * long(p.R) + long(j)], wv, acc[k]);
+            }
+        }
+    }
+
+    float bval = (p.has_bias != 0u) ? bias[v] : 0.0f;
+    for (uint k = 0u; k < m_cnt; ++k) {
+        float s = simd_sum(acc[k]);
+        if (lane == 0u) {
+            logits[long(m_base + k) * long(p.V) + long(v)] = s + bval;
+        }
+    }
+}

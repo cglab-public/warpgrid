@@ -20162,6 +20162,192 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
                 EXPECT_TRUE(std::isfinite(greedy_gpu.node_score[i]));
             }
         });
+        run_test("nemochonk_metal_pca_lm_head_parity_and_bench", []() {
+            id<MTLComputePipelineState> p_s1 = g_ctx.pso("nc_pca_lm_head_stage1");
+            id<MTLComputePipelineState> p_s2 = g_ctx.pso("nc_pca_lm_head_stage2");
+            id<MTLComputePipelineState> p_full_t1 = g_ctx.pso("nc_bf16_gemv_t1");
+            id<MTLComputePipelineState> p_full_small = g_ctx.pso("nc_bf16_linear_small_t");
+            struct NcPcaLmHeadParams {
+                uint32_t M;
+                uint32_t D;
+                uint32_t R;
+                uint32_t V;
+                uint32_t has_bias;
+            };
+            struct NcLinearParamsLocal {
+                uint32_t M;
+                uint32_t N;
+                uint32_t K;
+                uint32_t out_fp32;
+                uint32_t use_f32_scale;
+                float clamp_relu2_scale;
+            };
+            auto run_parity_case = [&](uint32_t M, uint32_t D, uint32_t R, uint32_t V, bool use_bias) {
+                std::mt19937 rng(1337u + M * 31u + D * 7u + R * 13u + (use_bias ? 1u : 0u));
+                std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+                std::vector<uint16_t> h_bf16((size_t)M * D);
+                std::vector<uint16_t> w1_bf16((size_t)R * D);
+                std::vector<uint16_t> w2_bf16((size_t)V * R);
+                std::vector<float> bias_f32(V, 0.0f);
+                for (auto& x : h_bf16) x = f32_to_bf16(dist(rng));
+                for (auto& x : w1_bf16) x = f32_to_bf16(dist(rng));
+                for (auto& x : w2_bf16) x = f32_to_bf16(dist(rng));
+                for (auto& x : bias_f32) x = dist(rng);
+
+                std::vector<float> z_ref((size_t)M * R, 0.0f);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < R; ++r) {
+                        float acc = 0.0f;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            acc += bf16_to_f32(h_bf16[(size_t)m * D + d]) * bf16_to_f32(w1_bf16[(size_t)r * D + d]);
+                        }
+                        z_ref[(size_t)m * R + r] = acc;
+                    }
+                }
+                std::vector<float> y_ref((size_t)M * V, 0.0f);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t v = 0; v < V; ++v) {
+                        float acc = use_bias ? bias_f32[v] : 0.0f;
+                        for (uint32_t r = 0; r < R; ++r) {
+                            acc += z_ref[(size_t)m * R + r] * bf16_to_f32(w2_bf16[(size_t)v * R + r]);
+                        }
+                        y_ref[(size_t)m * V + v] = acc;
+                    }
+                }
+
+                auto bh = g_ctx.buf(h_bf16.size() * sizeof(uint16_t), h_bf16.data());
+                auto bw1 = g_ctx.buf(w1_bf16.size() * sizeof(uint16_t), w1_bf16.data());
+                auto bw2 = g_ctx.buf(w2_bf16.size() * sizeof(uint16_t), w2_bf16.data());
+                auto bbias = g_ctx.buf(bias_f32.size() * sizeof(float), bias_f32.data());
+                auto bz = g_ctx.buf((size_t)M * R * sizeof(float));
+                auto by = g_ctx.buf((size_t)M * V * sizeof(float));
+
+                NcPcaLmHeadParams p{M, D, R, V, use_bias ? 1u : 0u};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_s1];
+                [enc setBuffer:bh offset:0 atIndex:0];
+                [enc setBuffer:bw1 offset:0 atIndex:1];
+                [enc setBuffer:bz offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((R + 3u) / 4u, (M + 7u) / 8u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                [enc setComputePipelineState:p_s2];
+                [enc setBuffer:bz offset:0 atIndex:0];
+                [enc setBuffer:bw2 offset:0 atIndex:1];
+                [enc setBuffer:bbias offset:0 atIndex:2];
+                [enc setBuffer:by offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, (M + 7u) / 8u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                const float* gpu_z = reinterpret_cast<const float*>(bz.contents);
+                float max_z_err = 0.0f;
+                for (size_t i = 0; i < z_ref.size(); ++i) {
+                    max_z_err = std::max(max_z_err, std::fabs(gpu_z[i] - z_ref[i]));
+                }
+                EXPECT_TRUE(max_z_err < 1e-3f);
+
+                const float* gpu_y = reinterpret_cast<const float*>(by.contents);
+                float max_y_err = 0.0f;
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    max_y_err = std::max(max_y_err, std::fabs(gpu_y[i] - y_ref[i]));
+                }
+                EXPECT_TRUE(max_y_err < 1e-3f);
+            };
+
+            run_parity_case(1u, 256u, 64u, 384u, false);
+            run_parity_case(1u, 256u, 64u, 384u, true);
+            run_parity_case(4u, 256u, 64u, 384u, false);
+            run_parity_case(8u, 256u, 64u, 384u, true);
+            run_parity_case(12u, 256u, 64u, 384u, false);
+            run_parity_case(3u, 37u, 19u, 53u, false);
+            run_parity_case(3u, 37u, 19u, 53u, true);
+
+            const uint32_t bench_D = 5632u;
+            const uint32_t bench_R = 256u;
+            const uint32_t bench_V = 65536u;
+            const uint32_t bench_M_max = 8u;
+            auto b_h = g_ctx.buf((size_t)bench_M_max * bench_D * sizeof(uint16_t));
+            auto b_wfull = g_ctx.buf((size_t)bench_V * bench_D * sizeof(uint16_t));
+            auto b_w1 = g_ctx.buf((size_t)bench_R * bench_D * sizeof(uint16_t));
+            auto b_w2 = g_ctx.buf((size_t)bench_V * bench_R * sizeof(uint16_t));
+            auto b_z = g_ctx.buf((size_t)bench_M_max * bench_R * sizeof(float));
+            auto b_y = g_ctx.buf((size_t)bench_M_max * bench_V * sizeof(float));
+            auto b_dummy_bf = g_ctx.buf(16u);
+            auto b_dummy_bias = g_ctx.buf(16u);
+            std::memset(b_h.contents, 0x3C, (size_t)bench_M_max * bench_D * sizeof(uint16_t));
+            std::memset(b_wfull.contents, 0x3B, (size_t)bench_V * bench_D * sizeof(uint16_t));
+            std::memset(b_w1.contents, 0x3B, (size_t)bench_R * bench_D * sizeof(uint16_t));
+            std::memset(b_w2.contents, 0x3B, (size_t)bench_V * bench_R * sizeof(uint16_t));
+
+            auto time_bench = [&](uint32_t M, int warmup, int iters) {
+                NcLinearParamsLocal lp{M, bench_V, bench_D, 1u, 0u, 0.0f};
+                NcPcaLmHeadParams pp{M, bench_D, bench_R, bench_V, 0u};
+                auto run_full = [&]() {
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    if (M == 1u) {
+                        [enc setComputePipelineState:p_full_t1];
+                        [enc setBuffer:b_h offset:0 atIndex:0];
+                        [enc setBuffer:b_wfull offset:0 atIndex:1];
+                        [enc setBuffer:b_dummy_bf offset:0 atIndex:2];
+                        [enc setBuffer:b_y offset:0 atIndex:3];
+                        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((bench_V + 15u) / 16u, 1u, 1u)
+                            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                    } else {
+                        [enc setComputePipelineState:p_full_small];
+                        [enc setBuffer:b_h offset:0 atIndex:0];
+                        [enc setBuffer:b_wfull offset:0 atIndex:1];
+                        [enc setBuffer:b_dummy_bf offset:0 atIndex:2];
+                        [enc setBuffer:b_y offset:0 atIndex:3];
+                        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((bench_V + 3u) / 4u, 1u, 1u)
+                            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                    }
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                };
+                auto run_pca = [&]() {
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_s1];
+                    [enc setBuffer:b_h offset:0 atIndex:0];
+                    [enc setBuffer:b_w1 offset:0 atIndex:1];
+                    [enc setBuffer:b_z offset:0 atIndex:2];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((bench_R + 3u) / 4u, (M + 7u) / 8u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                    [enc setComputePipelineState:p_s2];
+                    [enc setBuffer:b_z offset:0 atIndex:0];
+                    [enc setBuffer:b_w2 offset:0 atIndex:1];
+                    [enc setBuffer:b_dummy_bias offset:0 atIndex:2];
+                    [enc setBuffer:b_y offset:0 atIndex:3];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((bench_V + 3u) / 4u, (M + 7u) / 8u, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                };
+                for (int i = 0; i < warmup; ++i) { run_full(); run_pca(); }
+                auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) run_full();
+                auto t1 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) run_pca();
+                auto t2 = std::chrono::steady_clock::now();
+                double full_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                double pca_ms = std::chrono::duration<double, std::milli>(t2 - t1).count() / iters;
+                double speedup = full_ms / std::max(pca_ms, 1e-6);
+                printf("  [bench] NemoChonk Metal PCA lm_head M=%u (D=%u, R=%u, V=%u): full=%.3f ms, pca=%.3f ms, speedup=%.2fx\n",
+                       M, bench_D, bench_R, bench_V, full_ms, pca_ms, speedup);
+                EXPECT_TRUE(speedup > 1.0);
+            };
+            time_bench(1u, 2, 10);
+            time_bench(8u, 2, 10);
+        });
         dory2_metal_test::run_all();
         muse_glimmer_kvqsa_metal_test::run_all();
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

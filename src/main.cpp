@@ -2412,7 +2412,7 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
-                    "  --draft-pca-head <p>   Rank-r PCA draft lm_head (.safetensors/.wgpca, NemoChonk CUDA)\n"
+                    "  --draft-pca-head <p>   Rank-r PCA draft lm_head (.safetensors/.wgpca, NemoChonk CUDA/Metal)\n"
                     "  --eagle3 <file>        EAGLE3-3Tap safetensors overlay for NemoChonk MTP\n"
                     "  --mtp-draft-vocab <N>  Quantized MTP draft shortlist vocab size (default 65536, 0=full)\n"
                     "  --dflash2-tree         Enable Tree-DFlash2 speculative verification (NemoChonk CUDA)\n"
@@ -4100,7 +4100,7 @@ int main(int argc, char** argv) {
             nmodel.mtp_model_dir = nc_opts.mtp_model_dir;
 #endif
             nmodel.eagle3_path = eagle3_path;
-#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+#if !defined(WARPGRID_ROCM)
             nmodel.draft_pca_head_path = draft_pca_head_path;
 #endif
             nmodel.mtp_draft_vocab = mtp_draft_vocab;

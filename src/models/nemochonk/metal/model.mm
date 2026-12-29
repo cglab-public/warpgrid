@@ -6,6 +6,7 @@
 #include "exl3_format.hpp"
 #include "exl3_math.hpp"
 #include "fitq2_loader.hpp"
+#include "pca_lm_head.hpp"
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -41,6 +42,7 @@ struct NcWideReadParams { uint32_t T; uint32_t D; uint32_t R; float eps; };
 struct NcWideRead2Params { uint32_t T; uint32_t D; uint32_t R; float eps; };
 struct NcWideWriteParams { uint32_t T; uint32_t D; uint32_t R; uint32_t has_extra; float max_forget; };
 struct NcLinearParams { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; uint32_t use_f32_scale; float clamp_relu2_scale; };
+struct NcPcaLmHeadParams { uint32_t M; uint32_t D; uint32_t R; uint32_t V; uint32_t has_bias; };
 struct NcGdpQkvgConvParams { uint32_t T; uint32_t q_dim; uint32_t k_dim; uint32_t v_dim; uint32_t g_dim; uint32_t K; uint32_t save_ckpts; uint32_t is_batch; uint32_t slot_stride; };
 struct NcSplitQkvParams { uint32_t T; uint32_t q_dim; uint32_t k_dim; uint32_t v_dim; };
 struct NcGdpRecParams { uint32_t T; uint32_t n_heads; uint32_t d_k; uint32_t d_v; uint32_t num_h; uint32_t has_lb; float lb; uint32_t save_ckpts; uint32_t is_batch; uint32_t slot_stride; };
@@ -431,6 +433,15 @@ struct MetalMtpDraftHead {
     MetalLinearWeight exl3_hot;
 };
 
+struct MetalPcaLmHead {
+    int rank = 0;
+    int vocab = 0;
+    id<MTLBuffer> u_t = nil;
+    id<MTLBuffer> v = nil;
+    id<MTLBuffer> z = nil;
+    id<MTLBuffer> dummy_bias = nil;
+};
+
 struct MetalMtpWeights {
     bool loaded = false;
     bool has_3tap = false;
@@ -442,6 +453,7 @@ struct MetalMtpWeights {
     MetalLinearWeight fc_3tap;
     MetalBlockWeights layer;
     MetalMtpDraftHead draft_head;
+    MetalPcaLmHead pca_head;
 };
 
 struct MetalSlotFlags {
@@ -568,6 +580,8 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_pack_qkvg = nil;
     id<MTLComputePipelineState> p_nvfp4_linear = nil;
     id<MTLComputePipelineState> p_q4_linear = nil;
+    id<MTLComputePipelineState> p_pca_stage1 = nil;
+    id<MTLComputePipelineState> p_pca_stage2 = nil;
     id<MTLComputePipelineState> p_e3_pack_tap = nil;
     id<MTLComputePipelineState> p_e3_build_hcat = nil;
     id<MTLComputePipelineState> p_mtp_ring_push = nil;
@@ -786,6 +800,7 @@ struct NemoChonkModel::Impl {
     MetalLinearWeight df2_fc;
     MetalLinearWeight df2_sel_hproj;
     MetalLinearWeight df2_hot_lm_head;
+    MetalPcaLmHead df2_pca_head;
     id<MTLBuffer> df2_hidden_norm = nil;
     id<MTLBuffer> df2_final_norm = nil;
     id<MTLBuffer> df2_sel_pred_cb = nil;
@@ -1029,6 +1044,8 @@ struct NemoChonkModel::Impl {
         p_pack_qkvg = load_pso("nc_pack_qkvg");
         p_nvfp4_linear = load_pso("nc_nvfp4_linear_tiled");
         p_q4_linear = load_pso("nc_q4_linear_f32");
+        p_pca_stage1 = load_pso("nc_pca_lm_head_stage1");
+        p_pca_stage2 = load_pso("nc_pca_lm_head_stage2");
         p_e3_pack_tap = load_pso("nc_eagle3_pack_tap_unit_rmsnorm_bf16");
         p_e3_build_hcat = load_pso("nc_eagle3_build_hcat_bf16");
         p_mtp_ring_push = load_pso("nc_mtp_tap_ring_push_batch");
@@ -3008,11 +3025,41 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    void encode_pca_lm_head_f32(
+        id<MTLComputeCommandEncoder> enc,
+        int M,
+        id<MTLBuffer> h_buf, size_t h_off,
+        const MetalPcaLmHead& pca,
+        id<MTLBuffer> out_buf, size_t out_off,
+        int D) {
+        NcPcaLmHeadParams pp{(uint32_t)M, (uint32_t)D, (uint32_t)pca.rank, (uint32_t)pca.vocab, 0u};
+        [enc setComputePipelineState:p_pca_stage1];
+        [enc setBuffer:h_buf offset:h_off atIndex:0];
+        [enc setBuffer:pca.u_t offset:0 atIndex:1];
+        [enc setBuffer:pca.z offset:0 atIndex:2];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)pca.rank + 3u) / 4u, ((uint32_t)M + 7u) / 8u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        [enc setComputePipelineState:p_pca_stage2];
+        [enc setBuffer:pca.z offset:0 atIndex:0];
+        [enc setBuffer:pca.v offset:0 atIndex:1];
+        [enc setBuffer:pca.dummy_bias offset:0 atIndex:2];
+        [enc setBuffer:out_buf offset:out_off atIndex:3];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)pca.vocab + 3u) / 4u, ((uint32_t)M + 7u) / 8u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
     void encode_mtp_draft_lm_head(
         id<MTLComputeCommandEncoder> enc,
         const NemoChonkConfig& cfg,
         id<MTLBuffer> h_buf, size_t h_off,
         id<MTLBuffer> out_tok_buf, size_t out_tok_off) {
+        if (mtp.pca_head.rank > 0 && mtp.pca_head.u_t != nil && mtp.pca_head.v != nil && mtp.pca_head.z != nil) {
+            encode_pca_lm_head_f32(enc, 1, h_buf, h_off, mtp.pca_head, d_logits, 0, cfg.dim);
+            encode_argmax(enc, d_logits, out_tok_buf, out_tok_off, 1, mtp.pca_head.vocab);
+            return;
+        }
         const auto& dh = mtp.draft_head;
         if (dh.rows > 0) {
             if (dh.q4_w != nil) {
@@ -5029,6 +5076,30 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->df2_top_i = impl->alloc_buf((size_t)blk * (size_t)dc.selector_top_k * sizeof(int32_t));
             impl->df2_out_drafts = impl->alloc_buf((size_t)blk * sizeof(int32_t));
             impl->df2_out_q = impl->alloc_buf((size_t)blk * sizeof(DraftTokenDist));
+            std::string eff_df2_pca_path = draft_pca_head_path;
+            if (eff_df2_pca_path.empty()) {
+                if (const char* ev = std::getenv("WARPGRID_DRAFT_PCA_HEAD"); ev && ev[0] != '\0') {
+                    eff_df2_pca_path = ev;
+                }
+            }
+            if (!eff_df2_pca_path.empty()) {
+                PcaLmHeadPrepared prep;
+                std::string pca_err;
+                if (try_load_pca_lm_head_transposed(eff_df2_pca_path, D, cfg.vocab_size, impl->df2_hot_vocab, prep, &pca_err)) {
+                    impl->df2_pca_head.rank = prep.rank;
+                    impl->df2_pca_head.vocab = prep.vocab_size;
+                    impl->df2_pca_head.u_t = impl->alloc_buf(prep.u_t_bf16.size() * sizeof(uint16_t));
+                    impl->df2_pca_head.v = impl->alloc_buf(prep.v_bf16.size() * sizeof(uint16_t));
+                    impl->df2_pca_head.z = impl->alloc_buf((size_t)blk * (size_t)prep.rank * sizeof(float));
+                    impl->df2_pca_head.dummy_bias = impl->alloc_buf(16u);
+                    std::memcpy(impl->df2_pca_head.u_t.contents, prep.u_t_bf16.data(), prep.u_t_bf16.size() * sizeof(uint16_t));
+                    std::memcpy(impl->df2_pca_head.v.contents, prep.v_bf16.data(), prep.v_bf16.size() * sizeof(uint16_t));
+                } else {
+                    fprintf(stderr,
+                            "[warpgrid] WARNING: NemoChonk DFlash2 Metal PCA draft lm_head load failed (%s); falling back to full draft lm_head\n",
+                            pca_err.c_str());
+                }
+            }
             impl->df2_pending_rollbacks.reset(max_slots);
             impl->df2_precommitted_len.assign((size_t)max_slots, 0);
             impl->df2_committed_start.assign((size_t)max_slots, -1);
@@ -5042,8 +5113,8 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             draft_k = (draft_k > 0) ? std::min(draft_k, std::min(dc.block_size - 1, kMaxVerifyT - 1))
                                     : std::min(3, std::min(dc.block_size - 1, kMaxVerifyT - 1));
             fprintf(stderr,
-                    "[warpgrid] NemoChonk DFlash2 Metal loaded (%d layers, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
-                    dc.num_layers, dc.block_size, dc.mask_token_id, dc.conv_kernel_size, dc.selector_top_k,
+                    "[warpgrid] NemoChonk DFlash2 Metal loaded (%d layers, pca_rank=%d, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
+                    dc.num_layers, impl->df2_pca_head.rank, dc.block_size, dc.mask_token_id, dc.conv_kernel_size, dc.selector_top_k,
                     impl->df2_hot_vocab, df2.swa_window);
         }
 
@@ -5147,7 +5218,35 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             ml.shared_w1 = upload_mtp_lin("mtp_layers.0.shared_experts.w1", mtp_is_hf ? (mfp + ".shared_w1") : (mfp + ".shared_experts.w1"), cfg.moe.expert_hidden_dim, D, true, draft_nvfp4);
             ml.shared_w2 = upload_mtp_lin("mtp_layers.0.shared_experts.w2", mtp_is_hf ? (mfp + ".shared_w2") : (mfp + ".shared_experts.w2"), D, cfg.moe.expert_hidden_dim, true, draft_nvfp4);
 
-            const int dv = nemochonk_resolve_mtp_draft_vocab(cfg.vocab_size, mtp_draft_vocab);
+            std::string eff_mtp_pca_path = draft_pca_head_path;
+            if (eff_mtp_pca_path.empty()) {
+                if (const char* ev = std::getenv("WARPGRID_DRAFT_PCA_HEAD"); ev && ev[0] != '\0') {
+                    eff_mtp_pca_path = ev;
+                }
+            }
+            if (!eff_mtp_pca_path.empty()) {
+                PcaLmHeadPrepared prep;
+                std::string pca_err;
+                if (try_load_pca_lm_head_transposed(eff_mtp_pca_path, D, cfg.vocab_size, cfg.vocab_size, prep, &pca_err)) {
+                    impl->mtp.pca_head.rank = prep.rank;
+                    impl->mtp.pca_head.vocab = prep.vocab_size;
+                    impl->mtp.pca_head.u_t = impl->alloc_buf(prep.u_t_bf16.size() * sizeof(uint16_t));
+                    impl->mtp.pca_head.v = impl->alloc_buf(prep.v_bf16.size() * sizeof(uint16_t));
+                    impl->mtp.pca_head.z = impl->alloc_buf((size_t)kMaxVerifyT * (size_t)prep.rank * sizeof(float));
+                    impl->mtp.pca_head.dummy_bias = impl->alloc_buf(16u);
+                    std::memcpy(impl->mtp.pca_head.u_t.contents, prep.u_t_bf16.data(), prep.u_t_bf16.size() * sizeof(uint16_t));
+                    std::memcpy(impl->mtp.pca_head.v.contents, prep.v_bf16.data(), prep.v_bf16.size() * sizeof(uint16_t));
+                    fprintf(stderr,
+                            "[warpgrid] NemoChonk MTP Metal PCA draft lm_head loaded (rank=%d, vocab=%d)\n",
+                            impl->mtp.pca_head.rank, impl->mtp.pca_head.vocab);
+                } else {
+                    fprintf(stderr,
+                            "[warpgrid] WARNING: NemoChonk MTP Metal PCA draft lm_head load failed (%s); falling back to default draft lm_head\n",
+                            pca_err.c_str());
+                }
+            }
+
+            const int dv = (impl->mtp.pca_head.rank == 0) ? nemochonk_resolve_mtp_draft_vocab(cfg.vocab_size, mtp_draft_vocab) : 0;
             if (dv > 0) {
                 auto ids = nemochonk_build_mtp_shortlist_ids(cfg.vocab_size, dv);
                 auto& dh = impl->mtp.draft_head;
@@ -7003,7 +7102,12 @@ void NemoChonkModel::draft_tokens(int32_t anchor_tok, int anchor_pos, int num_dr
             }
         }
 
-        impl->encode_linear(enc, nd, impl->df2_x, 0, impl->df2_hot_lm_head, impl->df2_logits_f32, 0, true);
+        if (impl->df2_pca_head.rank > 0 && impl->df2_pca_head.u_t != nil &&
+            impl->df2_pca_head.v != nil && impl->df2_pca_head.z != nil) {
+            impl->encode_pca_lm_head_f32(enc, nd, impl->df2_x, 0, impl->df2_pca_head, impl->df2_logits_f32, 0, (int)D);
+        } else {
+            impl->encode_linear(enc, nd, impl->df2_x, 0, impl->df2_hot_lm_head, impl->df2_logits_f32, 0, true);
+        }
         impl->encode_linear(enc, nd, impl->df2_x, 0, impl->df2_sel_hproj, impl->df2_h_sel, 0, false);
 
         NcDf2TopKParams tkp{(uint32_t)nd, (uint32_t)impl->df2_hot_vocab, top_k, 32u};

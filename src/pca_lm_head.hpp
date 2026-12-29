@@ -199,4 +199,47 @@ inline PcaLmHeadHost load_pca_lm_head(const std::string& path, int expected_hidd
     return out;
 }
 
+struct PcaLmHeadPrepared {
+    int hidden_size = 0;
+    int vocab_size = 0;
+    int rank = 0;
+    std::vector<uint16_t> u_t_bf16;
+    std::vector<uint16_t> v_bf16;
+};
+
+inline bool try_load_pca_lm_head_transposed(
+    const std::string& path,
+    int expected_hidden,
+    int expected_vocab,
+    int target_vocab_rows,
+    PcaLmHeadPrepared& out,
+    std::string* err_out = nullptr) {
+    out = PcaLmHeadPrepared{};
+    if (err_out) err_out->clear();
+    if (path.empty()) return false;
+    try {
+        PcaLmHeadHost raw = load_pca_lm_head(path, expected_hidden, expected_vocab);
+        if (target_vocab_rows <= 0 || target_vocab_rows > raw.vocab_size) {
+            throw std::runtime_error("PCA draft lm_head: target vocab slice out of range");
+        }
+        out.hidden_size = raw.hidden_size;
+        out.vocab_size = target_vocab_rows;
+        out.rank = raw.rank;
+        out.u_t_bf16.resize(static_cast<size_t>(raw.rank) * static_cast<size_t>(raw.hidden_size));
+        for (int d = 0; d < raw.hidden_size; ++d) {
+            for (int j = 0; j < raw.rank; ++j) {
+                out.u_t_bf16[static_cast<size_t>(j) * static_cast<size_t>(raw.hidden_size) + static_cast<size_t>(d)] =
+                    raw.u_bf16[static_cast<size_t>(d) * static_cast<size_t>(raw.rank) + static_cast<size_t>(j)];
+            }
+        }
+        const size_t v_elems = static_cast<size_t>(target_vocab_rows) * static_cast<size_t>(raw.rank);
+        out.v_bf16.assign(raw.v_bf16.begin(), raw.v_bf16.begin() + static_cast<std::ptrdiff_t>(v_elems));
+        return true;
+    } catch (const std::exception& e) {
+        out = PcaLmHeadPrepared{};
+        if (err_out) *err_out = e.what();
+        return false;
+    }
+}
+
 }

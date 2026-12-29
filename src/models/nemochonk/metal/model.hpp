@@ -52,6 +52,7 @@ public:
     bool spec_ngram = false;
     bool disable_vision = false;
     std::string eagle3_path;
+    std::string draft_pca_head_path;
     int mtp_draft_vocab = -1;
     bool use_cuda_graph = false;
     uint64_t cold_hits = 0;
