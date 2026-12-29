@@ -19020,6 +19020,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
 #include "test_openai_sampling_parity.inc"
+#include "test_dashboard_control.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48121,6 +48122,14 @@ int main(int argc, char** argv) {
     run_test("nemochonk_vision_config_parsing", test_nemochonk_vision_config_parsing);
     run_test("nemochonk_pixtral_vision_preprocess", test_nemochonk_pixtral_vision_preprocess);
     run_test("nemochonk_mistral5_image_token_rendering", test_nemochonk_mistral5_image_token_rendering);
+    run_test("control_host_origin_dns_rebinding_guards", test_control_host_origin_dns_rebinding_guards);
+    run_test("control_multi_root_scanner_and_symlink_safety", test_control_multi_root_scanner_and_symlink_safety);
+    run_test("control_strict_json_parsing_and_argv_builder", test_control_strict_json_parsing_and_argv_builder);
+    run_test("control_duplicate_header_rejection", test_control_duplicate_header_rejection);
+    run_test("control_resolve_auto_preserves_vulkan", test_control_resolve_auto_preserves_vulkan);
+    run_test("control_normalize_cpu_isa", test_control_normalize_cpu_isa);
+    run_test("control_expert_top_k_zero", test_control_expert_top_k_zero);
+    run_test("control_preserve_opts_in_argv", test_control_preserve_opts_in_argv);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -153,7 +153,7 @@ struct ServerLaunchConfig {
 };
 
 template <typename ServerT, typename ModelT, typename TokenizerT, typename ConfigureFn>
-inline void run_openai_server(
+inline std::vector<std::string> run_openai_server(
     ModelT& model,
     TokenizerT& tok,
     const ServerLaunchConfig& cfg,
@@ -179,14 +179,15 @@ inline void run_openai_server(
     } else {
         server.run();
     }
+    return server.pending_relaunch_argv();
 }
 
 template <typename ServerT, typename ModelT, typename TokenizerT>
-inline void run_openai_server(
+inline std::vector<std::string> run_openai_server(
     ModelT& model,
     TokenizerT& tok,
     const ServerLaunchConfig& cfg) {
-    run_openai_server<ServerT>(model, tok, cfg, [](ServerT&) {});
+    return run_openai_server<ServerT>(model, tok, cfg, [](ServerT&) {});
 }
 
 template <typename ModelT>

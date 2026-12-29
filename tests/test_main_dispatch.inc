@@ -127,6 +127,7 @@ static void test_main_dispatch_server_launch_config() {
         void set_prefill_scout(const ink::PrefillScoutConfig&) { scout_set = true; }
         void stop() {}
         void run() { ran = true; }
+        std::vector<std::string> pending_relaunch_argv() const { return {}; }
     };
 
     DummyModel dm;
