@@ -879,11 +879,18 @@ Build with `make -j ARCH=sm_121a` (DGX Spark) or `make -j ARCH=sm_120a` (RTX PRO
   --default-temp 1.0 --default-top-p 0.95
 ```
 
-- **Opt-in FP8 KV (`--kv-dtype fp8`):** Saves **`11.6 GiB` RSS** at `4 × 262K` (`last_loop` KV).
+- **Opt-in FP8 KV (`--kv-dtype fp8`):** Cuts KV VRAM by **`-49.2%`** (**`-11.6 GiB` RSS** at `4 × 262K`, `last_loop` KV).
+
+| Metric (`Dory2.0-4B-NVFP4`, DGX Spark GB10 `sm_121a`, `chunk=2048`) | Measured |
+|---|---|
+| **`1K` Prefill (`K=4` / `K=1`)** | **`4,917 tok/s`** (`K=4`) / **`11,830 tok/s`** (`K=1`) |
+| **`4K` Prefill (`K=4`)** | **`4,627 tok/s`** |
+| **`62K` Prefill (`K=4`)** | **`2,616 tok/s`** (BF16 KV, `23.7s`) / **`2,630 tok/s`** (FP8 KV, `23.6s`) |
+| **`62K` Decode (`--kv-dtype fp8 --self-spec --draft-k 2`)** | **`30.3 tok/s`** |
 
 ### AMD ROCm (Strix Halo `gfx1151` / Instinct)
 
-Build with `make -j ROCM=1 ROCM_ARCH=gfx1151` (Strix Halo) or `make -j ROCM=1 ROCM_ARCH=gfx950` (Instinct MI350X). Note: `--self-spec` is currently active on Metal and CUDA; on ROCm the backend runs undrafted decode (passing `--self-spec --draft-k 2` is accepted safely as a no-op):
+Build with `make -j ROCM=1 ROCM_ARCH=gfx1151` (Strix Halo) or `make -j ROCM=1 ROCM_ARCH=gfx950` (Instinct MI350X). The ROCm backend has **full feature parity** with Metal 4.0 and CUDA: `hipblasGemmEx` + vectorized `NVFP4`/`MXFP8` prefill, HIP graphs, 32 prefix-cache boundary snapshots, lossless `--self-spec`, Shared-KV Split-K attention, and `--kv-dtype fp8`:
 
 ```bash
 ./warpgrid --model ./Dory2.0-4B --serve --port 8888 \
@@ -892,6 +899,16 @@ Build with `make -j ROCM=1 ROCM_ARCH=gfx1151` (Strix Halo) or `make -j ROCM=1 RO
   --self-spec --draft-k 2 \
   --default-temp 1.0 --default-top-p 0.95
 ```
+
+- **Opt-in FP8 KV (`--kv-dtype fp8`):** Cuts KV VRAM by **`-48.4%`** at `4 × 262K` (`last_loop` KV).
+
+| Metric (`Dory2.0-4B-NVFP4`, AMD Strix Halo `gfx1151`, `chunk=2048`) | Measured |
+|---|---|
+| **`1K` Prefill (`K=4` / `K=1`)** | **`507 tok/s`** (`K=4`) / **`1,168 tok/s`** (`K=1`) |
+| **`4K` Prefill (`K=4` / `K=1`)** | **`659 tok/s`** (`K=4`) / **`1,551 tok/s`** (`K=1`) |
+| **Short Decode (`K=4 --self-spec --draft-k 2` / `K=1`)** | **`31.1 tok/s`** (`mean_a=2.78`, `31.0` with FP8 KV) / **`53.4 tok/s`** (`K=1`) |
+| **`16K` Context Decode & Prefill** | **`27.1 tok/s`** decode (`463 tok/s` prefill) |
+| **Multi-Turn Prefix Cache** | **`97.5%`** hit (**`11.7×`** TTFT speedup) |
 
 ---
 
