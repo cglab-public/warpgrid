@@ -3,6 +3,7 @@
 #include "http_server_common.hpp"
 #include "json_schema_grammar.hpp"
 #include "loop_guard.hpp"
+#include "pap_ace.hpp"
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
@@ -114,6 +115,7 @@ class OpenAIServer : public HttpServerBase {
     int default_dry_penalty_last_n_ = kDefaultDryPenaltyLastN;
     int default_thinking_budget_ = 0;
     int default_reserve_answer_tokens_ = 0;
+    PapAceConfig default_pap_ace_cfg_;
     bool verbose_ = false;
     bool gumbo_tree_ = false;
     bool loop_stop_ = true;
@@ -138,6 +140,7 @@ class OpenAIServer : public HttpServerBase {
         uint32_t seed = 42;
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
+        PapAceTracker pap_ace;
         DryRepetitionTracker dry_tracker;
         PenaltyTracker penalty_tracker;
         bool return_logprobs = false;
@@ -361,6 +364,155 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
             return attached_sid >= 0;
+        };
+
+        auto run_pap_ace_probe = [&](const std::shared_ptr<RequestState>& r) -> bool {
+            if (!r || r->slot_id < 0 || !r->prefill_done || r->grammar_active() || r->check_cancelled()) {
+                return false;
+            }
+            if constexpr (requires { model_.restore_boundary_snapshot_checked(r->slot_id, 0); }) {
+                if (r->pos < kKvBlockSize) return false;
+            }
+            const int room = std::min(r->max_tokens - r->generated - 1, model_.max_seq_len - r->pos - 2);
+            if (room <= 0) {
+                r->pap_ace.disable();
+                return false;
+            }
+            const int max_steps = std::min(r->pap_ace.cfg.max_probe_tokens, room);
+            const int probe_end_pos = r->pos + 1 + max_steps;
+            if (!ensure_blocks(r->slot_id, probe_end_pos)) {
+                return false;
+            }
+            int32_t snap_id = prefix_cache.alloc_snapshot();
+            if (snap_id < 0) return false;
+
+            model_.save_boundary_snapshot(r->slot_id, snap_id);
+
+            const int32_t orig_last_tok = r->last_tok;
+            const int32_t end_tok = r->pap_ace.thinking_end_id;
+            const int32_t pair[2] = {orig_last_tok, end_tok};
+            std::vector<float> logits;
+            model_.forward_logits(pair, 2, r->pos, logits, r->slot_id);
+
+            int probe_pos = r->pos + 2;
+            const bool apply_penalties = r->penalty_tracker.active();
+            PenaltyTracker probe_pen;
+            if (apply_penalties) {
+                probe_pen = r->penalty_tracker;
+                probe_pen.on_token(end_tok);
+            }
+            const float eff_softcap = model_.cfg.final_logit_softcapping;
+            PapAceProbeResult probe;
+            probe.tokens.reserve(static_cast<size_t>(max_steps));
+            probe.dists.reserve(static_cast<size_t>(max_steps));
+            std::vector<TokenLogprobEntry> probe_logprobs;
+            if (r->return_logprobs) probe_logprobs.reserve(static_cast<size_t>(max_steps));
+
+            for (int step = 0; step < max_steps; ++step) {
+                if (logits.empty()) break;
+                const int vocab_sz = static_cast<int>(logits.size());
+                if (eff_softcap > 0.0f) {
+                    apply_final_logit_softcap(logits.data(), vocab_sz, eff_softcap);
+                }
+                if (apply_penalties) {
+                    probe_pen.apply_logits(logits.data(), vocab_sz);
+                }
+                PapAceTokenDist dist = pap_ace_extract_top_k_dist(
+                    logits.data(), vocab_sz, r->pap_ace.cfg.top_k_dist);
+                if (dist.argmax_id < 0) break;
+                const int32_t tok = dist.argmax_id;
+                probe.tokens.push_back(tok);
+                probe.dists.push_back(dist);
+                if (r->return_logprobs) {
+                    probe_logprobs.push_back(compute_token_logprob(
+                        logits.data(), vocab_sz, tok, r->top_logprobs));
+                }
+                if (apply_penalties) {
+                    probe_pen.on_token(tok);
+                }
+                if (tok_.is_stop_token(tok)) {
+                    probe.hit_stop = true;
+                    break;
+                }
+                if (step + 1 < max_steps) {
+                    model_.forward_logits(&tok, 1, probe_pos, logits, r->slot_id);
+                    ++probe_pos;
+                }
+            }
+
+            const bool stop_now = r->pap_ace.evaluate_probe(probe);
+            if (verbose_) {
+                std::string probe_txt;
+                for (int32_t pt : probe.tokens) probe_txt += tok_.decode_token(pt, false);
+                if (probe_txt.size() > 160) probe_txt = probe_txt.substr(0, 160) + "...";
+                for (char& c : probe_txt) if (c == '\n' || c == '\r') c = ' ';
+                fprintf(stderr, "[warpgrid] pap_ace req#%llu probe=%d think=%d len=%zu stop=%d ce=%.4f trig=%d text=\"%s\"\n",
+                        static_cast<unsigned long long>(r->req_id), r->pap_ace.probes_run,
+                        r->pap_ace.thinking_tokens, probe.tokens.size(), probe.hit_stop ? 1 : 0,
+                        r->pap_ace.last_mean_ce, stop_now ? 1 : 0, probe_txt.c_str());
+            }
+            if (!stop_now) {
+                bool restore_ok = true;
+                if constexpr (requires { model_.restore_boundary_snapshot_checked(r->slot_id, snap_id); }) {
+                    restore_ok = model_.restore_boundary_snapshot_checked(r->slot_id, snap_id);
+                } else if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, snap_id)), bool>) {
+                    restore_ok = model_.restore_boundary_snapshot(r->slot_id, snap_id);
+                } else {
+                    model_.restore_boundary_snapshot(r->slot_id, snap_id);
+                }
+                prefix_cache.recycle_unused_snapshot(snap_id);
+                r->chain_draft_valid = false;
+                if (!restore_ok) {
+                    r->mark_done("PAP-ACE snapshot rollback failed", 500, "server_error", "internal_error");
+                    return true;
+                }
+                return false;
+            }
+
+            prefix_cache.recycle_unused_snapshot(snap_id);
+            r->chain_draft_valid = false;
+            slot_dspark_valid[r->slot_id] = false;
+
+            if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
+                const int64_t ltag = (r->num_loops > 0) ? (static_cast<int64_t>(r->num_loops) << 32) : 0;
+                slot_inplace_toks[r->slot_id].push_back(static_cast<int64_t>(orig_last_tok) ^ ltag);
+                slot_inplace_toks[r->slot_id].push_back(static_cast<int64_t>(end_tok) ^ ltag);
+                for (size_t j = 0; j + 1 < probe.tokens.size(); ++j) {
+                    slot_inplace_toks[r->slot_id].push_back(static_cast<int64_t>(probe.tokens[j]) ^ ltag);
+                }
+            }
+
+            r->think_tracker.on_token(end_tok);
+            r->pap_ace.on_token(end_tok);
+            r->dry_tracker.on_token(end_tok);
+            r->penalty_tracker.on_token(end_tok);
+            if (r->grammar) r->grammar->on_token(end_tok);
+            if (r->return_logprobs) {
+                TokenLogprobEntry end_lp{};
+                end_lp.token_id = end_tok;
+                end_lp.logprob = 0.0f;
+                r->push_logprob(std::move(end_lp));
+            }
+            r->push_token(end_tok);
+            r->generated += 1;
+
+            for (size_t j = 0; j < probe.tokens.size(); ++j) {
+                const int32_t tok = probe.tokens[j];
+                r->think_tracker.on_token(tok);
+                r->pap_ace.on_token(tok);
+                r->dry_tracker.on_token(tok);
+                r->penalty_tracker.on_token(tok);
+                if (r->grammar) r->grammar->on_token(tok);
+                if (r->return_logprobs && j < probe_logprobs.size()) {
+                    r->push_logprob(std::move(probe_logprobs[j]));
+                }
+                r->push_token(tok);
+                r->generated += 1;
+            }
+            r->last_tok = probe.tokens.back();
+            r->pos = probe_pos;
+            publish_slot(r, false);
+            return tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens;
         };
 
         // Rescue partial prefill progress on cancel: checkpoint the last completed
@@ -1133,6 +1285,7 @@ class OpenAIServer : public HttpServerBase {
                             r->prefill_done = true;
                             r->last_tok = first_tok;
                             r->think_tracker.on_token(first_tok);
+                            r->pap_ace.on_token(first_tok);
                             r->dry_tracker.on_token(first_tok);
                             r->penalty_tracker.on_token(first_tok);
                             r->generated = 1;
@@ -1284,6 +1437,7 @@ class OpenAIServer : public HttpServerBase {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
+                    r->pap_ace.on_token(first_tok);
                     r->dry_tracker.on_token(first_tok);
                     r->penalty_tracker.on_token(first_tok);
                     if (r->grammar) r->grammar->on_token(first_tok);
@@ -1306,6 +1460,18 @@ class OpenAIServer : public HttpServerBase {
             }
             long_prompt_waits = stop.waits_after_round(long_prompt_waits, std::any_of(active.begin(), active.end(), is_long_prompt));
 
+            if (active.empty()) continue;
+
+            for (size_t i = active.size(); i > 0; --i) {
+                auto& r = active[i - 1];
+                if (r->prefill_done && r->pap_ace.should_probe()) {
+                    if (run_pap_ace_probe(r)) {
+                        r->mark_done();
+                        release_slot(r->slot_id);
+                        active.erase(active.begin() + static_cast<ptrdiff_t>(i - 1));
+                    }
+                }
+            }
             if (active.empty()) continue;
 
             // Collect ready-to-decode slots
@@ -1429,6 +1595,7 @@ class OpenAIServer : public HttpServerBase {
                             bool done = false;
                             for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
                                 r->think_tracker.on_token(vr.accepted_tokens[j]);
+                                r->pap_ace.on_token(vr.accepted_tokens[j]);
                                 r->dry_tracker.on_token(vr.accepted_tokens[j]);
                                 r->penalty_tracker.on_token(vr.accepted_tokens[j]);
                                 if (r->grammar) r->grammar->on_token(vr.accepted_tokens[j]);
@@ -1439,6 +1606,7 @@ class OpenAIServer : public HttpServerBase {
                             if (!done && r->generated < r->max_tokens) {
                                 r->last_tok = vr.next_token;
                                 r->think_tracker.on_token(r->last_tok);
+                                r->pap_ace.on_token(r->last_tok);
                                 r->dry_tracker.on_token(r->last_tok);
                                 r->penalty_tracker.on_token(r->last_tok);
                                 if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -1549,6 +1717,7 @@ class OpenAIServer : public HttpServerBase {
                             bool done = false;
                             for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
                                 r->think_tracker.on_token(vr.accepted_tokens[j]);
+                                r->pap_ace.on_token(vr.accepted_tokens[j]);
                                 r->dry_tracker.on_token(vr.accepted_tokens[j]);
                                 r->penalty_tracker.on_token(vr.accepted_tokens[j]);
                                 if (r->grammar) r->grammar->on_token(vr.accepted_tokens[j]);
@@ -1559,6 +1728,7 @@ class OpenAIServer : public HttpServerBase {
                             if (!done && r->generated < r->max_tokens) {
                                 r->last_tok = vr.next_token;
                                 r->think_tracker.on_token(r->last_tok);
+                                r->pap_ace.on_token(r->last_tok);
                                 r->dry_tracker.on_token(r->last_tok);
                                 r->penalty_tracker.on_token(r->last_tok);
                                 if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -1815,6 +1985,7 @@ class OpenAIServer : public HttpServerBase {
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                     r->think_tracker.on_token(drafts[j]);
+                    r->pap_ace.on_token(drafts[j]);
                     r->dry_tracker.on_token(drafts[j]);
                     r->penalty_tracker.on_token(drafts[j]);
                     if (r->grammar) r->grammar->on_token(drafts[j]);
@@ -1825,6 +1996,7 @@ class OpenAIServer : public HttpServerBase {
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = next_tok;
                     r->think_tracker.on_token(r->last_tok);
+                    r->pap_ace.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
                     r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -2085,6 +2257,7 @@ class OpenAIServer : public HttpServerBase {
                                     bool done = false;
                                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                                         r->think_tracker.on_token(drafts[b][j]);
+                                        r->pap_ace.on_token(drafts[b][j]);
                                         r->dry_tracker.on_token(drafts[b][j]);
                                         r->penalty_tracker.on_token(drafts[b][j]);
                                         if (r->grammar) r->grammar->on_token(drafts[b][j]);
@@ -2095,6 +2268,7 @@ class OpenAIServer : public HttpServerBase {
                                     if (!done && r->generated < r->max_tokens) {
                                         r->last_tok = next_tok;
                                         r->think_tracker.on_token(r->last_tok);
+                                        r->pap_ace.on_token(r->last_tok);
                                         r->dry_tracker.on_token(r->last_tok);
                                         r->penalty_tracker.on_token(r->last_tok);
                                         if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -2417,6 +2591,7 @@ class OpenAIServer : public HttpServerBase {
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
+                            r->pap_ace.on_token(drafts[b][j]);
                             r->dry_tracker.on_token(drafts[b][j]);
                             r->penalty_tracker.on_token(drafts[b][j]);
                             if (r->grammar) r->grammar->on_token(drafts[b][j]);
@@ -2427,6 +2602,7 @@ class OpenAIServer : public HttpServerBase {
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = next_tok;
                             r->think_tracker.on_token(r->last_tok);
+                            r->pap_ace.on_token(r->last_tok);
                             r->dry_tracker.on_token(r->last_tok);
                             r->penalty_tracker.on_token(r->last_tok);
                             if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -2636,6 +2812,7 @@ class OpenAIServer : public HttpServerBase {
                     }
                     r->last_tok = h_out[b];
                     r->think_tracker.on_token(r->last_tok);
+                    r->pap_ace.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
                     r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
@@ -2905,6 +3082,10 @@ class OpenAIServer : public HttpServerBase {
         }
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
+            tok_.prompt_opens_thinking(st->prompt_ids));
+        st->pap_ace.configure(
+            parse_pap_ace_config(req, default_pap_ace_cfg_),
+            tok_.thinking_id, tok_.thinking_end_id,
             tok_.prompt_opens_thinking(st->prompt_ids));
         if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
             st->think_tracker.configure_muse(
@@ -3981,6 +4162,9 @@ class OpenAIServer : public HttpServerBase {
                 "increase --max-seq-len or set --reserve-answer-tokens."};
             loop_hdr += "X-WarpGrid-Truncated-In-Reasoning: true\r\n";
         }
+        if (st->pap_ace.probes_run > 0) {
+            loop_hdr += "X-WarpGrid-PapAce: " + st->pap_ace.format_header_value() + "\r\n";
+        }
 
         if (is_anthropic) {
             const std::string ant_stop_reason =
@@ -4378,6 +4562,10 @@ public:
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
         prefill_scout_.configure(cfg);
+    }
+
+    void set_pap_ace(const PapAceConfig& cfg) {
+        default_pap_ace_cfg_ = clamp_pap_ace_config(cfg);
     }
 
     void request_kv_trim() {

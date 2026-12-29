@@ -61,6 +61,7 @@ struct ExpertPoolTransportOptions {
 #include "lifecycle.hpp"
 #include "generic_model.hpp"
 #include "model_family.hpp"
+#include "pap_ace.hpp"
 #include "prefill_scout.hpp"
 #include "reap_profile.hpp"
 #include "server.hpp"
@@ -131,6 +132,7 @@ struct GenericRunOptions {
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
+    ink::PapAceConfig pap_ace_cfg;
     bool verbose = false, loop_stop = true, dashboard = false;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
     bool loop_nudge = false;
@@ -468,6 +470,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         scfg.loop_tool_threshold = o.loop_tool_threshold;
         scfg.default_top_k = o.default_top_k;
         scfg.default_reserve_answer_tokens = o.default_reserve_answer_tokens;
+        scfg.pap_ace_cfg = o.pap_ace_cfg;
         ink::run_openai_server<ink::OpenAIServer<ink::GenericTransformerModel>>(
             model, tok, scfg, [&](ink::OpenAIServer<ink::GenericTransformerModel>& server) {
                 if (model.pp_comm) {
@@ -1747,6 +1750,7 @@ int main(int argc, char** argv) {
     int default_dry_penalty_last_n = ink::kDefaultDryPenaltyLastN;
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
+    ink::PapAceConfig pap_ace_cfg;
     bool verbose = false;
     bool loop_stop = true;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -1928,6 +1932,10 @@ int main(int argc, char** argv) {
         else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
         else if (a == "--reserve-answer-tokens" && i + 1 < argc) default_reserve_answer_tokens = std::max(0, std::stoi(argv[++i]));
+        else if (a == "--pap-ace") pap_ace_cfg.enabled = true;
+        else if (a == "--pap-ace-interval" && i + 1 < argc) pap_ace_cfg.interval = std::stoi(argv[++i]);
+        else if (a == "--pap-ace-threshold" && i + 1 < argc) pap_ace_cfg.ce_threshold = std::stof(argv[++i]);
+        else if (a == "--pap-ace-max-probe-tokens" && i + 1 < argc) pap_ace_cfg.max_probe_tokens = std::stoi(argv[++i]);
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
         else if (a == "--loop-nudge") loop_nudge = true;
@@ -2774,6 +2782,7 @@ int main(int argc, char** argv) {
             scfg.default_top_k = default_top_k;
             scfg.default_reserve_answer_tokens = default_reserve_answer_tokens;
             scfg.scout_cfg = scout_cfg;
+            scfg.pap_ace_cfg = ink::clamp_pap_ace_config(pap_ace_cfg);
             return scfg;
         };
 #endif
@@ -2820,6 +2829,7 @@ int main(int argc, char** argv) {
             o.default_dry_penalty_last_n = default_dry_penalty_last_n;
             o.default_thinking_budget = default_thinking_budget;
             o.default_reserve_answer_tokens = default_reserve_answer_tokens;
+            o.pap_ace_cfg = ink::clamp_pap_ace_config(pap_ace_cfg);
             o.verbose = verbose;
             o.loop_stop = loop_stop;
             o.loop_action = loop_action;

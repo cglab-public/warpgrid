@@ -1,6 +1,7 @@
 #pragma once
 #include "http_server_common.hpp"
 #include "loop_guard.hpp"
+#include "pap_ace.hpp"
 #include "prefill_scout.hpp"
 #include "reap_profile.hpp"
 #include <algorithm>
@@ -141,6 +142,7 @@ struct ServerLaunchConfig {
     int default_reserve_answer_tokens = 256;
     int drain_timeout_ms = kDefaultDrainTimeoutMs;
     PrefillScoutConfig scout_cfg;
+    PapAceConfig pap_ace_cfg;
 
     void apply_sampling_defaults(
         bool temp_explicit, float model_temp,
@@ -172,6 +174,9 @@ inline void run_openai_server(
     server.set_model_display_name(resolve_dashboard_model_name(
         cfg.served_name, cfg.served_name_explicit, cfg.model_dir));
     server.set_prefill_scout(cfg.scout_cfg);
+    if constexpr (requires(ServerT& s, const PapAceConfig& c) { s.set_pap_ace(c); }) {
+        server.set_pap_ace(cfg.pap_ace_cfg);
+    }
     configure(server);
     if constexpr (std::is_base_of_v<HttpServerBase, ServerT>) {
         SignalShutdownGuard sig_guard(server);
