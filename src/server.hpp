@@ -906,7 +906,7 @@ class OpenAIServer : public HttpServerBase {
                             best_slot = chosen_slot;
                         }
                     }
-                    if (best_rem == std::numeric_limits<int>::max()) break;
+                    if (best_score == std::numeric_limits<int64_t>::max()) break;
 
                     auto req = pending_[best_idx];
                     const auto& req_cview = req->cache_keys;
