@@ -144,6 +144,7 @@ inline const std::unordered_map<std::string, ConfigKeyKind>& config_key_schema()
         {"prune-caches", ConfigKeyKind::Bool},
         {"head-screen", ConfigKeyKind::Bool},
         {"head-screen-offload", ConfigKeyKind::Bool},
+        {"gumbo-tree", ConfigKeyKind::Bool},
         {"low-mem", ConfigKeyKind::Bool},
         {"discover", ConfigKeyKind::Bool},
         {"pp-local-fallback", ConfigKeyKind::Bool},

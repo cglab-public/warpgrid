@@ -585,4 +585,58 @@ void launch_nemochonk_map_ids_i32(
     int count,
     cudaStream_t stream);
 
+void launch_nemochonk_quantize_bf16_to_q4_g64_certified(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* out_q4,
+    uint16_t* out_scales_f16,
+    float* out_err_l2,
+    int V,
+    int K,
+    cudaStream_t stream);
+
+void launch_nemochonk_head_screen_q4_g64_bf16(
+    const __nv_bfloat16* x,
+    const uint8_t* q4_w,
+    const uint16_t* scales_f16,
+    const float* err_l2,
+    float* d_yhat,
+    float* d_x_norm,
+    int32_t* d_lmax_ord,
+    int32_t* d_survivors,
+    int32_t* d_surv_count,
+    int32_t* d_nonfinite,
+    int V,
+    int K,
+    int max_survivors,
+    cudaStream_t stream);
+
+void launch_nemochonk_head_screen_q4_g64_f16(
+    const uint16_t* x_f16,
+    const uint8_t* q4_w,
+    const uint16_t* scales_f16,
+    const float* err_l2,
+    float* d_yhat,
+    float* d_x_norm,
+    int32_t* d_lmax_ord,
+    int32_t* d_survivors,
+    int32_t* d_surv_count,
+    int32_t* d_nonfinite,
+    int V,
+    int K,
+    int max_survivors,
+    cudaStream_t stream);
+
+void launch_nemochonk_head_screen_refine_bf16(
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* w_bf16,
+    const int32_t* d_survivors,
+    const int32_t* d_surv_count,
+    const int32_t* d_nonfinite,
+    float* d_surv_logits,
+    int32_t* d_argmax,
+    int32_t* d_need_fallback,
+    int K,
+    int max_survivors,
+    cudaStream_t stream);
+
 }

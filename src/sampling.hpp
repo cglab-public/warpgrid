@@ -541,6 +541,8 @@ struct DFlash2TreeResult {
     uint32_t ancestor_mask[kMaxDf2TreeNodes] = {};
     float node_score[kMaxDf2TreeNodes] = {};
     DraftTokenDist q_dist[kMaxDf2TreeNodes] = {};
+    uint64_t gumbo_seed = 0;
+    uint8_t use_gumbo = 0;
 };
 
 struct SpecTreeVerifyResult {
@@ -573,7 +575,167 @@ struct DFlash2SelectParams {
     uint32_t keyed_base_pos;
     int32_t use_keyed_coupling;
     float min_p = 0.0f;
+    int32_t use_gumbo = 0;
 };
+
+#ifdef __CUDACC__
+#define WARPGRID_GUMBO_HD __host__ __device__ __forceinline__
+#else
+#define WARPGRID_GUMBO_HD inline
+#endif
+
+WARPGRID_GUMBO_HD uint64_t gumbo_splitmix64(uint64_t x) {
+    uint64_t z = x + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+WARPGRID_GUMBO_HD uint64_t gumbo_node_seed(uint64_t round_seed, int32_t node_idx) {
+    const uint64_t mixed = round_seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(node_idx) + 1u) * 0xD6E8FEB86659FD93ULL);
+    return gumbo_splitmix64(mixed);
+}
+
+WARPGRID_GUMBO_HD double gumbo_gumbel_noise(uint64_t node_seed, int32_t token_id) {
+    const uint64_t h = node_seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(token_id)) * 0x9E3779B97F4A7C15ULL);
+    const uint64_t r = gumbo_splitmix64(h);
+    const double u = (static_cast<double>(r >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -log(-log(u));
+}
+
+inline bool gumbo_tree_enabled(bool cli_flag = false) {
+    if (const char* env = std::getenv("WARPGRID_GUMBO_TREE")) {
+        if (env[0] == '0' && env[1] == '\0') return false;
+        if (env[0] == '1' && env[1] == '\0') return true;
+    }
+    return cli_flag;
+}
+
+inline int gumbo_select_children_from_topk(
+    const float* top_vals,
+    const int32_t* top_ids,
+    int top_k_in,
+    int want_n,
+    float inv_temp,
+    float top_p,
+    int32_t top_k,
+    float min_p,
+    float softcap,
+    uint64_t node_seed,
+    int32_t* out_toks,
+    float* out_scores,
+    DraftTokenDist* out_q) {
+    if (!top_vals || !top_ids || top_k_in <= 0 || want_n <= 0 || !out_toks) return 0;
+    const int cap = std::min(top_k_in, 64);
+    float scs[64];
+    int32_t cids[64];
+    const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    for (int i = 0; i < cap; ++i) {
+        const float raw = top_vals[i];
+        scs[i] = (softcap > 0.0f) ? (std::tanh(raw * inv_cap) * softcap) : raw;
+        cids[i] = top_ids[i];
+    }
+    for (int i = 1; i < cap; ++i) {
+        const float kv = scs[i];
+        const int32_t ki = cids[i];
+        int j = i - 1;
+        while (j >= 0 && (scs[j] < kv || (scs[j] == kv && cids[j] > ki))) {
+            scs[j + 1] = scs[j];
+            cids[j + 1] = cids[j];
+            --j;
+        }
+        scs[j + 1] = kv;
+        cids[j + 1] = ki;
+    }
+    int uniq = 0;
+    for (int i = 0; i < cap; ++i) {
+        bool dup = false;
+        for (int j = 0; j < uniq; ++j) {
+            if (cids[j] == cids[i]) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            scs[uniq] = scs[i];
+            cids[uniq] = cids[i];
+            ++uniq;
+        }
+    }
+    if (uniq <= 0) return 0;
+
+    const float scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+    const float max_v = scs[0];
+    int keep = std::min(uniq, 16);
+    if (inv_temp > 0.0f && top_k > 0 && top_k < keep) keep = top_k;
+    double probs[16];
+    double sum_w = 0.0;
+    for (int i = 0; i < keep; ++i) {
+        probs[i] = std::exp(static_cast<double>(scs[i] - max_v) * static_cast<double>(scale));
+        sum_w += probs[i];
+    }
+    if (inv_temp > 0.0f && min_p > 0.0f && keep > 1) {
+        const double thresh = static_cast<double>(std::min(1.0f, min_p)) * probs[0];
+        int cut = 1;
+        for (int i = 1; i < keep; ++i) {
+            if (probs[i] >= thresh) cut = i + 1;
+            else break;
+        }
+        keep = cut;
+        sum_w = 0.0;
+        for (int i = 0; i < keep; ++i) sum_w += probs[i];
+    }
+    if (inv_temp > 0.0f && top_p > 0.0f && top_p < 1.0f && sum_w > 0.0) {
+        double cum = 0.0;
+        int cut = keep;
+        for (int i = 0; i < keep; ++i) {
+            cum += probs[i] / sum_w;
+            if (cum >= static_cast<double>(top_p)) {
+                cut = i + 1;
+                break;
+            }
+        }
+        keep = cut;
+        sum_w = 0.0;
+        for (int i = 0; i < keep; ++i) sum_w += probs[i];
+    }
+    const double inv_sum = (sum_w > 0.0) ? (1.0 / sum_w) : 1.0;
+    if (out_q) {
+        out_q->count = keep;
+        out_q->pre_conf = static_cast<float>(probs[0] * inv_sum);
+        for (int i = 0; i < keep; ++i) {
+            out_q->probs[i] = static_cast<float>(probs[i] * inv_sum);
+            out_q->ids[i] = cids[i];
+        }
+    }
+
+    double gscores[16];
+    int32_t gids[16];
+    for (int i = 0; i < keep; ++i) {
+        const double p = probs[i] * inv_sum;
+        const double lp = (p > 0.0) ? std::log(p) : -1e30;
+        gscores[i] = (inv_temp > 0.0f) ? (lp + gumbo_gumbel_noise(node_seed, cids[i])) : lp;
+        gids[i] = cids[i];
+    }
+    for (int i = 1; i < keep; ++i) {
+        const double kv = gscores[i];
+        const int32_t ki = gids[i];
+        int j = i - 1;
+        while (j >= 0 && (gscores[j] < kv || (gscores[j] == kv && gids[j] > ki))) {
+            gscores[j + 1] = gscores[j];
+            gids[j + 1] = gids[j];
+            --j;
+        }
+        gscores[j + 1] = kv;
+        gids[j + 1] = ki;
+    }
+    const int out_n = std::min(want_n, keep);
+    for (int i = 0; i < out_n; ++i) {
+        out_toks[i] = gids[i];
+        if (out_scores) out_scores[i] = static_cast<float>(gscores[i]);
+    }
+    return out_n;
+}
 
 inline uint64_t mtp_splitmix64(uint64_t& x) {
     uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
@@ -1801,6 +1963,82 @@ inline SpecTreeVerifyResult speculative_verify_tree_sampled(
 
         res.next_token = p_res.empty() ? sample_from_distribution(p, rng) : sample_from_distribution(p_res, rng);
         return res;
+    }
+}
+
+inline SpecTreeVerifyResult speculative_verify_tree_gumbo(
+    const DFlash2TreeResult& tree,
+    const float* target_logits,
+    int vocab_size,
+    float temp,
+    float top_p,
+    uint64_t gumbo_seed,
+    std::mt19937& rng,
+    float softcap = 0.0f,
+    const ThinkingBudgetTracker* think_tracker = nullptr,
+    int top_k = 0,
+    float min_p = 0.0f,
+    const DryRepetitionTracker* dry_tracker = nullptr) {
+    SpecTreeVerifyResult res{};
+    if (tree.num_nodes <= 0 || !target_logits || vocab_size <= 0) return res;
+    const int n = std::min(tree.num_nodes, kMaxDf2TreeNodes);
+    ThinkingBudgetTracker local_think = think_tracker ? *think_tracker : ThinkingBudgetTracker{};
+    const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
+    const bool use_dry = (dry_tracker != nullptr && dry_tracker->enabled());
+    std::vector<std::pair<int32_t, float>> dry_pens;
+
+    int cur = 0;
+    res.path_nodes[0] = 0;
+    while (true) {
+        const float bval = use_think_bias ? local_think.end_message_bias() : 0.0f;
+        const int32_t btok = (bval > 0.0f) ? local_think.end_message_id : -1;
+        const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+        if (use_dry) {
+            dry_tracker->compute_penalties(res.accepted_tokens, res.accepted, dry_pens, false);
+            if (!dry_pens.empty()) dp = &dry_pens;
+        }
+        auto p = build_filtered_distribution(
+            target_logits + static_cast<size_t>(cur) * static_cast<size_t>(vocab_size),
+            vocab_size, temp, top_p, softcap, btok, bval, top_k, min_p, dp);
+
+        int32_t target_tok = 0;
+        if (temp <= 0.0f) {
+            target_tok = p.empty() ? 0 : p[0].second;
+        } else if (p.empty()) {
+            target_tok = sample_from_distribution(p, rng);
+        } else {
+            const uint64_t nseed = gumbo_node_seed(gumbo_seed, cur);
+            double best_score = -1e300;
+            int32_t best_id = p[0].second;
+            bool have_best = false;
+            for (const auto& kv : p) {
+                if (!(kv.first > 0.0)) continue;
+                const double s = std::log(kv.first) + gumbo_gumbel_noise(nseed, kv.second);
+                if (!have_best || s > best_score || (s == best_score && kv.second < best_id)) {
+                    best_score = s;
+                    best_id = kv.second;
+                    have_best = true;
+                }
+            }
+            target_tok = best_id;
+        }
+
+        int matched = -1;
+        for (int c = cur + 1; c < n; ++c) {
+            if (tree.parent[c] == cur && tree.token_id[c] == target_tok) {
+                matched = c;
+                break;
+            }
+        }
+        if (matched < 0) {
+            res.next_token = target_tok;
+            return res;
+        }
+        res.accepted_tokens[res.accepted] = target_tok;
+        ++res.accepted;
+        res.path_nodes[res.accepted] = matched;
+        if (use_think_bias) local_think.on_token(target_tok);
+        cur = matched;
     }
 }
 

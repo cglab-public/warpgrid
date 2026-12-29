@@ -1,6 +1,7 @@
 #pragma once
 #include "ds_tp_comm.hpp"
 #include "elastic_decode.hpp"
+#include "certified_lm_head.hpp"
 #include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
@@ -505,6 +506,28 @@ public:
     float* d_reap_expert_out = nullptr;
     float* d_reap_ones = nullptr;
 
+    bool head_screen = false;
+    int head_screen_bits = 0;
+    struct NemoChonkHeadScreenState {
+        static constexpr int kMaxSurvivors = 512;
+        bool active = false;
+        bool is_exl3 = false;
+        uint8_t* d_q4 = nullptr;
+        uint16_t* d_scales_f16 = nullptr;
+        float* d_err_l2 = nullptr;
+        float* d_yhat = nullptr;
+        float* d_x_norm = nullptr;
+        int32_t* d_lmax_ord = nullptr;
+        int32_t* d_survivors = nullptr;
+        int32_t* d_surv_count = nullptr;
+        int32_t* d_nonfinite = nullptr;
+        float* d_surv_logits = nullptr;
+        int32_t* d_need_fallback = nullptr;
+        int32_t* h_meta_pinned = nullptr;
+        HeadScreenStats stats{};
+    } head_screen_state;
+    bool last_forward_used_head_screen = false;
+
     int max_chunk = 512;
 
     NemoChonkModel() = default;
@@ -756,6 +779,8 @@ private:
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
     void linear_bf16_to_f32_on(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K, cudaStream_t st, cublasHandle_t cb);
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y);
+    void run_lm_head_screen_greedy_gpu(const __nv_bfloat16* x);
+    int32_t finish_lm_head_screen_greedy_sync(const __nv_bfloat16* x);
     void mtp_draft_lm_head_proj(int T, const __nv_bfloat16* x, float* y);
     void run_mtp_draft_argmax(const __nv_bfloat16* x, int32_t* d_out_tok);
     void run_eagle3_fuse_in_place(int T, __nv_bfloat16* d_h, const __nv_bfloat16* taps_base = nullptr);

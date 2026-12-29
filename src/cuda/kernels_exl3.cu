@@ -10986,5 +10986,333 @@ int set_exl3_moe_fp8_override(int mode) {
     return g_exl3_moe_fp8_override.exchange(mode, std::memory_order_acq_rel);
 }
 
+namespace {
+
+template <int BITS>
+__global__ void k_exl3_dequant_fwht_svh_to_q4_g64_certified(
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh,
+    uint8_t* __restrict__ out_q4,
+    uint16_t* __restrict__ out_scales_f16,
+    float* __restrict__ out_err_l2,
+    uint32_t N, uint32_t K, bool n_major) {
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tiles_n = N >> 4;
+    const uint32_t tiles_k = K >> 4;
+    const uint32_t G = K >> 6;
+    const uint32_t tn = n_blk * 8u + warp;
+
+    constexpr size_t tile_words = static_cast<size_t>(BITS) * 4u;
+    __shared__ uint32_t smem_b[8][BITS * 4];
+    __shared__ uint32_t smem_f16[16][64];
+    __shared__ float smem_w[128][64];
+
+    const uint32_t n0 = n_blk * 128u + lane * 4u;
+    const float4 sv = load_h4_as_f4(svh + n0);
+
+    double err2_sum = 0.0;
+    double w2_sum = 0.0;
+    bool row_nonfinite = false;
+
+    for (uint32_t g = 0u; g < G; ++g) {
+        for (uint32_t sub = 0u; sub < 4u; ++sub) {
+            const uint32_t tk = g * 4u + sub;
+            uint32_t* my_b = smem_b[warp];
+            const size_t tidx = n_major
+                ? ((((static_cast<size_t>(tn >> 3) * tiles_k + tk) * 8u) + (tn & 7u)))
+                : (static_cast<size_t>(tk) * tiles_n + tn);
+            const uint32_t* tptr = trellis + tidx * tile_words;
+            if (lane < static_cast<uint32_t>(BITS)) {
+                reinterpret_cast<int4*>(my_b)[lane] = reinterpret_cast<const int4*>(tptr)[lane];
+            }
+            __syncwarp();
+
+            const int t_off0 = static_cast<int>(lane * 8u);
+            uint32_t b00, b01, b10, b11;
+            dq4_mul1_h2_smem_shfr<BITS>(my_b, t_off0, b00, b01);
+            dq4_mul1_h2_smem_shfr<BITS>(my_b, t_off0 + 4, b10, b11);
+
+            const uint32_t r0 = (lane & 3u) << 1;
+            const uint32_t c0 = lane >> 2;
+            const uint32_t odd = c0 & 1u;
+            const uint32_t col_pair = c0 >> 1;
+            auto pair_pack = [&](uint32_t v) -> uint32_t {
+                uint32_t peer = __shfl_xor_sync(0xffffffffu, v, 4);
+                return odd ? __byte_perm(peer, v, 0x7632u) : __byte_perm(v, peer, 0x5410u);
+            };
+            const uint32_t w_col = warp * 8u;
+            smem_f16[r0 + odd][w_col + col_pair] = pair_pack(b00);
+            smem_f16[r0 + 8u + odd][w_col + col_pair] = pair_pack(b01);
+            smem_f16[r0 + odd][w_col + col_pair + 4u] = pair_pack(b10);
+            smem_f16[r0 + 8u + odd][w_col + col_pair + 4u] = pair_pack(b11);
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t ri = 0u; ri < 2u; ++ri) {
+                const uint32_t r = warp * 2u + ri;
+                const uint2 u = *reinterpret_cast<const uint2*>(&smem_f16[r][lane * 2u]);
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+                float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+                warp_fwht128_f4(v0, v1, v2, v3, static_cast<int>(lane));
+                v0 *= sv.x; v1 *= sv.y; v2 *= sv.z; v3 *= sv.w;
+                const uint32_t nl = lane * 4u;
+                const uint32_t col = sub * 16u + r;
+                smem_w[nl + 0u][col] = v0;
+                smem_w[nl + 1u][col] = v1;
+                smem_w[nl + 2u][col] = v2;
+                smem_w[nl + 3u][col] = v3;
+            }
+            __syncthreads();
+        }
+
+        if (threadIdx.x < 128u) {
+            const uint32_t r_loc = threadIdx.x;
+            const uint32_t row = n_blk * 128u + r_loc;
+            float amax = 0.0f;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                const float v = smem_w[r_loc][j];
+                if (!isfinite(v)) {
+                    row_nonfinite = true;
+                } else {
+                    amax = fmaxf(amax, fabsf(v));
+                }
+            }
+            const __half sc_h = __float2half_rn(amax > 0.0f ? (amax / 7.0f) : 0.0f);
+            const float sc = __half2float(sc_h);
+            const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            out_scales_f16[static_cast<size_t>(row) * G + g] = __half_as_ushort(sc_h);
+            uint8_t* dst = out_q4 + (static_cast<size_t>(row) * G + g) * 32u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const float v0 = smem_w[r_loc][j * 2u + 0u];
+                const float v1 = smem_w[r_loc][j * 2u + 1u];
+                const int q0 = max(-7, min(7, __float2int_rn(v0 * inv_sc)));
+                const int q1 = max(-7, min(7, __float2int_rn(v1 * inv_sc)));
+                dst[j] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+                const double d0 = static_cast<double>(v0) - static_cast<double>(q0) * static_cast<double>(sc);
+                const double d1 = static_cast<double>(v1) - static_cast<double>(q1) * static_cast<double>(sc);
+                err2_sum += d0 * d0 + d1 * d1;
+                w2_sum += static_cast<double>(v0) * static_cast<double>(v0)
+                        + static_cast<double>(v1) * static_cast<double>(v1);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x < 128u) {
+        const uint32_t row = n_blk * 128u + threadIdx.x;
+        if (row_nonfinite) {
+            out_err_l2[row] = INFINITY;
+        } else {
+            constexpr double kU = 5.9604644775390625e-8;
+            const double nu = static_cast<double>(K) * kU;
+            const double gamma_k = (nu < 0.5) ? (nu / (1.0 - nu)) : 1.0;
+            const double e_cert = (1.0 + 1e-5) * sqrt(err2_sum) + 4.0 * gamma_k * sqrt(w2_sum);
+            out_err_l2[row] = isfinite(e_cert) ? static_cast<float>(e_cert) : INFINITY;
+        }
+    }
+}
+
+template <int BITS>
+__global__ void k_exl3_refine_rows_from_xh_f16(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh,
+    const int32_t* __restrict__ d_survivors,
+    const int32_t* __restrict__ d_surv_count,
+    const int32_t* __restrict__ d_nonfinite,
+    float* __restrict__ d_surv_logits,
+    int32_t* __restrict__ d_argmax,
+    int32_t* __restrict__ d_need_fallback,
+    uint32_t N, uint32_t K, int max_survivors, bool n_major) {
+    const int sc = *d_surv_count;
+    const int nf = *d_nonfinite;
+    const int bi = static_cast<int>(blockIdx.x);
+    if (nf != 0 || sc <= 0 || sc > max_survivors) {
+        if (bi == 0 && threadIdx.x == 0) *d_need_fallback = 1;
+        return;
+    }
+    if (sc == 1) {
+        if (bi == 0 && threadIdx.x == 0) {
+            *d_need_fallback = 0;
+            *d_argmax = d_survivors[0];
+        }
+        return;
+    }
+    if (bi == 0 && threadIdx.x == 0) *d_need_fallback = 0;
+    if (bi >= sc) return;
+
+    const int32_t row = d_survivors[bi];
+    if (row < 0 || static_cast<uint32_t>(row) >= N) {
+        if (threadIdx.x == 0) d_surv_logits[bi] = -INFINITY;
+        return;
+    }
+    const uint32_t n_blk = static_cast<uint32_t>(row) >> 7;
+    const uint32_t r_in_blk = static_cast<uint32_t>(row) & 127u;
+    const uint32_t target_lane = r_in_blk >> 2;
+    const uint32_t target_comp = r_in_blk & 3u;
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t tiles_n = N >> 4;
+    const uint32_t tiles_k = K >> 4;
+    const uint32_t tn = n_blk * 8u + warp;
+
+    constexpr size_t tile_words = static_cast<size_t>(BITS) * 4u;
+    __shared__ uint32_t smem_b[8][BITS * 4];
+    __shared__ uint32_t smem_f16[16][64];
+    __shared__ float smem_x[16];
+    __shared__ float smem_part[8];
+
+    const uint32_t n0 = n_blk * 128u + lane * 4u;
+    const float4 sv = load_h4_as_f4(svh + n0);
+    float acc = 0.0f;
+
+    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+        if (threadIdx.x < 16u) {
+            smem_x[threadIdx.x] = __half2float(__ushort_as_half(xh_f16[tk * 16u + threadIdx.x]));
+        }
+        uint32_t* my_b = smem_b[warp];
+        const size_t tidx = n_major
+            ? ((((static_cast<size_t>(tn >> 3) * tiles_k + tk) * 8u) + (tn & 7u)))
+            : (static_cast<size_t>(tk) * tiles_n + tn);
+        const uint32_t* tptr = trellis + tidx * tile_words;
+        if (lane < static_cast<uint32_t>(BITS)) {
+            reinterpret_cast<int4*>(my_b)[lane] = reinterpret_cast<const int4*>(tptr)[lane];
+        }
+        __syncwarp();
+
+        const int t_off0 = static_cast<int>(lane * 8u);
+        uint32_t b00, b01, b10, b11;
+        dq4_mul1_h2_smem_shfr<BITS>(my_b, t_off0, b00, b01);
+        dq4_mul1_h2_smem_shfr<BITS>(my_b, t_off0 + 4, b10, b11);
+
+        const uint32_t r0 = (lane & 3u) << 1;
+        const uint32_t c0 = lane >> 2;
+        const uint32_t odd = c0 & 1u;
+        const uint32_t col_pair = c0 >> 1;
+        auto pair_pack = [&](uint32_t v) -> uint32_t {
+            uint32_t peer = __shfl_xor_sync(0xffffffffu, v, 4);
+            return odd ? __byte_perm(peer, v, 0x7632u) : __byte_perm(v, peer, 0x5410u);
+        };
+        const uint32_t w_col = warp * 8u;
+        smem_f16[r0 + odd][w_col + col_pair] = pair_pack(b00);
+        smem_f16[r0 + 8u + odd][w_col + col_pair] = pair_pack(b01);
+        smem_f16[r0 + odd][w_col + col_pair + 4u] = pair_pack(b10);
+        smem_f16[r0 + 8u + odd][w_col + col_pair + 4u] = pair_pack(b11);
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ri = 0u; ri < 2u; ++ri) {
+            const uint32_t r = warp * 2u + ri;
+            const uint2 u = *reinterpret_cast<const uint2*>(&smem_f16[r][lane * 2u]);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+            float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+            warp_fwht128_f4(v0, v1, v2, v3, static_cast<int>(lane));
+            if (lane == target_lane) {
+                float wval = 0.0f;
+                if (target_comp == 0u) wval = v0 * sv.x;
+                else if (target_comp == 1u) wval = v1 * sv.y;
+                else if (target_comp == 2u) wval = v2 * sv.z;
+                else wval = v3 * sv.w;
+                acc = fmaf(wval, smem_x[r], acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == target_lane) {
+        smem_part[warp] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += smem_part[w];
+        d_surv_logits[bi] = total;
+    }
+}
+
+__global__ void k_exl3_pick_surv_argmax(
+    const int32_t* __restrict__ d_survivors,
+    const float* __restrict__ d_surv_logits,
+    const int32_t* __restrict__ d_surv_count,
+    int32_t* __restrict__ d_need_fallback,
+    int32_t* __restrict__ d_argmax) {
+    if (threadIdx.x != 0) return;
+    if (*d_need_fallback != 0) return;
+    const int sc = *d_surv_count;
+    if (sc <= 1) return;
+    float best_v = d_surv_logits[0];
+    float second_v = -3.402823466e+38f;
+    int32_t best_id = d_survivors[0];
+    for (int i = 1; i < sc; ++i) {
+        const float v = d_surv_logits[i];
+        const int32_t id = d_survivors[i];
+        if (v > best_v || (v == best_v && id < best_id)) {
+            second_v = best_v;
+            best_v = v;
+            best_id = id;
+        } else if (v > second_v) {
+            second_v = v;
+        }
+    }
+    const float margin = best_v - second_v;
+    const float eps_tie = 1e-4f * fmaxf(1.0f, fabsf(best_v));
+    if (!isfinite(best_v) || !isfinite(second_v) || margin <= eps_tie) {
+        *d_need_fallback = 1;
+        return;
+    }
+    *d_argmax = best_id;
+}
+
+}
+
+void launch_exl3_dequant_fwht_svh_to_q4_g64_certified(
+    const uint8_t* trellis, const uint16_t* svh_f16, uint32_t bits, bool n_major,
+    uint8_t* out_q4, uint16_t* out_scales_f16, float* out_err_l2,
+    uint32_t N, uint32_t K, cudaStream_t stream) {
+    if (N == 0u || K == 0u) return;
+    if ((N & 127u) != 0u || (K & 127u) != 0u) {
+        throw std::runtime_error("launch_exl3_dequant_fwht_svh_to_q4_g64_certified requires N and K divisible by 128");
+    }
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    const dim3 grid(N >> 7, 1u, 1u);
+    switch (bits) {
+        case 2: k_exl3_dequant_fwht_svh_to_q4_g64_certified<2><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 3: k_exl3_dequant_fwht_svh_to_q4_g64_certified<3><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 4: k_exl3_dequant_fwht_svh_to_q4_g64_certified<4><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 5: k_exl3_dequant_fwht_svh_to_q4_g64_certified<5><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 6: k_exl3_dequant_fwht_svh_to_q4_g64_certified<6><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 7: k_exl3_dequant_fwht_svh_to_q4_g64_certified<7><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        case 8: k_exl3_dequant_fwht_svh_to_q4_g64_certified<8><<<grid, 256, 0, stream>>>(tp, svh_f16, out_q4, out_scales_f16, out_err_l2, N, K, n_major); break;
+        default: throw std::runtime_error("Unsupported EXL3 bitrate in launch_exl3_dequant_fwht_svh_to_q4_g64_certified: " + std::to_string(bits));
+    }
+}
+
+void launch_exl3_refine_rows_from_xh_f16(
+    const uint16_t* xh_f16, const uint8_t* trellis, const uint16_t* svh_f16,
+    uint32_t bits, bool n_major,
+    const int32_t* d_survivors, const int32_t* d_surv_count, const int32_t* d_nonfinite,
+    float* d_surv_logits, int32_t* d_argmax, int32_t* d_need_fallback,
+    uint32_t N, uint32_t K, int max_survivors, cudaStream_t stream) {
+    if (N == 0u || K == 0u || max_survivors <= 0) return;
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+    switch (bits) {
+        case 2: k_exl3_refine_rows_from_xh_f16<2><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 3: k_exl3_refine_rows_from_xh_f16<3><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 4: k_exl3_refine_rows_from_xh_f16<4><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 5: k_exl3_refine_rows_from_xh_f16<5><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 6: k_exl3_refine_rows_from_xh_f16<6><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 7: k_exl3_refine_rows_from_xh_f16<7><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        case 8: k_exl3_refine_rows_from_xh_f16<8><<<max_survivors, 256, 0, stream>>>(xh_f16, tp, svh_f16, d_survivors, d_surv_count, d_nonfinite, d_surv_logits, d_argmax, d_need_fallback, N, K, max_survivors, n_major); break;
+        default: throw std::runtime_error("Unsupported EXL3 bitrate in launch_exl3_refine_rows_from_xh_f16: " + std::to_string(bits));
+    }
+    k_exl3_pick_surv_argmax<<<1, 1, 0, stream>>>(d_survivors, d_surv_logits, d_surv_count, d_need_fallback, d_argmax);
+}
+
 }
 }

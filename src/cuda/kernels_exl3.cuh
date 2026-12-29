@@ -267,5 +267,17 @@ void prewarm_exl3_fp8_grouped_weight(const uint8_t* trellis, const uint16_t* svh
                                      uint32_t groups, uint32_t N, uint32_t K, uint32_t bits,
                                      uint32_t group_stride_bytes, cudaStream_t stream);
 
+void launch_exl3_dequant_fwht_svh_to_q4_g64_certified(
+    const uint8_t* trellis, const uint16_t* svh_f16, uint32_t bits, bool n_major,
+    uint8_t* out_q4, uint16_t* out_scales_f16, float* out_err_l2,
+    uint32_t N, uint32_t K, cudaStream_t stream);
+
+void launch_exl3_refine_rows_from_xh_f16(
+    const uint16_t* xh_f16, const uint8_t* trellis, const uint16_t* svh_f16,
+    uint32_t bits, bool n_major,
+    const int32_t* d_survivors, const int32_t* d_surv_count, const int32_t* d_nonfinite,
+    float* d_surv_logits, int32_t* d_argmax, int32_t* d_need_fallback,
+    uint32_t N, uint32_t K, int max_survivors, cudaStream_t stream);
+
 }
 }

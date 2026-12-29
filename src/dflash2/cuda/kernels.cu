@@ -1322,6 +1322,8 @@ __global__ void select_tree_kernel(
         out_tree->node_score[0] = 1.0f;
         out_tree->q_dist[0].count = 0;
         out_tree->q_dist[0].pre_conf = 1.0f;
+        out_tree->use_gumbo = (sel_params && sel_params->use_gumbo != 0 && inv_temp > 0.0f) ? 1u : 0u;
+        out_tree->gumbo_seed = sel_params ? sel_params->keyed_seed : 0ULL;
         for (int i = 0; i < kMaxDf2TreeNodes; ++i) sibling_popped[i] = 0;
         pq_len = 0;
         cur_num_nodes = 1;
@@ -1469,6 +1471,45 @@ __global__ void select_tree_kernel(
                     tc.cum_p = expand_cum_p * probs[c];
                     tc.priority = tc.cum_p;
                     tc.tok = cids[c];
+                    tc.parent = expand_node;
+                    tc.depth = pos + 1;
+                    tc.rank_in_parent = c;
+                    tc.used = 0;
+                    pq[pq_len++] = tc;
+                }
+            } else if (sel_params && sel_params->use_gumbo != 0) {
+                const uint64_t nseed = ink::gumbo_node_seed(sel_params->keyed_seed, expand_node);
+                double gsc[16];
+                int gidx[16];
+                for (int k = 0; k < keep; ++k) {
+                    const double lp = (probs[k] > 0.0f) ? log(static_cast<double>(probs[k])) : -1e30;
+                    gsc[k] = lp + ink::gumbo_gumbel_noise(nseed, cids[k]);
+                    gidx[k] = k;
+                }
+                for (int i = 1; i < keep; ++i) {
+                    const double kv = gsc[i];
+                    const int ki = gidx[i];
+                    int j = i - 1;
+                    while (j >= 0 && (gsc[j] < kv || (gsc[j] == kv && cids[gidx[j]] > cids[ki]))) {
+                        gsc[j + 1] = gsc[j];
+                        gidx[j + 1] = gidx[j];
+                        --j;
+                    }
+                    gsc[j + 1] = kv;
+                    gidx[j + 1] = ki;
+                }
+                const double top_g = gsc[0];
+                double gsum = 0.0;
+                for (int k = 0; k < keep; ++k) gsum += exp(gsc[k] - top_g);
+                const double inv_gsum = (gsum > 0.0) ? (1.0 / gsum) : 1.0;
+                for (int c = 0; c < m && pq_len < 64; ++c) {
+                    const int pick = gidx[c];
+                    const float slot_p = static_cast<float>(exp(gsc[c] - top_g) * inv_gsum);
+                    TreeCand tc{};
+                    tc.prob = slot_p;
+                    tc.cum_p = expand_cum_p * slot_p;
+                    tc.priority = tc.cum_p;
+                    tc.tok = cids[pick];
                     tc.parent = expand_node;
                     tc.depth = pos + 1;
                     tc.rank_in_parent = c;

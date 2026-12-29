@@ -19024,6 +19024,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_jinja_template.inc"
 #include "test_nemochonk_pca_and_dsa.inc"
 #include "test_nemochonk_adaptive_draft_k.inc"
+#include "test_gumbo_spec.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48148,6 +48149,11 @@ int main(int argc, char** argv) {
     run_test("nemochonk_adaptive_draft_k_governor", test_nemochonk_adaptive_draft_k_governor);
     run_test("nemochonk_adaptive_draft_k_env_escape_hatch", test_nemochonk_adaptive_draft_k_env_escape_hatch);
     run_test("nemochonk_elastic_controller_mean_a_governor", test_nemochonk_elastic_controller_mean_a_governor);
+    run_test("gumbo_gumbel_noise_determinism_and_distribution", gumbo_spec_tests::test_gumbo_gumbel_noise_determinism_and_distribution);
+    run_test("gumbo_tree_select_top_gumbel_scores", gumbo_spec_tests::test_gumbo_tree_select_top_gumbel_scores);
+    run_test("gumbo_verify_drafter_invariant_exact_distribution", gumbo_spec_tests::test_gumbo_verify_drafter_invariant_exact_distribution);
+    run_test("gumbo_higher_acceptance_than_wor_at_temp1", gumbo_spec_tests::test_gumbo_higher_acceptance_than_wor_at_temp1);
+    run_test("gumbo_edge_cases_and_env_toggle", gumbo_spec_tests::test_gumbo_edge_cases_and_env_toggle);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

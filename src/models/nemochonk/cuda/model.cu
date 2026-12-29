@@ -178,6 +178,7 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_cold_ids_pinned) { cudaFreeHost(h_cold_ids_pinned); h_cold_ids_pinned = nullptr; }
     if (h_cold_slots_pinned) { cudaFreeHost(h_cold_slots_pinned); h_cold_slots_pinned = nullptr; }
     if (h_verify_logits_pinned) { cudaFreeHost(h_verify_logits_pinned); h_verify_logits_pinned = nullptr; }
+    if (head_screen_state.h_meta_pinned) { cudaFreeHost(head_screen_state.h_meta_pinned); head_screen_state.h_meta_pinned = nullptr; }
     for (auto& sl : slots) {
         // Vision buffers are gpu_alloc() members of owned_allocs and are freed with them below.
         sl.vis_count = 0;
@@ -3576,6 +3577,53 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         }
     }
 
+    if (const char* hs_env = std::getenv("WARPGRID_HEAD_SCREEN")) {
+        if (std::strcmp(hs_env, "1") == 0) head_screen = true;
+    }
+    if (head_screen && tp_size == 1 && (cfg.dim % 64 == 0)) {
+        const bool can_exl3 = lm_head.is_exl3() &&
+                              (lm_head.exl3_bits >= 2u && lm_head.exl3_bits <= 8u) &&
+                              (cfg.dim % 128 == 0) && (lm_head.rows % 128 == 0);
+        const bool can_bf16 = !lm_head.is_exl3() && !lm_head.is_mxfp8() &&
+                              !lm_head.is_fitq2_packed() && !lm_head.is_fitq2_plain8() &&
+                              (lm_head.bf16 != nullptr);
+        if (can_exl3 || can_bf16) {
+            auto& hs = head_screen_state;
+            const int V = cfg.vocab_size;
+            const int K = cfg.dim;
+            const int G = K / 64;
+            constexpr int S_max = NemoChonkHeadScreenState::kMaxSurvivors;
+            hs.d_q4 = reinterpret_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(V) * static_cast<size_t>(G) * 32u));
+            hs.d_scales_f16 = reinterpret_cast<uint16_t*>(gpu_alloc(static_cast<size_t>(V) * static_cast<size_t>(G) * sizeof(uint16_t)));
+            hs.d_err_l2 = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+            hs.d_yhat = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(V) * sizeof(float)));
+            hs.d_x_norm = reinterpret_cast<float*>(gpu_alloc(sizeof(float)));
+            hs.d_lmax_ord = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+            hs.d_survivors = reinterpret_cast<int32_t*>(gpu_alloc(static_cast<size_t>(S_max) * sizeof(int32_t)));
+            hs.d_surv_count = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+            hs.d_nonfinite = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+            hs.d_surv_logits = reinterpret_cast<float*>(gpu_alloc(static_cast<size_t>(S_max) * sizeof(float)));
+            hs.d_need_fallback = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
+            nc_cuda_check(cudaMallocHost(&hs.h_meta_pinned, 4 * sizeof(int32_t)), "hs_meta_pinned");
+            if (can_exl3) {
+                cuda_exl3::launch_exl3_dequant_fwht_svh_to_q4_g64_certified(
+                    lm_head.exl3_trellis, lm_head.exl3_svh, lm_head.exl3_bits, lm_head.exl3_n_major,
+                    hs.d_q4, hs.d_scales_f16, hs.d_err_l2,
+                    static_cast<uint32_t>(V), static_cast<uint32_t>(K), stream);
+                hs.is_exl3 = true;
+            } else {
+                launch_nemochonk_quantize_bf16_to_q4_g64_certified(
+                    lm_head.bf16, hs.d_q4, hs.d_scales_f16, hs.d_err_l2, V, K, stream);
+                hs.is_exl3 = false;
+            }
+            nc_cuda_check(cudaStreamSynchronize(stream), "hs_build_sync");
+            hs.stats.vocab_size = static_cast<uint64_t>(V);
+            hs.active = true;
+            fprintf(stderr, "[nemochonk] Certified lossless Q4_G64 lm_head screen enabled (src=%s, V=%d, K=%d)\n",
+                    hs.is_exl3 ? "EXL3" : "BF16", V, K);
+        }
+    }
+
     auto t1 = std::chrono::steady_clock::now();
     model_load_s = std::chrono::duration<double>(t1 - t0).count();
     size_t free_b = 0, total_b = 0;
@@ -5117,6 +5165,63 @@ void NemoChonkModel::lm_head_proj(int T, const __nv_bfloat16* x, float* y) {
     linear_bf16_to_f32(T, x, lm_head.bf16, y, lm_head.rows, lm_head.cols);
 }
 
+void NemoChonkModel::run_lm_head_screen_greedy_gpu(const __nv_bfloat16* x) {
+    auto& hs = head_screen_state;
+    constexpr int S_max = NemoChonkHeadScreenState::kMaxSurvivors;
+    if (hs.is_exl3) {
+        uint16_t* xh_f16 = reinterpret_cast<uint16_t*>(d_exl3_xh);
+        cuda_exl3::launch_hadamard128_pre_bf16_to_f16(
+            reinterpret_cast<const uint16_t*>(x), lm_head.exl3_suh, xh_f16,
+            1u, static_cast<uint32_t>(cfg.dim), stream);
+        launch_nemochonk_head_screen_q4_g64_f16(
+            xh_f16, hs.d_q4, hs.d_scales_f16, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            cfg.vocab_size, cfg.dim, S_max, stream);
+        cuda_exl3::launch_exl3_refine_rows_from_xh_f16(
+            xh_f16, lm_head.exl3_trellis, lm_head.exl3_svh, lm_head.exl3_bits, lm_head.exl3_n_major,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            hs.d_surv_logits, d_argmax, hs.d_need_fallback,
+            static_cast<uint32_t>(cfg.vocab_size), static_cast<uint32_t>(cfg.dim), S_max, stream);
+    } else {
+        launch_nemochonk_head_screen_q4_g64_bf16(
+            x, hs.d_q4, hs.d_scales_f16, hs.d_err_l2,
+            hs.d_yhat, hs.d_x_norm, hs.d_lmax_ord,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            cfg.vocab_size, cfg.dim, S_max, stream);
+        launch_nemochonk_head_screen_refine_bf16(
+            x, lm_head.bf16,
+            hs.d_survivors, hs.d_surv_count, hs.d_nonfinite,
+            hs.d_surv_logits, d_argmax, hs.d_need_fallback,
+            cfg.dim, S_max, stream);
+    }
+}
+
+int32_t NemoChonkModel::finish_lm_head_screen_greedy_sync(const __nv_bfloat16* x) {
+    auto& hs = head_screen_state;
+    ++hs.stats.calls;
+    nc_cuda_check(cudaMemcpyAsync(&hs.h_meta_pinned[0], hs.d_need_fallback, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "hs_fb");
+    nc_cuda_check(cudaMemcpyAsync(&hs.h_meta_pinned[1], hs.d_surv_count, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "hs_sc");
+    nc_cuda_check(cudaMemcpyAsync(&hs.h_meta_pinned[2], d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "hs_tok");
+    nc_cuda_check(cudaStreamSynchronize(stream), "hs_sync");
+    const int32_t need_fb = hs.h_meta_pinned[0];
+    const int32_t sc = hs.h_meta_pinned[1];
+    if (need_fb == 0 && sc >= 1 && sc <= NemoChonkHeadScreenState::kMaxSurvivors) {
+        hs.stats.survivors_sum += static_cast<uint64_t>(sc);
+        if (sc == 1) ++hs.stats.early_exit_1;
+        else ++hs.stats.refined_multi;
+        return hs.h_meta_pinned[2];
+    }
+    ++hs.stats.fallbacks;
+    hs.stats.survivors_sum += static_cast<uint64_t>(cfg.vocab_size);
+    lm_head_proj(1, x, d_logits_local);
+    launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
+    int32_t out_tok = 0;
+    nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "hs_fb_tok");
+    nc_cuda_check(cudaStreamSynchronize(stream), "hs_fb_sync");
+    return out_tok;
+}
+
 void NemoChonkModel::mtp_draft_lm_head_proj(int T, const __nv_bfloat16* x, float* y) {
     if (mtp_pca_rank > 0 && d_mtp_pca_u && d_mtp_pca_v && d_mtp_pca_tmp) {
         launch_nemochonk_pca_lm_head_f32(cublas, x, d_mtp_pca_u, d_mtp_pca_v, d_mtp_pca_tmp, y, T, cfg.dim, mtp_pca_rows, mtp_pca_rank);
@@ -5557,25 +5662,31 @@ void NemoChonkModel::run_forward_chunk(
     }
 
     if (compute_logits) {
+        last_forward_used_head_screen = false;
         const __nv_bfloat16* last_stream = d_streams + (int64_t)(T - 1) * R * D;
         launch_nemochonk_wide_residual_read_rmsnorm(last_stream, d_final_read_logit, d_final_norm, d_norm, 1, D, R, eps, stream);
-        lm_head_proj(1, d_norm, d_logits_local);
         if (mtp.loaded && d_pos_ptr == nullptr) {
             if (mtp.has_3tap && d_e3_taps != nullptr) {
                 run_eagle3_fuse_in_place(1, d_norm, d_e3_taps + (size_t)(T - 1) * 3u * (size_t)D);
             }
             nc_cuda_check(cudaMemcpyAsync(sl.mtp_last_hidden, d_norm, (size_t)D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream), "mtp_save_h1");
         }
-        if (tp_size > 1) {
-            if (need_full_logits) {
-                tp_comm.allgather_f32(d_logits_local, d_logits, (size_t)tp_plan.vocab_local, stream);
-            } else {
-                launch_nemochonk_argmax_f32_local(d_logits_local, d_local_argmax_pair, tp_plan.vocab_local, tp_plan.vocab_start, stream);
-                tp_comm.allgather_f32(d_local_argmax_pair, d_all_argmax_pairs, 2, stream);
-                launch_nemochonk_argmax_pair_reduce(d_all_argmax_pairs, d_argmax, tp_size, stream);
-            }
+        if (head_screen_state.active && !need_full_logits && T == 1 && tp_size == 1) {
+            run_lm_head_screen_greedy_gpu(d_norm);
+            last_forward_used_head_screen = true;
         } else {
-            launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
+            lm_head_proj(1, d_norm, d_logits_local);
+            if (tp_size > 1) {
+                if (need_full_logits) {
+                    tp_comm.allgather_f32(d_logits_local, d_logits, (size_t)tp_plan.vocab_local, stream);
+                } else {
+                    launch_nemochonk_argmax_f32_local(d_logits_local, d_local_argmax_pair, tp_plan.vocab_local, tp_plan.vocab_start, stream);
+                    tp_comm.allgather_f32(d_local_argmax_pair, d_all_argmax_pairs, 2, stream);
+                    launch_nemochonk_argmax_pair_reduce(d_all_argmax_pairs, d_argmax, tp_size, stream);
+                }
+            } else {
+                launch_nemochonk_argmax_f32(d_logits_local, d_argmax, cfg.vocab_size, stream);
+            }
         }
     }
 }
@@ -6913,6 +7024,11 @@ SpecTreeVerifyResult NemoChonkModel::forward_verify_tree_sampled(
     execute_verify_tree_logits_local(tree.token_id, tree.parent, tree.ancestor_mask, Tv, start_pos, logits_ptr, slot_id);
     DFlash2TreeResult clamped = tree;
     clamped.num_nodes = Tv;
+    if (clamped.use_gumbo != 0 && temperature > 0.0f) {
+        return speculative_verify_tree_gumbo(
+            clamped, logits_ptr, cfg.vocab_size, temperature, top_p, clamped.gumbo_seed, rng,
+            0.0f, think_tracker, top_k, min_p, dry_tracker);
+    }
     return speculative_verify_tree_sampled(
         clamped, logits_ptr, cfg.vocab_size, temperature, top_p, rng,
         0.0f, think_tracker, top_k, min_p, dry_tracker);
@@ -7070,8 +7186,12 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
             record_mtp_tap_ring_batch(h_tokens, &sid_val, &pos_val, 1);
         }
         int32_t out_tok = 0;
-        nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_argmax");
-        nc_cuda_check(cudaStreamSynchronize(stream), "decode_sync");
+        if (head_screen_state.active && tp_size == 1) {
+            out_tok = finish_lm_head_screen_greedy_sync(d_norm);
+        } else {
+            nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_argmax");
+            nc_cuda_check(cudaStreamSynchronize(stream), "decode_sync");
+        }
         check_rdma_ok();
         sl.prefilled_pos = start_pos + 1;
         if (start_pos < sl.saved_blocks * kKvBlockSize) {
@@ -7089,6 +7209,7 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         df2_precommitted_len[(size_t)slot_id] = 0;
     }
     int offset = 0;
+    last_forward_used_head_screen = false;
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
@@ -7101,8 +7222,12 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
         offset += chunk;
     }
     int32_t out_tok = 0;
-    nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_argmax");
-    nc_cuda_check(cudaStreamSynchronize(stream), "prefill_sync");
+    if (last_forward_used_head_screen) {
+        out_tok = finish_lm_head_screen_greedy_sync(d_norm);
+    } else {
+        nc_cuda_check(cudaMemcpyAsync(&out_tok, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_argmax");
+        nc_cuda_check(cudaStreamSynchronize(stream), "prefill_sync");
+    }
     check_rdma_ok();
     sl.prefilled_pos = start_pos + T;
     if (start_pos < sl.saved_blocks * kKvBlockSize) {

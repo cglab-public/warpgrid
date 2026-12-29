@@ -1645,6 +1645,7 @@ int main(int argc, char** argv) {
     [[maybe_unused]] bool head_screen = false;
     [[maybe_unused]] bool head_screen_offload = false;
     [[maybe_unused]] int head_screen_bits = 0;
+    [[maybe_unused]] bool gumbo_tree = false;
     [[maybe_unused]] bool hybrid_cpu_miss = false;
     bool draft_nvfp4 = false;
     bool dense_nvfp4 = false;
@@ -2285,6 +2286,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--head-nvfp4") head_nvfp4 = true;
         else if (a == "--head-screen") head_screen = true;
+        else if (a == "--gumbo-tree") gumbo_tree = true;
         else if (a == "--head-screen-offload") { head_screen = true; head_screen_offload = true; }
         else if (a == "--head-screen-bits") {
             if (i + 1 >= argc) {
@@ -4091,6 +4093,10 @@ int main(int argc, char** argv) {
             nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.mtp_tree = mtp_tree;
             nmodel.mtp_tree_size = mtp_tree_size;
+#if !defined(WARPGRID_ROCM) && !defined(WARPGRID_METAL)
+            nmodel.head_screen = head_screen;
+            nmodel.head_screen_bits = head_screen_bits;
+#endif
             nmodel.fast_fp8 = dense_nvfp4 || head_nvfp4;
             nmodel.draft_nvfp4 = draft_nvfp4;
             nmodel.spec_ngram = spec_ngram;
@@ -4297,6 +4303,7 @@ int main(int argc, char** argv) {
             ink::run_openai_server<ink::OpenAIServer<ink::NemoChonkModel>>(
                 nmodel, tok, scfg, [&](ink::OpenAIServer<ink::NemoChonkModel>& server) {
                     server.set_expert_pool_client(expert_pool_guard.client.get());
+                    server.set_gumbo_tree(gumbo_tree);
                 });
             ink::maybe_write_reap_profile(nmodel, reap_profile_out);
             nmodel.shutdown_tp_workers();

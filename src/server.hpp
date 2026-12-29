@@ -115,6 +115,7 @@ class OpenAIServer : public HttpServerBase {
     int default_thinking_budget_ = 0;
     int default_reserve_answer_tokens_ = 0;
     bool verbose_ = false;
+    bool gumbo_tree_ = false;
     bool loop_stop_ = true;
     LoopAction loop_action_ = LoopAction::Stop;
     bool loop_nudge_ = false;
@@ -1391,6 +1392,7 @@ class OpenAIServer : public HttpServerBase {
                             sel_p.min_p = r->min_p;
                             sel_p.softcap = model_.cfg.final_logit_softcapping;
                             sel_p.keyed_seed = (static_cast<uint64_t>(r->rng()) << 32) | static_cast<uint64_t>(r->rng());
+                            sel_p.use_gumbo = ink::gumbo_tree_enabled(gumbo_tree_) ? 1 : 0;
                             sel_ptr = &sel_p;
                         }
                         DFlash2TreeResult tree{};
@@ -1499,6 +1501,7 @@ class OpenAIServer : public HttpServerBase {
                             std::uniform_real_distribution<float> udist(0.0f, 1.0f);
                             for (int j = 0; j < 16; ++j) sel_p.u[j] = udist(r->rng);
                             sel_p.keyed_seed = (static_cast<uint64_t>(r->rng()) << 32) | static_cast<uint64_t>(r->rng());
+                            sel_p.use_gumbo = ink::gumbo_tree_enabled(gumbo_tree_) ? 1 : 0;
                             sel_ptr = &sel_p;
                         }
                         auto t_vcap0 = std::chrono::steady_clock::now();
@@ -4314,6 +4317,7 @@ class OpenAIServer : public HttpServerBase {
     }
 
 public:
+    void set_gumbo_tree(bool v) { gumbo_tree_ = v; }
     OpenAIServer(ModelT& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
