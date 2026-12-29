@@ -390,6 +390,45 @@ inline constexpr int muse_glimmer_rocm_gqa_attn_num_splits(
     return 8;
 }
 
+inline constexpr bool muse_glimmer_use_gqa_splitk_attn(
+    int rows, int Hq, int Hkv, int HD) {
+    if (rows <= 0 || HD != 128 || Hkv <= 0 || Hq <= 0) return false;
+    if ((Hq % Hkv) != 0) return false;
+    const int g = Hq / Hkv;
+    return g == 4 || g == 8 || g == 16;
+}
+
+inline constexpr int muse_glimmer_gqa_splitk_num_splits(
+    int rows, int Hkv, int pos_hint, int sliding_window,
+    bool has_device_pos, bool has_scratch, int max_splits) {
+    if (!has_scratch || rows <= 0 || Hkv <= 0 || max_splits <= 1) return 1;
+    const int cap = (max_splits < kMgAttnMaxSplits) ? max_splits : kMgAttnMaxSplits;
+    if (sliding_window > 0) {
+        if (!has_device_pos) {
+            const int eff_k = (pos_hint + 1 < sliding_window) ? (pos_hint + 1) : sliding_window;
+            if (eff_k < 512) return 1;
+        }
+        const int target_blocks = 32;
+        const int base = rows * Hkv;
+        int s = (target_blocks + base - 1) / base;
+        if (s > 8) s = 8;
+        if (s > cap) s = cap;
+        return (s < 1) ? 1 : s;
+    }
+    if (!has_device_pos) {
+        const int eff_k = pos_hint + 1;
+        if (eff_k < 512) return 1;
+        int s = (eff_k >= 8192) ? 32 : ((eff_k >= 2048) ? 16 : 8);
+        if (rows * Hkv >= 16 && s > 16) s = 16;
+        if (rows * Hkv >= 32 && s > 8) s = 8;
+        return (s > cap) ? cap : s;
+    }
+    int s = 32;
+    if (rows * Hkv >= 4) s = 16;
+    if (rows * Hkv >= 16) s = 8;
+    return (s > cap) ? cap : s;
+}
+
 inline constexpr int muse_glimmer_rocm_wmma_split_k(int M, int N, int K, int cu_count) {
     if (M < 2 || M > 16 || N <= 0 || K < 1024 || (K & 255) != 0) return 1;
     const int blocks_n = (N + 63) / 64;

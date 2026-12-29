@@ -163,7 +163,8 @@ void launch_mg_attn_gated_batch(
     int HD,
     int kv_cap,
     int sliding_window,
-    hipStream_t stream);
+    hipStream_t stream,
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
 
 void launch_mg_nvfp4_lm_head_softcap(
     const __hip_bfloat16* x,

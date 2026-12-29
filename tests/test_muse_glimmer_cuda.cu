@@ -1196,6 +1196,115 @@ static void test_b1_sampled_protocol_v202048_overflow_transition(cudaStream_t st
     cudaFree(d_out_ids);
 }
 
+static void test_gqa_splitk_attn_parity(cudaStream_t stream) {
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    const int HD = 128;
+    const int kv_cap = 20480;
+    const int max_B = 8;
+    const int max_Hq = 32;
+    const int max_Hkv = 2;
+
+    MuseGlimmerCudaAttnSplitkScratch sk{};
+    sk.max_rows = 16;
+    sk.max_Hq = max_Hq;
+    sk.max_splits = kMgAttnMaxSplits;
+    const size_t ml_elems = (size_t)sk.max_rows * (size_t)sk.max_Hq * (size_t)sk.max_splits;
+    cudaMalloc(&sk.m, ml_elems * sizeof(float));
+    cudaMalloc(&sk.l, ml_elems * sizeof(float));
+    cudaMalloc(&sk.o, ml_elems * (size_t)HD * sizeof(float));
+
+    std::vector<__nv_bfloat16> h_k((size_t)kv_cap * max_Hkv * HD);
+    std::vector<__nv_bfloat16> h_v((size_t)kv_cap * max_Hkv * HD);
+    for (auto& x : h_k) x = __float2bfloat16(dist(rng));
+    for (auto& x : h_v) x = __float2bfloat16(dist(rng));
+
+    std::vector<__nv_bfloat16*> d_slot_k(max_B, nullptr), d_slot_v(max_B, nullptr);
+    for (int s = 0; s < max_B; ++s) {
+        h_k[(size_t)s * 17u] = __float2bfloat16(0.25f * (float)(s + 1));
+        h_v[(size_t)s * 17u] = __float2bfloat16(-0.2f * (float)(s + 1));
+        cudaMalloc(&d_slot_k[s], h_k.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_slot_v[s], h_v.size() * sizeof(__nv_bfloat16));
+        cudaMemcpy(d_slot_k[s], h_k.data(), h_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_slot_v[s], h_v.data(), h_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    }
+
+    __nv_bfloat16** d_k_ptrs = nullptr;
+    __nv_bfloat16** d_v_ptrs = nullptr;
+    int32_t* d_pos = nullptr;
+    cudaMalloc(&d_k_ptrs, (size_t)max_B * sizeof(__nv_bfloat16*));
+    cudaMalloc(&d_v_ptrs, (size_t)max_B * sizeof(__nv_bfloat16*));
+    cudaMalloc(&d_pos, (size_t)max_B * sizeof(int32_t));
+    cudaMemcpy(d_k_ptrs, d_slot_k.data(), (size_t)max_B * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_ptrs, d_slot_v.data(), (size_t)max_B * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice);
+
+    __nv_bfloat16 *d_q = nullptr, *d_gate = nullptr, *d_out_ref = nullptr, *d_out_sk = nullptr;
+    const size_t q_max_bytes = (size_t)max_B * (size_t)max_Hq * (size_t)HD * sizeof(__nv_bfloat16);
+    cudaMalloc(&d_q, q_max_bytes);
+    cudaMalloc(&d_gate, q_max_bytes);
+    cudaMalloc(&d_out_ref, q_max_bytes);
+    cudaMalloc(&d_out_sk, q_max_bytes);
+
+    std::vector<__nv_bfloat16> h_q((size_t)max_B * max_Hq * HD), h_gate((size_t)max_B * max_Hq * HD);
+    for (auto& x : h_q) x = __float2bfloat16(dist(rng));
+    for (auto& x : h_gate) x = __float2bfloat16(dist(rng) * 2.0f);
+    cudaMemcpy(d_q, h_q.data(), q_max_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_gate, h_gate.data(), q_max_bytes, cudaMemcpyHostToDevice);
+
+    auto measure_diff = [&](size_t elems) {
+        std::vector<__nv_bfloat16> a(elems), b(elems);
+        cudaMemcpy(a.data(), d_out_ref, elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_out_sk, elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        float md = 0.0f;
+        for (size_t i = 0; i < elems; ++i) {
+            md = std::max(md, std::fabs(__bfloat162float(a[i]) - __bfloat162float(b[i])));
+        }
+        return md;
+    };
+
+    const int single_pos[3] = {64, 2048, 20000};
+    for (int pi = 0; pi < 3; ++pi) {
+        const int pos = single_pos[pi];
+        cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice);
+        for (int cfg_i = 0; cfg_i < 2; ++cfg_i) {
+            const int Hq = (cfg_i == 0) ? 16 : 32;
+            const int Hkv = (cfg_i == 0) ? 1 : 2;
+            for (int sw : {0, 2048}) {
+                launch_mg_attn_gated(d_q, d_gate, d_slot_k[0], d_slot_v[0], d_out_ref, d_pos, pos, 1, Hq, Hkv, HD, kv_cap, sw, stream, nullptr);
+                launch_mg_attn_gated(d_q, d_gate, d_slot_k[0], d_slot_v[0], d_out_sk, d_pos, pos, 1, Hq, Hkv, HD, kv_cap, sw, stream, &sk);
+                cudaStreamSynchronize(stream);
+                char label[96];
+                snprintf(label, sizeof(label), "mg_attn_c1_Hq%d_p%d_sw%d", Hq, pos, sw);
+                check_tol(label, measure_diff((size_t)Hq * HD), 1e-3f);
+            }
+        }
+    }
+
+    const int batch_sizes[4] = {1, 2, 4, 8};
+    const int32_t pos_pool[8] = {20000, 64, 2048, 19999, 0, 4096, 18500, 512};
+    for (int bi = 0; bi < 4; ++bi) {
+        const int B = batch_sizes[bi];
+        cudaMemcpy(d_pos, pos_pool, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice);
+        for (int cfg_i = 0; cfg_i < 2; ++cfg_i) {
+            const int Hq = (cfg_i == 0) ? 16 : 32;
+            const int Hkv = (cfg_i == 0) ? 1 : 2;
+            for (int sw : {0, 2048}) {
+                launch_mg_attn_gated_batch(d_q, d_gate, d_k_ptrs, d_v_ptrs, d_out_ref, d_pos, B, Hq, Hkv, HD, kv_cap, sw, stream, nullptr);
+                launch_mg_attn_gated_batch(d_q, d_gate, d_k_ptrs, d_v_ptrs, d_out_sk, d_pos, B, Hq, Hkv, HD, kv_cap, sw, stream, &sk);
+                cudaStreamSynchronize(stream);
+                char label[96];
+                snprintf(label, sizeof(label), "mg_attn_batch_B%d_Hq%d_sw%d", B, Hq, sw);
+                check_tol(label, measure_diff((size_t)B * (size_t)Hq * HD), 1e-3f);
+            }
+        }
+    }
+
+    cudaFree(d_q); cudaFree(d_gate); cudaFree(d_out_ref); cudaFree(d_out_sk);
+    cudaFree(d_k_ptrs); cudaFree(d_v_ptrs); cudaFree(d_pos);
+    for (int s = 0; s < max_B; ++s) { cudaFree(d_slot_k[s]); cudaFree(d_slot_v[s]); }
+    cudaFree(sk.m); cudaFree(sk.l); cudaFree(sk.o);
+}
+
 int main() {
     cudaStream_t stream;
     cudaStreamCreate(&stream);
@@ -1209,6 +1318,7 @@ int main() {
     test_gpu_batched_sampling(stream);
     test_b1_sampled_transition_b2_b1_b2(stream);
     test_b1_sampled_protocol_v202048_overflow_transition(stream);
+    test_gqa_splitk_attn_parity(stream);
     cudaStreamDestroy(stream);
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

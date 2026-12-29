@@ -672,6 +672,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         h_dry_vals_pinned = reinterpret_cast<float*>(host_pinned_alloc(dry_buf_cap_ * sizeof(float)));
     }
     d_tc_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(sizeof(float) * 2u * 16u * 8192u));
+    attn_splitk.max_rows = std::max(kMgAttnSplitkMaxT, max_slots);
+    attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
+    attn_splitk.max_splits = kMgAttnMaxSplits;
+    const size_t attn_ml_elems = (size_t)attn_splitk.max_rows * (size_t)attn_splitk.max_Hq * (size_t)attn_splitk.max_splits;
+    attn_splitk.m = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.l = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
+    attn_splitk.o = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * (size_t)cfg.head_dim * sizeof(float)));
     d_sampled_summaries = reinterpret_cast<SampledRowSummary*>(
         gpu_alloc((size_t)kSampledVerifyMaxRows * sizeof(SampledRowSummary)));
     d_sampled_cands = reinterpret_cast<SampledCand*>(
@@ -1682,13 +1689,13 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     launch_mg_attn_gated(
                         d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                         d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-                        lw.is_sliding ? cfg.sliding_window : 0, stream);
+                        lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
                 }
             } else {
                 launch_mg_attn_gated(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                     d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap,
-                    lw.is_sliding ? cfg.sliding_window : 0, stream);
+                    lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
             }
         });
 
@@ -2429,7 +2436,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
 
         launch_mg_attn_gated_batch(
             d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
-            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream);
+            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
 
         if (use_lt_o && lw.o_proj.sc_swiz) {
             linear_proj_nvfp4_lt(B, d_attn_out, lw.o_proj, d_sub_out, false);

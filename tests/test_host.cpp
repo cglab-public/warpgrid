@@ -36323,6 +36323,32 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 19968, 6656, 40), 1);
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 202048, 6656, 40), 1);
     });
+    run_test("muse_glimmer_gqa_splitk_batch_and_single_dispatch", []() {
+        EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(1, 32, 2, 128));
+        EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(4, 16, 1, 128));
+        EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(8, 32, 2, 128));
+        EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(2, 8, 2, 128));
+        EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(2, 16, 2, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_gqa_splitk_attn(0, 32, 2, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_gqa_splitk_attn(4, 32, 2, 64));
+        EXPECT_TRUE(!ink::muse_glimmer_use_gqa_splitk_attn(4, 32, 3, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_gqa_splitk_attn(4, 2, 1, 128));
+
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 64, 0, false, true, 32), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 2048, 0, false, true, 32), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 20000, 0, false, true, 32), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 0, 0, true, true, 32), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(2, 1, 0, 0, true, true, 32), 32);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(4, 1, 0, 0, true, true, 32), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 1, 0, 0, true, true, 32), 16);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 2, 0, 0, true, true, 32), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 64, 2048, false, true, 32), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(1, 1, 0, 2048, true, true, 32), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(4, 1, 0, 2048, true, true, 32), 8);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(8, 1, 0, 2048, true, true, 32), 4);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(4, 1, 20000, 0, true, false, 32), 1);
+        EXPECT_EQ(ink::muse_glimmer_gqa_splitk_num_splits(4, 1, 20000, 0, true, true, 8), 8);
+    });
     run_test("muse_glimmer_rocm_edit_copy_k15_clamping_and_fallback", []() {
         EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(16, 263000, 1000, 128), 15);
         EXPECT_EQ(ink::muse_glimmer_rocm_edit_copy_max_k(8, 263000, 1000, 128), 7);

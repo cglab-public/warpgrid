@@ -219,6 +219,7 @@ public:
     __nv_bfloat16* d_dequant_scratch = nullptr;
     float* d_logits_f32 = nullptr;
     float* d_tc_splitk_scratch = nullptr;
+    MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
     SampledRowSummary* h_sampled_sums_pin = nullptr;

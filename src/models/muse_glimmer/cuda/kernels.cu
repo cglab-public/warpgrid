@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/cuda/kernels.cuh"
+#include "models/muse_glimmer/config.hpp"
 #include "cuda/kernel_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1394,6 +1395,210 @@ __global__ void mg_attn_gated_batch_kernel(
     mg_attn_head_impl(
         q + q_off, gate + q_off, d_k_caches[b], d_v_caches[b], out + q_off,
         pos, kv_head, Hkv, HD, kv_cap, sliding_window);
+}
+
+template <int HPW, bool IS_BATCH>
+__global__ void mg_attn_gated_gqa_splitk_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    __nv_bfloat16* const* __restrict__ d_k_caches,
+    __nv_bfloat16* const* __restrict__ d_v_caches,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    const int32_t* __restrict__ d_positions,
+    int start_pos_fallback,
+    int rows,
+    int Hq,
+    int Hkv,
+    int kv_cap,
+    int sliding_window,
+    int num_splits) {
+    constexpr int HD = 128;
+    constexpr int BK = 16;
+    constexpr int NWARPS = 4;
+    const int kv_head = blockIdx.x;
+    const int split_id = blockIdx.y;
+    const int b = blockIdx.z;
+    if (kv_head >= Hkv || split_id >= num_splits || b >= rows) return;
+
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d_base = lane * 4;
+    const int h_base = kv_head * (NWARPS * HPW) + wid * HPW;
+
+    const int pos = IS_BATCH ? d_positions[b] : (d_positions ? *d_positions : start_pos_fallback);
+    const __nv_bfloat16* kc = IS_BATCH ? d_k_caches[b] : k_cache;
+    const __nv_bfloat16* vc = IS_BATCH ? d_v_caches[b] : v_cache;
+
+    const int k_all_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+    const int k_all_end = (pos >= 0) ? (pos + 1) : 0;
+    const int total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0;
+    const int raw_chunk = (total_k + num_splits - 1) / num_splits;
+    const int aligned_chunk = (raw_chunk + BK - 1) & ~(BK - 1);
+    const int chunk = (aligned_chunk > 0) ? aligned_chunk : BK;
+    const int k_begin = k_all_start + split_id * chunk;
+    const int k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+
+    if (k_begin >= k_end) {
+        if (num_splits > 1) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int hi = 0; hi < HPW; ++hi) {
+                    const int h = h_base + hi;
+                    const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+                    partial_m[ml_idx] = -FLT_MAX;
+                    partial_l[ml_idx] = 0.0f;
+                }
+            }
+        } else {
+            const uint2 z = make_uint2(0u, 0u);
+            #pragma unroll
+            for (int hi = 0; hi < HPW; ++hi) {
+                const int h = h_base + hi;
+                const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d_base;
+                *reinterpret_cast<uint2*>(out + q_off) = z;
+            }
+        }
+        return;
+    }
+
+    const float scale = rsqrtf((float)HD);
+    float q_reg[HPW][4];
+    float o_reg[HPW][4];
+    float m_w[HPW];
+    float l_w[HPW];
+    #pragma unroll
+    for (int hi = 0; hi < HPW; ++hi) {
+        const int h = h_base + hi;
+        const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d_base;
+        const uint2 qv = *reinterpret_cast<const uint2*>(q + q_off);
+        const float2 qf0 = mg_bf16x2_u32_to_f32x2(qv.x);
+        const float2 qf1 = mg_bf16x2_u32_to_f32x2(qv.y);
+        q_reg[hi][0] = qf0.x; q_reg[hi][1] = qf0.y;
+        q_reg[hi][2] = qf1.x; q_reg[hi][3] = qf1.y;
+        o_reg[hi][0] = 0.0f; o_reg[hi][1] = 0.0f;
+        o_reg[hi][2] = 0.0f; o_reg[hi][3] = 0.0f;
+        m_w[hi] = -FLT_MAX;
+        l_w[hi] = 0.0f;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 sh_k[BK][HD];
+    __shared__ __align__(16) __nv_bfloat16 sh_v[BK][HD];
+
+    for (int kb = k_begin; kb < k_end; kb += BK) {
+        const int tile_len = (kb + BK <= k_end) ? BK : (k_end - kb);
+        for (int idx = threadIdx.x; idx < tile_len * (HD / 8); idx += NWARPS * 32) {
+            const int tk = idx >> 4;
+            const int c8 = (idx & 15) << 3;
+            const int slot_k = (kb + tk) % kv_cap;
+            const size_t base = ((size_t)slot_k * (size_t)Hkv + (size_t)kv_head) * (size_t)HD + (size_t)c8;
+            *reinterpret_cast<uint4*>(&sh_k[tk][c8]) = *reinterpret_cast<const uint4*>(kc + base);
+            *reinterpret_cast<uint4*>(&sh_v[tk][c8]) = *reinterpret_cast<const uint4*>(vc + base);
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < tile_len; ++tk) {
+            const uint2 kv = *reinterpret_cast<const uint2*>(&sh_k[tk][d_base]);
+            const float2 kf0 = mg_bf16x2_u32_to_f32x2(kv.x);
+            const float2 kf1 = mg_bf16x2_u32_to_f32x2(kv.y);
+            const uint2 vv = *reinterpret_cast<const uint2*>(&sh_v[tk][d_base]);
+            const float2 vf0 = mg_bf16x2_u32_to_f32x2(vv.x);
+            const float2 vf1 = mg_bf16x2_u32_to_f32x2(vv.y);
+
+            #pragma unroll
+            for (int hi = 0; hi < HPW; ++hi) {
+                float dot = fmaf(q_reg[hi][0], kf0.x,
+                            fmaf(q_reg[hi][1], kf0.y,
+                            fmaf(q_reg[hi][2], kf1.x, q_reg[hi][3] * kf1.y)));
+                dot = mg_warp_sum(dot) * scale;
+                const float m_new = fmaxf(m_w[hi], dot);
+                const float alpha = (l_w[hi] > 0.0f) ? expf(m_w[hi] - m_new) : 0.0f;
+                const float p = expf(dot - m_new);
+                l_w[hi] = l_w[hi] * alpha + p;
+                o_reg[hi][0] = fmaf(p, vf0.x, o_reg[hi][0] * alpha);
+                o_reg[hi][1] = fmaf(p, vf0.y, o_reg[hi][1] * alpha);
+                o_reg[hi][2] = fmaf(p, vf1.x, o_reg[hi][2] * alpha);
+                o_reg[hi][3] = fmaf(p, vf1.y, o_reg[hi][3] * alpha);
+                m_w[hi] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (num_splits == 1) {
+        #pragma unroll
+        for (int hi = 0; hi < HPW; ++hi) {
+            const int h = h_base + hi;
+            const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d_base;
+            const float inv_l = (l_w[hi] > 0.0f) ? (1.0f / l_w[hi]) : 0.0f;
+            const uint2 gv = *reinterpret_cast<const uint2*>(gate + q_off);
+            const float2 gf0 = mg_bf16x2_u32_to_f32x2(gv.x);
+            const float2 gf1 = mg_bf16x2_u32_to_f32x2(gv.y);
+            const float s0 = 1.0f / (1.0f + expf(-gf0.x));
+            const float s1 = 1.0f / (1.0f + expf(-gf0.y));
+            const float s2 = 1.0f / (1.0f + expf(-gf1.x));
+            const float s3 = 1.0f / (1.0f + expf(-gf1.y));
+            uint2 ov;
+            ov.x = mg_pack_bf16x2((o_reg[hi][0] * inv_l) * s0, (o_reg[hi][1] * inv_l) * s1);
+            ov.y = mg_pack_bf16x2((o_reg[hi][2] * inv_l) * s2, (o_reg[hi][3] * inv_l) * s3);
+            *reinterpret_cast<uint2*>(out + q_off) = ov;
+        }
+    } else {
+        #pragma unroll
+        for (int hi = 0; hi < HPW; ++hi) {
+            const int h = h_base + hi;
+            const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+            float4 ov = make_float4(o_reg[hi][0], o_reg[hi][1], o_reg[hi][2], o_reg[hi][3]);
+            *reinterpret_cast<float4*>(partial_o + ml_idx * (size_t)HD + (size_t)d_base) = ov;
+            if (lane == 0) {
+                partial_m[ml_idx] = m_w[hi];
+                partial_l[ml_idx] = l_w[hi];
+            }
+        }
+    }
+}
+
+__global__ void mg_attn_gated_splitk_merge_kernel(
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    const float* __restrict__ partial_o,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int rows,
+    int Hq,
+    int num_splits) {
+    constexpr int HD = 128;
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= Hq || b >= rows || d >= HD) return;
+
+    const size_t base = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits;
+    float m_all = -FLT_MAX;
+    for (int s = 0; s < num_splits; ++s) {
+        if (partial_l[base + (size_t)s] > 0.0f) {
+            m_all = fmaxf(m_all, partial_m[base + (size_t)s]);
+        }
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        const float ls = partial_l[base + (size_t)s];
+        if (ls > 0.0f) {
+            const float fac = expf(partial_m[base + (size_t)s] - m_all);
+            l_all += ls * fac;
+            o_all += partial_o[(base + (size_t)s) * (size_t)HD + (size_t)d] * fac;
+        }
+    }
+    const float val = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+    const size_t q_off = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD + (size_t)d;
+    const float g = mg_bf2f(gate[q_off]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    out[q_off] = mg_f2bf(val * sig);
 }
 
 __global__ void mg_nvfp4_lm_head_softcap_t1_nr2_kernel(
@@ -3698,7 +3903,8 @@ void launch_mg_attn_gated(
     int HD,
     int kv_cap,
     int sliding_window,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MuseGlimmerCudaAttnSplitkScratch* splitk) {
     if (T <= 0) return;
     if (T >= 32 && HD == 128 && d_start_pos == nullptr) {
         dim3 grid(Hq, (T + 63) / 64);
@@ -3717,6 +3923,33 @@ void launch_mg_attn_gated(
         mg_attn_gated_verify_tc_kernel<4><<<dim3(Hq), dim3(128), 0, stream>>>(
             q, gate, k_cache, v_cache, out, d_start_pos, start_pos_fallback,
             T, Hq, Hkv, kv_cap, sliding_window);
+        return;
+    }
+    const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
+                              splitk->max_rows >= 1 && splitk->max_Hq >= Hq && splitk->max_splits >= 1);
+    if (T == 1 && has_scratch && muse_glimmer_use_gqa_splitk_attn(1, Hq, Hkv, HD)) {
+        const int num_splits = muse_glimmer_gqa_splitk_num_splits(
+            1, Hkv, start_pos_fallback, sliding_window, d_start_pos != nullptr, true, splitk->max_splits);
+        const int g = Hq / Hkv;
+        dim3 grid(Hkv, num_splits, 1);
+        auto launch_gqa = [&](auto hpw_tag) {
+            constexpr int HPW = decltype(hpw_tag)::value;
+            mg_attn_gated_gqa_splitk_kernel<HPW, false><<<grid, dim3(128), 0, stream>>>(
+                q, gate, k_cache, v_cache, nullptr, nullptr, out,
+                splitk->m, splitk->l, splitk->o,
+                d_start_pos, start_pos_fallback, 1, Hq, Hkv, kv_cap, sliding_window, num_splits);
+        };
+        if (g == 16) {
+            launch_gqa(std::integral_constant<int, 4>{});
+        } else if (g == 8) {
+            launch_gqa(std::integral_constant<int, 2>{});
+        } else {
+            launch_gqa(std::integral_constant<int, 1>{});
+        }
+        if (num_splits > 1) {
+            mg_attn_gated_splitk_merge_kernel<<<dim3(Hq, 1), dim3(128), 0, stream>>>(
+                splitk->m, splitk->l, splitk->o, gate, out, 1, Hq, num_splits);
+        }
         return;
     }
     const int nwarps = 8;
@@ -3740,8 +3973,36 @@ void launch_mg_attn_gated_batch(
     int HD,
     int kv_cap,
     int sliding_window,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MuseGlimmerCudaAttnSplitkScratch* splitk) {
     if (B <= 0) return;
+    const bool has_scratch = (splitk != nullptr && splitk->m != nullptr && splitk->l != nullptr && splitk->o != nullptr &&
+                              splitk->max_rows >= B && splitk->max_Hq >= Hq && splitk->max_splits >= 1);
+    if (has_scratch && muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD)) {
+        const int num_splits = muse_glimmer_gqa_splitk_num_splits(
+            B, Hkv, 0, sliding_window, true, true, splitk->max_splits);
+        const int g = Hq / Hkv;
+        dim3 grid(Hkv, num_splits, B);
+        auto launch_gqa = [&](auto hpw_tag) {
+            constexpr int HPW = decltype(hpw_tag)::value;
+            mg_attn_gated_gqa_splitk_kernel<HPW, true><<<grid, dim3(128), 0, stream>>>(
+                q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                splitk->m, splitk->l, splitk->o,
+                d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, num_splits);
+        };
+        if (g == 16) {
+            launch_gqa(std::integral_constant<int, 4>{});
+        } else if (g == 8) {
+            launch_gqa(std::integral_constant<int, 2>{});
+        } else {
+            launch_gqa(std::integral_constant<int, 1>{});
+        }
+        if (num_splits > 1) {
+            mg_attn_gated_splitk_merge_kernel<<<dim3(Hq, B), dim3(128), 0, stream>>>(
+                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, num_splits);
+        }
+        return;
+    }
     const int nwarps = 4;
     const size_t shmem = ((size_t)HD + (size_t)nwarps * 2u + (size_t)nwarps * (size_t)HD) * sizeof(float);
     dim3 grid(Hq, B);

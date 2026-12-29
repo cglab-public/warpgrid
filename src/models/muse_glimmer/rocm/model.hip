@@ -502,8 +502,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
     splitk_scratch_floats = 64u * (size_t)std::max(I, D);
     d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
-    attn_splitk.max_T = kMgAttnSplitkMaxT;
-    attn_splitk.max_Hq = cfg.num_attention_heads;
+    attn_splitk.max_T = std::max(kMgAttnSplitkMaxT, max_slots);
+    attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
     attn_splitk.max_splits = kMgAttnMaxSplits;
     const size_t attn_ml_elems = (size_t)attn_splitk.max_T * (size_t)attn_splitk.max_Hq * (size_t)attn_splitk.max_splits;
     attn_splitk.m = reinterpret_cast<float*>(gpu_alloc(attn_ml_elems * sizeof(float)));
@@ -2084,7 +2084,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
 
         launch_mg_attn_gated_batch(
             d_q, d_gate, k_ptrs_l, v_ptrs_l, d_attn_out, d_batch_positions,
-            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream);
+            B, Hq, Hkv, HD, lw.kv_cap, lw.is_sliding ? cfg.sliding_window : 0, stream, &attn_splitk);
 
         linear_proj(B, d_attn_out, lw.o_proj, d_sub_out);
         if (tp_size > 1) {

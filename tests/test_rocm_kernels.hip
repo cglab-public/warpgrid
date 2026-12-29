@@ -6574,6 +6574,70 @@ static void test_muse_glimmer_rocm_kernels_parity() {
     }
 
     {
+        const int Hq = 16, Hkv = 1, HD = 128, kv_cap = 2560, B = 4;
+        std::vector<__hip_bfloat16> hk((size_t)kv_cap * Hkv * HD), hv((size_t)kv_cap * Hkv * HD);
+        for (auto& v : hk) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hv) v = h_f2bf(dist(rng) * 0.5f);
+        __hip_bfloat16 *dkc = nullptr, *dvc = nullptr;
+        CHECK_HIP(hipMalloc(&dkc, hk.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dvc, hv.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(dkc, hk.data(), hk.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvc, hv.data(), hv.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        std::vector<__hip_bfloat16*> h_kp(B, dkc), h_vp(B, dvc);
+        __hip_bfloat16 **dk_ptrs = nullptr, **dv_ptrs = nullptr;
+        CHECK_HIP(hipMalloc(&dk_ptrs, (size_t)B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMalloc(&dv_ptrs, (size_t)B * sizeof(__hip_bfloat16*)));
+        CHECK_HIP(hipMemcpy(dk_ptrs, h_kp.data(), (size_t)B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dv_ptrs, h_vp.data(), (size_t)B * sizeof(__hip_bfloat16*), hipMemcpyHostToDevice));
+
+        const int32_t h_pos[4] = {2048, 64, 0, 2300};
+        int32_t* d_pos = nullptr;
+        CHECK_HIP(hipMalloc(&d_pos, (size_t)B * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_pos, h_pos, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        ink::MuseGlimmerAttnSplitkScratch sk{};
+        sk.max_T = 16;
+        sk.max_Hq = Hq;
+        sk.max_splits = ink::kMgAttnMaxSplits;
+        CHECK_HIP(hipMalloc(&sk.m, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.l, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.o, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * HD * sizeof(float)));
+
+        std::vector<__hip_bfloat16> hq((size_t)B * Hq * HD), hg((size_t)B * Hq * HD);
+        for (auto& v : hq) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hg) v = h_f2bf(dist(rng));
+        const size_t qbytes = hq.size() * sizeof(__hip_bfloat16);
+        __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dout_ref = nullptr, *dout_sk = nullptr;
+        CHECK_HIP(hipMalloc(&dq, qbytes));
+        CHECK_HIP(hipMalloc(&dg, qbytes));
+        CHECK_HIP(hipMalloc(&dout_ref, qbytes));
+        CHECK_HIP(hipMalloc(&dout_sk, qbytes));
+        CHECK_HIP(hipMemcpy(dq, hq.data(), qbytes, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg, hg.data(), qbytes, hipMemcpyHostToDevice));
+
+        for (int sw : {0, 2048}) {
+            ink::launch_mg_attn_gated_batch(dq, dg, dk_ptrs, dv_ptrs, dout_ref, d_pos, B, Hq, Hkv, HD, kv_cap, sw, stream, nullptr);
+            ink::launch_mg_attn_gated_batch(dq, dg, dk_ptrs, dv_ptrs, dout_sk, d_pos, B, Hq, Hkv, HD, kv_cap, sw, stream, &sk);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> href(hq.size()), hsk(hq.size());
+            CHECK_HIP(hipMemcpy(href.data(), dout_ref, qbytes, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hsk.data(), dout_sk, qbytes, hipMemcpyDeviceToHost));
+            std::vector<float> fref(hq.size()), fsk(hq.size());
+            for (size_t i = 0; i < hq.size(); ++i) {
+                fref[i] = h_bf2f(href[i]);
+                fsk[i] = h_bf2f(hsk[i]);
+            }
+            check_close(sw == 0 ? "mg_attn_batch_gqa_splitk_global" : "mg_attn_batch_gqa_splitk_swa", fsk, fref, 1e-3f, 1e-3f);
+        }
+
+        CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg)); CHECK_HIP(hipFree(dout_ref)); CHECK_HIP(hipFree(dout_sk));
+        CHECK_HIP(hipFree(dk_ptrs)); CHECK_HIP(hipFree(dv_ptrs)); CHECK_HIP(hipFree(d_pos));
+        CHECK_HIP(hipFree(sk.m)); CHECK_HIP(hipFree(sk.l)); CHECK_HIP(hipFree(sk.o));
+        CHECK_HIP(hipFree(dkc)); CHECK_HIP(hipFree(dvc));
+    }
+
+    {
         const int N = 4096;
         std::vector<__hip_bfloat16> ha(N), hb(N);
         std::vector<float> ref(N);
