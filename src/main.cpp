@@ -132,6 +132,7 @@ struct GenericRunOptions {
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
+    ink::PrefillScoutConfig scout_cfg;
     ink::PapAceConfig pap_ace_cfg;
     bool verbose = false, loop_stop = true, dashboard = false;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -470,6 +471,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         scfg.loop_tool_threshold = o.loop_tool_threshold;
         scfg.default_top_k = o.default_top_k;
         scfg.default_reserve_answer_tokens = o.default_reserve_answer_tokens;
+        scfg.scout_cfg = o.scout_cfg;
         scfg.pap_ace_cfg = o.pap_ace_cfg;
         ink::run_openai_server<ink::OpenAIServer<ink::GenericTransformerModel>>(
             model, tok, scfg, [&](ink::OpenAIServer<ink::GenericTransformerModel>& server) {
@@ -1754,6 +1756,9 @@ int main(int argc, char** argv) {
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
     ink::PapAceConfig pap_ace_cfg;
+    bool mask_historical_tools = false;
+    int mask_historical_tools_keep = 2;
+    bool mask_historical_tools_keep_explicit = false;
     bool verbose = false;
     bool loop_stop = true;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -1942,6 +1947,27 @@ int main(int argc, char** argv) {
         else if (a == "--pap-ace-interval" && i + 1 < argc) pap_ace_cfg.interval = std::stoi(argv[++i]);
         else if (a == "--pap-ace-threshold" && i + 1 < argc) pap_ace_cfg.ce_threshold = std::stof(argv[++i]);
         else if (a == "--pap-ace-max-probe-tokens" && i + 1 < argc) pap_ace_cfg.max_probe_tokens = std::stoi(argv[++i]);
+        else if (a == "--mask-historical-tools") mask_historical_tools = true;
+        else if (a == "--mask-historical-tools-keep") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --mask-historical-tools-keep requires an integer in 1..4\n");
+                return 1;
+            }
+            try {
+                size_t pos = 0;
+                const std::string raw = argv[++i];
+                const int parsed_k = std::stoi(raw, &pos);
+                if (pos != raw.size()) {
+                    fprintf(stderr, "Error: invalid --mask-historical-tools-keep '%s' (expected integer in 1..4)\n", raw.c_str());
+                    return 1;
+                }
+                mask_historical_tools_keep = ink::clamp_tool_mask_keep(parsed_k);
+                mask_historical_tools_keep_explicit = true;
+            } catch (...) {
+                fprintf(stderr, "Error: invalid --mask-historical-tools-keep '%s' (expected integer in 1..4)\n", argv[i]);
+                return 1;
+            }
+        }
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
         else if (a == "--loop-nudge") loop_nudge = true;
@@ -2474,6 +2500,8 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
+                    "  --mask-historical-tools       Opt-in message-level masking of historical tool-response bodies before tokenization (default: off)\n"
+                    "  --mask-historical-tools-keep <N> Number of latest tool-response bodies to preserve verbatim when masking (default: 2, range: 1..4)\n"
                     "  --head-screen          Certified lossless LM-head screen (Qwen4 CUDA, NemoChonk Metal; keeps exact argmax parity)\n"
                     "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
                     "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
@@ -2573,6 +2601,18 @@ int main(int argc, char** argv) {
     if (const char* ev = std::getenv("WARPGRID_PREFILL_SCOUT_MIN_TOKENS"); ev && ev[0] != '\0') {
         pm.scout.min_tokens = std::atoi(ev);
     }
+    if (!mask_historical_tools) {
+        if (const char* ev = std::getenv("WARPGRID_MASK_HISTORICAL_TOOLS"); ev && ev[0] == '1') {
+            mask_historical_tools = true;
+        }
+    }
+    if (!mask_historical_tools_keep_explicit) {
+        if (const char* ev = std::getenv("WARPGRID_MASK_HISTORICAL_TOOLS_KEEP"); ev && ev[0] != '\0') {
+            mask_historical_tools_keep = ink::clamp_tool_mask_keep(std::atoi(ev));
+        }
+    }
+    pm.scout.mask_historical_tools = mask_historical_tools;
+    pm.scout.mask_historical_tools_keep = ink::clamp_tool_mask_keep(mask_historical_tools_keep);
     const int prefill_topk = pm.prefill_topk;
     const int prefill_exact_tail = pm.prefill_exact_tail;
     (void)prefill_topk;
@@ -2835,6 +2875,7 @@ int main(int argc, char** argv) {
             o.default_dry_penalty_last_n = default_dry_penalty_last_n;
             o.default_thinking_budget = default_thinking_budget;
             o.default_reserve_answer_tokens = default_reserve_answer_tokens;
+            o.scout_cfg = scout_cfg;
             o.pap_ace_cfg = ink::clamp_pap_ace_config(pap_ace_cfg);
             o.verbose = verbose;
             o.loop_stop = loop_stop;
@@ -3154,6 +3195,7 @@ int main(int argc, char** argv) {
             server.set_drain_timeout_ms(drain_timeout_ms);
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
+            server.set_prefill_scout(scout_cfg);
             server.set_expert_pool_client(ds_expert_pool_guard.client.get());
             ink::SignalShutdownGuard sig_guard(server);
             server.run();

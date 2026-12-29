@@ -1,5 +1,6 @@
 #pragma once
 
+#include "json.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -38,7 +39,147 @@ struct PrefillScoutConfig {
     int sink_tokens = 64;        // attention sink prefix always preserved
     int tail_tokens = 256;       // recent query suffix always preserved
     bool log_stats = true;       // log compression summary to stderr
+    bool mask_historical_tools = false;
+    int mask_historical_tools_keep = 2;
 };
+
+inline constexpr const char* kMaskedToolResponsePlaceholder = "[tool output omitted]";
+
+struct ToolMaskingConfig {
+    bool enabled = false;
+    int keep_latest = 2;
+};
+
+struct ToolMaskingStats {
+    int total_tool_messages = 0;
+    int masked_tool_messages = 0;
+    size_t original_bytes = 0;
+    size_t masked_bytes = 0;
+    bool applied = false;
+};
+
+inline int clamp_tool_mask_keep(int k) {
+    return std::clamp(k, 1, 4);
+}
+
+inline bool parse_tool_masking_config(const json::Value& req,
+                                      const PrefillScoutConfig& defaults,
+                                      ToolMaskingConfig& out,
+                                      std::string& out_err,
+                                      std::string& out_param) {
+    out.enabled = defaults.mask_historical_tools;
+    out.keep_latest = clamp_tool_mask_keep(defaults.mask_historical_tools_keep);
+    out_err.clear();
+    out_param.clear();
+    if (!req.is_object()) return true;
+
+    auto find_field = [&](const char* key) -> const json::Value* {
+        if (req.contains(key) && req[key].type != json::Value::Null) {
+            return &req[key];
+        }
+        if (req.contains("extra_body") && req["extra_body"].is_object()) {
+            const auto& eb = req["extra_body"];
+            if (eb.contains(key) && eb[key].type != json::Value::Null) {
+                return &eb[key];
+            }
+        }
+        return nullptr;
+    };
+
+    if (const json::Value* v = find_field("mask_historical_tools")) {
+        if (!v->is_bool()) {
+            out_err = "'mask_historical_tools' must be a boolean";
+            out_param = "mask_historical_tools";
+            return false;
+        }
+        out.enabled = v->as_bool(false);
+    }
+
+    if (const json::Value* v = find_field("mask_historical_tools_keep")) {
+        if (!v->is_number()) {
+            out_err = "'mask_historical_tools_keep' must be an integer";
+            out_param = "mask_historical_tools_keep";
+            return false;
+        }
+        const double d = v->as_double(0.0);
+        if (!std::isfinite(d) || std::floor(d) != d) {
+            out_err = "'mask_historical_tools_keep' must be an integer";
+            out_param = "mask_historical_tools_keep";
+            return false;
+        }
+        const int clamped = (d < 1.0) ? 1 : ((d > 4.0) ? 4 : static_cast<int>(d));
+        out.keep_latest = clamped;
+    }
+
+    return true;
+}
+
+inline ToolMaskingStats mask_historical_tool_responses(json::Value& req,
+                                                       const ToolMaskingConfig& cfg) {
+    ToolMaskingStats stats;
+    if (!cfg.enabled || !req.is_object() ||
+        !req.contains("messages") || !req["messages"].is_array()) {
+        return stats;
+    }
+
+    struct Target {
+        size_t msg_idx = 0;
+        int block_idx = -1;
+    };
+    auto& msgs = req["messages"].arr;
+    std::vector<Target> targets;
+    targets.reserve(msgs.size());
+
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) continue;
+        const std::string& role = m["role"].as_str();
+        if (role == "tool") {
+            targets.push_back(Target{i, -1});
+        } else if (role == "user" && m.contains("content") && m["content"].is_array()) {
+            const auto& blocks = m["content"].arr;
+            for (size_t b = 0; b < blocks.size(); ++b) {
+                const auto& blk = blocks[b];
+                if (blk.is_object() && blk.contains("type") && blk["type"].is_string() &&
+                    blk["type"].as_str() == "tool_result") {
+                    targets.push_back(Target{i, static_cast<int>(b)});
+                }
+            }
+        }
+    }
+
+    stats.total_tool_messages = static_cast<int>(targets.size());
+    const int keep = clamp_tool_mask_keep(cfg.keep_latest);
+    if (stats.total_tool_messages <= keep) {
+        return stats;
+    }
+
+    const int mask_count = stats.total_tool_messages - keep;
+    const std::string placeholder(kMaskedToolResponsePlaceholder);
+
+    for (int t = 0; t < mask_count; ++t) {
+        const Target& tgt = targets[static_cast<size_t>(t)];
+        json::Value& holder = (tgt.block_idx < 0)
+            ? msgs[tgt.msg_idx]
+            : msgs[tgt.msg_idx]["content"].arr[static_cast<size_t>(tgt.block_idx)];
+
+        size_t orig_len = 0;
+        if (holder.contains("content") && !holder["content"].is_null()) {
+            if (holder["content"].is_string()) {
+                orig_len = holder["content"].as_str().size();
+            } else {
+                orig_len = json::dump(holder["content"]).size();
+            }
+        }
+        stats.original_bytes += orig_len;
+        stats.masked_bytes += placeholder.size();
+        holder["content"] = json::Value{json::Value::String, false, 0, placeholder};
+        ++stats.masked_tool_messages;
+    }
+
+    stats.applied = (stats.masked_tool_messages > 0);
+    return stats;
+}
 
 struct PrefillScoutResult {
     std::vector<int32_t> pruned_tokens;
@@ -67,6 +208,7 @@ public:
         cfg_.chunk_size = std::max(8, cfg_.chunk_size);
         cfg_.sink_tokens = std::max(0, cfg_.sink_tokens);
         cfg_.tail_tokens = std::max(0, cfg_.tail_tokens);
+        cfg_.mask_historical_tools_keep = clamp_tool_mask_keep(cfg_.mask_historical_tools_keep);
         external_backend_desc_.clear();
         if (!cfg_.mode.empty() && cfg_.mode != "fast") {
             probe_external_model(cfg_.mode, external_backend_desc_);
@@ -75,6 +217,8 @@ public:
 
     const PrefillScoutConfig& config() const { return cfg_; }
     bool enabled() const { return !cfg_.mode.empty() && cfg_.keep_ratio < 0.999f; }
+    bool mask_historical_tools_enabled() const { return cfg_.mask_historical_tools; }
+    int mask_historical_tools_keep() const { return cfg_.mask_historical_tools_keep; }
     const std::string& external_backend_desc() const { return external_backend_desc_; }
 
     void set_external_scorer(ChunkScorerFn fn) { external_scorer_ = std::move(fn); }

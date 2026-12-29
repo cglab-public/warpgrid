@@ -19028,6 +19028,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_gumbo_spec.inc"
 #include "test_nemochonk_prefill_plan.inc"
 #include "test_pap_ace.inc"
+#include "test_mask_historical_tools.inc"
 #include "treestack.hpp"
 #include "test_treestack_and_gumbo.inc"
 
@@ -48272,6 +48273,10 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
     run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
     run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
+    run_test("mask_historical_tools_config_defaults_and_parsing", mask_historical_tools_tests::test_config_defaults_and_parsing);
+    run_test("mask_historical_tools_openai_and_anthropic_masking_keep_k_and_utf8", mask_historical_tools_tests::test_openai_and_anthropic_masking_keep_k_and_utf8);
+    run_test("mask_historical_tools_realistic_multiturn_trace_kv_reduction", mask_historical_tools_tests::test_realistic_multiturn_trace_kv_reduction);
+    run_test("mask_historical_tools_openai_server_http_masking_openai_and_anthropic", mask_historical_tools_tests::test_openai_server_http_masking_openai_and_anthropic);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -5,6 +5,7 @@
 #include "dsml_stream.hpp"
 #include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
+#include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
 #include "vision_preprocess.hpp"
@@ -75,6 +76,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     Tokenizer& tok_;
     DeepSeekSsdSlotCache* ssd_cache_ = nullptr;
     float default_temp_ = 1.0f;
+    PrefillScout prefill_scout_;
     int default_top_k_ = kDefaultTopK;
     int default_thinking_budget_ = 0;
     int default_reserve_answer_tokens_ = 0;
@@ -2469,8 +2471,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     bool encode_chat_tokens_for_request(const json::Value& chat_req,
                                         std::vector<int32_t>& out_tokens,
                                         std::string& out_err) {
+        ToolMaskingConfig tm_cfg;
+        std::string tm_param;
+        if (!parse_tool_masking_config(chat_req, prefill_scout_.config(), tm_cfg, out_err, tm_param)) {
+            return false;
+        }
+        json::Value masked_req;
+        const json::Value* eff_req = &chat_req;
+        if (tm_cfg.enabled) {
+            masked_req = chat_req;
+            mask_historical_tool_responses(masked_req, tm_cfg);
+            eff_req = &masked_req;
+        }
         std::vector<PreprocessedImage> images;
-        if (!extract_and_preprocess_deepseek_images(chat_req, images, model_.vision_preprocess_spec())) {
+        if (!extract_and_preprocess_deepseek_images(*eff_req, images, model_.vision_preprocess_spec())) {
             out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
             return false;
         }
@@ -2482,7 +2496,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         img_counts.reserve(images.size());
         for (const auto& img : images) img_counts.push_back(img.num_tokens());
         const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
-        out_tokens = tok_.encode(tok_.render_chat_for_format(chat_req, counts));
+        out_tokens = tok_.encode(tok_.render_chat_for_format(*eff_req, counts));
         return true;
     }
 
@@ -2554,6 +2568,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             send_api_error(400, rf_err, "invalid_request_error", "invalid_request", "response_format");
             return;
         }
+        ToolMaskingConfig tm_cfg;
+        std::string tm_err, tm_param;
+        if (!parse_tool_masking_config(req, prefill_scout_.config(), tm_cfg, tm_err, tm_param)) {
+            send_api_error(400, tm_err, "invalid_request_error", "invalid_request", tm_param);
+            return;
+        }
         auto st = std::make_shared<RequestState>();
         st->client_fd.store(fd, std::memory_order_relaxed);
         struct ClientFdGuard {
@@ -2578,7 +2598,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        if (!extract_and_preprocess_deepseek_images(req, st->images, model_.vision_preprocess_spec())) {
+        json::Value masked_req;
+        const json::Value* eff_req = &req;
+        if (tm_cfg.enabled) {
+            masked_req = req;
+            ToolMaskingStats tm_stats = mask_historical_tool_responses(masked_req, tm_cfg);
+            if (tm_stats.applied && prefill_scout_.config().log_stats) {
+                fprintf(stderr, "[warpgrid-scout] tool-mask: %d/%d masked (%zu -> %zu bytes, keep=%d)\n",
+                        tm_stats.masked_tool_messages, tm_stats.total_tool_messages,
+                        tm_stats.original_bytes, tm_stats.masked_bytes, tm_cfg.keep_latest);
+            }
+            eff_req = &masked_req;
+        }
+
+        if (!extract_and_preprocess_deepseek_images(*eff_req, st->images, model_.vision_preprocess_spec())) {
             send_api_error(400, "invalid or unsupported image_url (base64 data:image/... URLs only)",
                            "invalid_request_error", "invalid_image", "messages");
             return;
@@ -2591,7 +2624,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         std::vector<int> img_counts;
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
-        std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
+        std::string prompt = tok_.render_chat_for_format(*eff_req, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
         const int32_t think_start = (tok_.think_start_id >= 0) ? tok_.think_start_id : tok_.thinking_id;
         const int32_t think_end = (tok_.think_end_id >= 0) ? tok_.think_end_id : tok_.thinking_end_id;
@@ -3229,6 +3262,10 @@ public:
           default_thinking_budget_(std::max(0, default_thinking_budget)),
           default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)) {
         set_keepalive_interval_ms(kDefaultDeepSeekKeepaliveMs);
+    }
+
+    void set_prefill_scout(const PrefillScoutConfig& cfg) {
+        prefill_scout_.configure(cfg);
     }
 
     size_t pending_count() {

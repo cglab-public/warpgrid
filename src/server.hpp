@@ -2903,8 +2903,20 @@ class OpenAIServer : public HttpServerBase {
     bool encode_chat_tokens_for_request(const json::Value& chat_req,
                                         std::vector<int32_t>& out_tokens,
                                         std::string& out_err) {
+        ToolMaskingConfig tm_cfg;
+        std::string tm_param;
+        if (!parse_tool_masking_config(chat_req, prefill_scout_.config(), tm_cfg, out_err, tm_param)) {
+            return false;
+        }
+        json::Value masked_req;
+        const json::Value* eff_req = &chat_req;
+        if (tm_cfg.enabled) {
+            masked_req = chat_req;
+            mask_historical_tool_responses(masked_req, tm_cfg);
+            eff_req = &masked_req;
+        }
         std::vector<PreprocessedImage> images;
-        if (!preprocess_request_images(model_, chat_req, images)) {
+        if (!preprocess_request_images(model_, *eff_req, images)) {
             out_err = "invalid or unsupported image_url (base64 data:image/... URLs only)";
             return false;
         }
@@ -2920,15 +2932,15 @@ class OpenAIServer : public HttpServerBase {
         for (const auto& img : images) img_grids.push_back({img.grid_h, img.grid_w});
         const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
         const std::vector<std::pair<int,int>>* grids = img_grids.empty() ? nullptr : &img_grids;
-        const int req_max_tokens = resolve_requested_max_tokens(chat_req, model_.max_seq_len);
-        const int reserve_ans = parse_reserve_answer_tokens(chat_req, default_reserve_answer_tokens_);
+        const int req_max_tokens = resolve_requested_max_tokens(*eff_req, model_.max_seq_len);
+        const int reserve_ans = parse_reserve_answer_tokens(*eff_req, default_reserve_answer_tokens_);
         if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
-            Tokenizer::hy4_flash_skips_short_thinking(chat_req, req_max_tokens, reserve_ans)) {
-            json::Value direct_req = chat_req;
+            Tokenizer::hy4_flash_skips_short_thinking(*eff_req, req_max_tokens, reserve_ans)) {
+            json::Value direct_req = *eff_req;
             direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
             out_tokens = tok_.encode_chat(direct_req, counts, grids);
         } else {
-            out_tokens = tok_.encode_chat(chat_req, counts, grids);
+            out_tokens = tok_.encode_chat(*eff_req, counts, grids);
         }
         return true;
     }
@@ -3015,6 +3027,12 @@ class OpenAIServer : public HttpServerBase {
             send_api_error(400, rf_err, "invalid_request_error", "invalid_request", "response_format");
             return;
         }
+        ToolMaskingConfig tm_cfg;
+        std::string tm_err, tm_param;
+        if (!parse_tool_masking_config(req, prefill_scout_.config(), tm_cfg, tm_err, tm_param)) {
+            send_api_error(400, tm_err, "invalid_request_error", "invalid_request", tm_param);
+            return;
+        }
         auto st = std::make_shared<RequestState>();
         st->client_fd.store(fd, std::memory_order_relaxed);
         struct ClientFdGuard {
@@ -3053,7 +3071,20 @@ class OpenAIServer : public HttpServerBase {
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
-        if (!preprocess_request_images(model_, req, st->images)) {
+        json::Value masked_req;
+        const json::Value* eff_req = &req;
+        if (tm_cfg.enabled) {
+            masked_req = req;
+            ToolMaskingStats tm_stats = mask_historical_tool_responses(masked_req, tm_cfg);
+            if (tm_stats.applied && prefill_scout_.config().log_stats) {
+                fprintf(stderr, "[warpgrid-scout] tool-mask: %d/%d masked (%zu -> %zu bytes, keep=%d)\n",
+                        tm_stats.masked_tool_messages, tm_stats.total_tool_messages,
+                        tm_stats.original_bytes, tm_stats.masked_bytes, tm_cfg.keep_latest);
+            }
+            eff_req = &masked_req;
+        }
+
+        if (!preprocess_request_images(model_, *eff_req, st->images)) {
             send_api_error(400, "invalid or unsupported image_url (base64 data:image/... URLs only)",
                            "invalid_request_error", "invalid_image", "messages");
             return;
@@ -3070,15 +3101,15 @@ class OpenAIServer : public HttpServerBase {
         img_grids.reserve(st->images.size());
         for (const auto& img : st->images) img_grids.push_back({img.grid_h, img.grid_w});
         const std::vector<std::pair<int,int>>* grids = img_grids.empty() ? nullptr : &img_grids;
-        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        const int reserve_ans = parse_reserve_answer_tokens(*eff_req, default_reserve_answer_tokens_);
         const std::vector<int>* counts = img_counts.empty() ? nullptr : &img_counts;
         if (tok_.chat_template == Tokenizer::ChatTemplate::Hy4Flash &&
-            Tokenizer::hy4_flash_skips_short_thinking(req, st->max_tokens, reserve_ans)) {
-            json::Value direct_req = req;
+            Tokenizer::hy4_flash_skips_short_thinking(*eff_req, st->max_tokens, reserve_ans)) {
+            json::Value direct_req = *eff_req;
             direct_req.obj["reasoning_effort"] = json::parse("\"no_think\"");
             st->prompt_ids = tok_.encode_chat(direct_req, counts, grids);
         } else {
-            st->prompt_ids = tok_.encode_chat(req, counts, grids);
+            st->prompt_ids = tok_.encode_chat(*eff_req, counts, grids);
         }
         st->think_tracker.configure(
             tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,

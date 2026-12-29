@@ -519,6 +519,40 @@ inline bool translate_anthropic_messages_request(const json::Value& req,
         }
     }
 
+    auto find_mask_field = [&](const char* key) -> const json::Value* {
+        if (req.contains(key) && !req[key].is_null()) {
+            return &req[key];
+        }
+        if (req.contains("extra_body") && req["extra_body"].is_object()) {
+            const auto& eb = req["extra_body"];
+            if (eb.contains(key) && !eb[key].is_null()) {
+                return &eb[key];
+            }
+        }
+        return nullptr;
+    };
+
+    if (const json::Value* v = find_mask_field("mask_historical_tools")) {
+        if (!v->is_bool()) {
+            out_err = "'mask_historical_tools' must be a boolean";
+            return false;
+        }
+        out["mask_historical_tools"] = *v;
+    }
+
+    if (const json::Value* v = find_mask_field("mask_historical_tools_keep")) {
+        if (!v->is_number()) {
+            out_err = "'mask_historical_tools_keep' must be an integer";
+            return false;
+        }
+        const double d = v->as_double(0.0);
+        if (!std::isfinite(d) || std::floor(d) != d) {
+            out_err = "'mask_historical_tools_keep' must be an integer";
+            return false;
+        }
+        out["mask_historical_tools_keep"] = *v;
+    }
+
     return true;
 }
 
