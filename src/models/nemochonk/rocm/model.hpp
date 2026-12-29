@@ -183,6 +183,10 @@ struct NemoChonkMtpDraftHead {
     uint8_t* d_q4_w = nullptr;
     uint16_t* d_q4_sc = nullptr;
     NemoChonkLinearWeight exl3_hot;
+    __hip_bfloat16* pca_u_t_bf16 = nullptr;
+    __hip_bfloat16* pca_v_bf16 = nullptr;
+    __hip_bfloat16* d_pca_tmp_bf16 = nullptr;
+    int pca_rank = 0;
 };
 
 struct NemoChonkMtpWeights {
@@ -349,6 +353,7 @@ public:
     bool spec_ngram = false;
     bool disable_vision = false;
     std::string eagle3_path;
+    std::string draft_pca_head_path;
     int mtp_draft_vocab = -1;
     double model_load_s = 0.0;
     uint64_t cold_hits = 0;
@@ -358,6 +363,12 @@ public:
 
     hipblasHandle_t hipblas = nullptr;
     hipStream_t stream = nullptr;
+    hipStream_t moe_stream = nullptr;
+    hipblasHandle_t moe_hipblas = nullptr;
+    hipEvent_t moe_fork_event = nullptr;
+    hipEvent_t moe_join_event = nullptr;
+    bool dual_stream_moe = false;
+    int common_prefix_pages = 0;
     hipEvent_t cold_router_event = nullptr;
     std::vector<int> cold_shard_fds;
     uint8_t* h_cold_stage_pinned = nullptr;
@@ -406,7 +417,8 @@ public:
     std::vector<hipGraphExec_t> batch_graph_execs;
     std::vector<bool> batch_graph_captured;
     std::vector<bool> batch_graph_warmed;
-    std::unordered_map<int, hipGraphExec_t> ragged_verify_graph_execs;
+    std::vector<int> batch_graph_prefix_pages;
+    std::unordered_map<uint64_t, hipGraphExec_t> ragged_verify_graph_execs;
     uint64_t hip_graph_exl3_gen = 0ull;
     std::vector<void*> owned_allocs;
     std::unordered_map<void*, size_t> alloc_sizes;
@@ -640,7 +652,7 @@ public:
     int prefill_mega_chunk_size() const { return max_chunk; }
     int vision_patch_size() const { return 14; }
     int vision_merge_size() const { return 2; }
-    void set_common_prefix_pages(int) {}
+    void set_common_prefix_pages(int pages) { common_prefix_pages = pages > 0 ? pages : 0; }
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
     void spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {
@@ -743,10 +755,11 @@ private:
     void read_cold_experts_parallel(const std::vector<std::pair<NemoChonkColdExpertSpans, uint8_t*>>& reqs);
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub, bool ids_already_copied = false);
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
-    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, int e_start_override = -1, int e_count_override = -1);
+    void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, int e_start_override = -1, int e_count_override = -1, hipStream_t st_override = nullptr);
+    void run_moe_mxfp4_routed(NemoChonkBlockWeights& bw, int T, hipStream_t st, bool is_batch_decode);
     void invalidate_graphs_if_scratch_changed();
-    void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false);
-    void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K);
+    void linear_proj(int T, const __hip_bfloat16* x, const NemoChonkLinearWeight& W, __hip_bfloat16* y, bool apply_clamped_relu2 = false, hipStream_t st_override = nullptr, hipblasHandle_t blas_override = nullptr);
+    void linear_bf16_to_f32(int T, const __hip_bfloat16* x, const __hip_bfloat16* W, float* y, int N, int K, hipStream_t st_override = nullptr, hipblasHandle_t blas_override = nullptr);
     void lm_head_proj(int T, const __hip_bfloat16* x, float* y);
     void mtp_draft_lm_head_proj(int T, const __hip_bfloat16* x, float* y);
     void run_mtp_draft_argmax(const __hip_bfloat16* x, int32_t* d_out_tok);

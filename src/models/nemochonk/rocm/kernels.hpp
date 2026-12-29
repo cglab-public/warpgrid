@@ -2,6 +2,7 @@
 #include "sampling.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 #include <cstdint>
 
 namespace ink {
@@ -97,6 +98,19 @@ void launch_nemochonk_bf16_linear_f32(
     int T,
     int N,
     int K,
+    hipStream_t stream);
+
+void launch_nemochonk_pca_lm_head_f32(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* u_r_t,
+    const __hip_bfloat16* v_r,
+    __hip_bfloat16* tmp_r,
+    float* y_f32,
+    int M,
+    int V,
+    int H,
+    int rank,
+    hipblasHandle_t hipblas,
     hipStream_t stream);
 
 void launch_nemochonk_mxfp8_linear(

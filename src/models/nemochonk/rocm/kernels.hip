@@ -3741,6 +3741,73 @@ void launch_nemochonk_bf16_gemv_f32(
     launch_nemochonk_bf16_linear_f32(x, W, y, 1, N, K, stream);
 }
 
+void launch_nemochonk_pca_lm_head_f32(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* u_r_t,
+    const __hip_bfloat16* v_r,
+    __hip_bfloat16* tmp_r,
+    float* y_f32,
+    int M,
+    int V,
+    int H,
+    int rank,
+    hipblasHandle_t hipblas,
+    hipStream_t stream) {
+    if (M <= 0 || V <= 0 || H <= 0 || rank <= 0) return;
+    auto run_u_chunked = [&]() {
+        for (int off = 0; off < M; off += 8) {
+            const int chunk = (M - off < 8) ? (M - off) : 8;
+            launch_nemochonk_bf16_linear(
+                x + (size_t)off * (size_t)H,
+                u_r_t,
+                tmp_r + (size_t)off * (size_t)rank,
+                chunk, rank, H, stream, false, 16.0f);
+        }
+    };
+    auto run_v_chunked = [&]() {
+        for (int off = 0; off < M; off += 8) {
+            const int chunk = (M - off < 8) ? (M - off) : 8;
+            launch_nemochonk_bf16_linear_f32(
+                tmp_r + (size_t)off * (size_t)rank,
+                v_r,
+                y_f32 + (size_t)off * (size_t)V,
+                chunk, V, rank, stream);
+        }
+    };
+    if ((M >= 1 && M <= 8) || hipblas == nullptr) {
+        run_u_chunked();
+        run_v_chunked();
+        return;
+    }
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    (void)hipblasSetStream(hipblas, stream);
+    hipblasStatus_t s1 = hipblasGemmEx(
+        hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+        rank, M, H,
+        &alpha,
+        u_r_t, HIP_R_16BF, H,
+        x, HIP_R_16BF, H,
+        &beta,
+        tmp_r, HIP_R_16BF, rank,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    if (s1 != HIPBLAS_STATUS_SUCCESS) {
+        run_u_chunked();
+    }
+    hipblasStatus_t s2 = hipblasGemmEx(
+        hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+        V, M, rank,
+        &alpha,
+        v_r, HIP_R_16BF, rank,
+        tmp_r, HIP_R_16BF, rank,
+        &beta,
+        y_f32, HIP_R_32F, V,
+        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    if (s2 != HIPBLAS_STATUS_SUCCESS) {
+        run_v_chunked();
+    }
+}
+
 template <typename OutT, bool ApplyRelu2, int M_TILE>
 __global__ void nemochonk_mxfp8_linear_wmma_gfx11_kernel(
     const __hip_bfloat16* __restrict__ x,

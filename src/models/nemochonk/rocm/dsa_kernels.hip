@@ -250,6 +250,108 @@ __device__ __forceinline__ uint32_t dsa_f32_to_ordered_u32(float v) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+template <int kHeads, int kQ>
+__global__ void nemochonk_indexer_score_grouped_prefix_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_scaled,
+    const uint8_t* __restrict__ k_cache,
+    float* __restrict__ score_scratch,
+    int t_offset,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int topk,
+    int max_seq_len,
+    uint8_t* const* __restrict__ k_cache_ptrs,
+    const int32_t* __restrict__ d_slots,
+    int shared_prefix_len) {
+    const int t_base = t_offset + blockIdx.y * kQ;
+    const int base_pos = d_pos ? d_pos[0] : start_pos;
+    int scan_len[kQ];
+    bool active[kQ];
+    bool any_active = false;
+    #pragma unroll
+    for (int qi = 0; qi < kQ; ++qi) {
+        int t = t_base + qi;
+        int pos = d_slots ? d_pos[t] : (base_pos + t);
+        scan_len[qi] = pos + 1;
+        active[qi] = (scan_len[qi] > topk);
+        if (active[qi]) any_active = true;
+    }
+    if (!any_active) return;
+
+    __shared__ float s_lut[256];
+    __shared__ float s_q[kQ][kHeads][128];
+    __shared__ float s_w[kQ][kHeads];
+
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_lut[i] = dsa_fp8_e4m3_to_f32((uint8_t)i);
+    }
+    __syncthreads();
+
+    const int q_elems = kQ * kHeads * 128;
+    const uint8_t* q_base = q_fp8 + (int64_t)t_base * kHeads * 128;
+    for (int idx = threadIdx.x; idx < q_elems; idx += blockDim.x) {
+        int qi = idx / (kHeads * 128);
+        int rem = idx - qi * (kHeads * 128);
+        s_q[qi][rem >> 7][rem & 127] = s_lut[q_base[idx]];
+    }
+    if (threadIdx.x < kQ * kHeads) {
+        int qi = threadIdx.x / kHeads;
+        int h = threadIdx.x - qi * kHeads;
+        s_w[qi][h] = w_scaled[(int64_t)(t_base + qi) * kHeads + h];
+    }
+    __syncthreads();
+
+    const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t_base]] : k_cache;
+    const int j_start = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j_stride = gridDim.x * blockDim.x;
+
+    for (int j = j_start; j < shared_prefix_len; j += j_stride) {
+        const uint8_t* k_row = base_cache + (int64_t)j * kNemoChonkIndexerRowBytes;
+        const float s_k = *reinterpret_cast<const float*>(k_row + 128);
+        const uint32_t* k32 = reinterpret_cast<const uint32_t*>(k_row);
+
+        float acc[kQ][kHeads];
+        #pragma unroll
+        for (int qi = 0; qi < kQ; ++qi) {
+            #pragma unroll
+            for (int h = 0; h < kHeads; ++h) {
+                acc[qi][h] = 0.0f;
+            }
+        }
+        #pragma unroll 4
+        for (int g = 0; g < 32; ++g) {
+            uint32_t kv = k32[g];
+            int c0 = g * 4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float kf = s_lut[(kv >> (i * 8)) & 0xFFu];
+                int c = c0 + i;
+                #pragma unroll
+                for (int qi = 0; qi < kQ; ++qi) {
+                    #pragma unroll
+                    for (int h = 0; h < kHeads; ++h) {
+                        acc[qi][h] = fmaf(s_q[qi][h][c], kf, acc[qi][h]);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int qi = 0; qi < kQ; ++qi) {
+            if (active[qi] && j < scan_len[qi]) {
+                float total = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < kHeads; ++h) {
+                    float v = acc[qi][h] * s_k;
+                    if (v > 0.0f) total = fmaf(s_w[qi][h], v, total);
+                }
+                score_scratch[(int64_t)(t_base + qi) * max_seq_len + j] = total;
+            }
+        }
+    }
+}
+
 __global__ void nemochonk_indexer_score_kernel(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ w_scaled,
@@ -263,7 +365,8 @@ __global__ void nemochonk_indexer_score_kernel(
     int max_seq_len,
     uint8_t* const* __restrict__ k_cache_ptrs,
     const int32_t* __restrict__ d_slots,
-    const uint32_t* __restrict__ d_tree_ancestor_mask) {
+    const uint32_t* __restrict__ d_tree_ancestor_mask,
+    int j_begin) {
     int t = blockIdx.y;
     int base_pos = d_pos ? d_pos[0] : start_pos;
     int pos = d_slots ? d_pos[t] : (base_pos + t);
@@ -276,7 +379,7 @@ __global__ void nemochonk_indexer_score_kernel(
     }
     if (vis_len <= topk) return;
 
-    int j_start = blockIdx.x * blockDim.x + threadIdx.x;
+    int j_start = j_begin + blockIdx.x * blockDim.x + threadIdx.x;
     int j_stride = gridDim.x * blockDim.x;
     const uint8_t* base_cache = d_slots ? k_cache_ptrs[d_slots[t]] : k_cache;
 
@@ -1496,14 +1599,64 @@ void launch_nemochonk_indexer_score_topk(
     hipStream_t stream,
     uint8_t* const* k_cache_ptrs,
     const int32_t* d_slots,
-    const uint32_t* d_tree_ancestor_mask) {
+    const uint32_t* d_tree_ancestor_mask,
+    int shared_prefix_len) {
     int max_pos = (d_pos || d_slots) ? max_seq_len : (start_pos + T);
+    int prefix_use = 0;
+    if (T >= 2 && shared_prefix_len > 0 && head_dim == 128 && (n_heads == 4 || n_heads == 8) && d_tree_ancestor_mask == nullptr) {
+        prefix_use = (shared_prefix_len < max_pos) ? shared_prefix_len : max_pos;
+    }
     if (max_pos > topk) {
-        int score_blocks = (max_pos + 127) / 128;
-        if (score_blocks > 256) score_blocks = 256;
-        dim3 score_grid(score_blocks, T);
-        nemochonk_indexer_score_kernel<<<score_grid, 128, 0, stream>>>(
-            q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len, k_cache_ptrs, d_slots, d_tree_ancestor_mask);
+        if (prefix_use > 0) {
+            int p_blocks = (prefix_use + 63) / 64;
+            if (p_blocks > 512) p_blocks = 512;
+            const int max_q = (n_heads == 4) ? 4 : 2;
+            const int full = T / max_q;
+            const int rem = T - full * max_q;
+            auto launch_grp = [&](int t_off, int n_groups, int q_per_cta) {
+                dim3 p_grid(p_blocks, n_groups);
+                if (n_heads == 4) {
+                    if (q_per_cta == 4) {
+                        nemochonk_indexer_score_grouped_prefix_kernel<4, 4><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    } else if (q_per_cta == 3) {
+                        nemochonk_indexer_score_grouped_prefix_kernel<4, 3><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    } else if (q_per_cta == 2) {
+                        nemochonk_indexer_score_grouped_prefix_kernel<4, 2><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    } else {
+                        nemochonk_indexer_score_grouped_prefix_kernel<4, 1><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    }
+                } else {
+                    if (q_per_cta == 2) {
+                        nemochonk_indexer_score_grouped_prefix_kernel<8, 2><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    } else {
+                        nemochonk_indexer_score_grouped_prefix_kernel<8, 1><<<p_grid, 64, 0, stream>>>(
+                            q_fp8, w_scaled, k_cache, score_scratch, t_off, start_pos, d_pos, topk, max_seq_len,
+                            k_cache_ptrs, d_slots, prefix_use);
+                    }
+                }
+            };
+            if (full > 0) launch_grp(0, full, max_q);
+            if (rem > 0) launch_grp(full * max_q, 1, rem);
+        }
+        int tail_len = max_pos - prefix_use;
+        if (tail_len > 0) {
+            int score_blocks = (tail_len + 127) / 128;
+            if (score_blocks > 256) score_blocks = 256;
+            dim3 score_grid(score_blocks, T);
+            nemochonk_indexer_score_kernel<<<score_grid, 128, 0, stream>>>(
+                q_fp8, w_scaled, k_cache, score_scratch, start_pos, d_pos, n_heads, head_dim, topk, max_seq_len,
+                k_cache_ptrs, d_slots, d_tree_ancestor_mask, prefix_use);
+        }
     }
     nemochonk_indexer_select_topk_kernel<<<T, 256, 0, stream>>>(
         score_scratch, topk_indices, start_pos, d_pos, topk, max_seq_len, d_slots, d_tree_ancestor_mask);

@@ -11,6 +11,15 @@
 
 namespace ink {
 
+bool nemochonk_rocm_load_pca_lm_head_host(
+    const std::string& pca_path,
+    int expected_hidden,
+    int max_vocab,
+    std::vector<__hip_bfloat16>& h_u_t,
+    std::vector<__hip_bfloat16>& h_v,
+    int& out_rank,
+    int& out_vocab);
+
 struct NemoChonkDf2Mxfp4Weight {
     uint8_t* data = nullptr;
     uint8_t* scale = nullptr;
@@ -61,6 +70,13 @@ public:
     std::vector<NemoChonkDf2Mxfp4Layer> q_layers;
     float* d_logits_f32 = nullptr;
 
+    __hip_bfloat16* pca_u_t_bf16 = nullptr;
+    __hip_bfloat16* pca_v_bf16 = nullptr;
+    __hip_bfloat16* d_pca_tmp_bf16 = nullptr;
+    int pca_rank = 0;
+    int pca_vocab = 0;
+    bool use_pca_lm_head = false;
+
     ~NemoChonkDFlash2Rocm() = default;
 
     void load(const std::string& df2_dir,
@@ -75,7 +91,8 @@ public:
               hipblasHandle_t shared_hipblas,
               hipStream_t shared_stream,
               int max_ctx_chunk,
-              int n_slots);
+              int n_slots,
+              const std::string& pca_head_path = "");
 
     void reset_slot(int slot_id);
     void preallocate_exl3_lm_head_scratch();

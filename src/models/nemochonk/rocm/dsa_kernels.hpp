@@ -61,7 +61,8 @@ void launch_nemochonk_indexer_score_topk(
     hipStream_t stream,
     uint8_t* const* k_cache_ptrs = nullptr,
     const int32_t* d_slots = nullptr,
-    const uint32_t* d_tree_ancestor_mask = nullptr);
+    const uint32_t* d_tree_ancestor_mask = nullptr,
+    int shared_prefix_len = 0);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __hip_bfloat16* k,
