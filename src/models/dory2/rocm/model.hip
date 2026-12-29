@@ -306,6 +306,7 @@ struct Dory2Model::Impl {
     hip_bfloat16* gdp_mixed_buf = nullptr;
     hip_bfloat16* gdp_conv_buf = nullptr;
     hip_bfloat16* gdp_core_buf = nullptr;
+    dory2_rocm::GdpWyScratch gdp_wy{};
     hip_bfloat16* gdp_norm_buf = nullptr;
     float* logits_buf = nullptr;
 
@@ -447,7 +448,8 @@ struct Dory2Model::Impl {
             dory2_rocm::gdp_recurrence(gdp_conv_buf, gdp_b_buf, gdp_a_buf, ly.A_log, ly.dt_bias,
                                        slots[static_cast<size_t>(slot_id)].ssm_state[static_cast<size_t>(cidx)],
                                        gdp_core_buf, s_ckpt, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
-                                       cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream);
+                                       cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream,
+                                       (s_ckpt == nullptr) ? &gdp_wy : nullptr);
             dory2_rocm::gdp_gated_group_rmsnorm(gdp_core_buf, gdp_z_buf, ly.gdp_norm_w, gdp_norm_buf,
                                                 T, cfg.value_dim(), cfg.gated_norm_group_size(), cfg.rms_norm_eps, stream);
             run_linear(gdp_norm_buf, ly.out_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
@@ -839,6 +841,26 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->gdp_mixed_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.conv_dim() * sizeof(hip_bfloat16)));
     impl->gdp_conv_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.conv_dim() * sizeof(hip_bfloat16)));
     impl->gdp_core_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(hip_bfloat16)));
+    if (cfg.linear_num_householder == 3 && cfg.linear_key_head_dim == 64 && cfg.linear_value_head_dim == 32) {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        bool use_wy = (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess)
+            ? (prop.integrated == 0) : false;
+        if (const char* ev = std::getenv("WARPGRID_GDP_WY"); ev && ev[0] != '\0') {
+            use_wy = (ev[0] != '0');
+        }
+        if (use_wy) {
+            const size_t n_chunks = (Tmax + 15u) / 16u;
+            const size_t HV = static_cast<size_t>(cfg.linear_num_value_heads);
+            const size_t H = static_cast<size_t>(cfg.linear_num_key_heads);
+            impl->gdp_wy.max_chunks = static_cast<int>(n_chunks);
+            impl->gdp_wy.u_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(n_chunks * HV * 48u * 32u * sizeof(hip_bfloat16)));
+            impl->gdp_wy.w_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(n_chunks * HV * 48u * 64u * sizeof(hip_bfloat16)));
+            impl->gdp_wy.k_norm = static_cast<hip_bfloat16*>(impl->arena.alloc(n_chunks * H * 48u * 64u * sizeof(hip_bfloat16)));
+            impl->gdp_wy.s_hist = static_cast<hip_bfloat16*>(impl->arena.alloc(n_chunks * HV * 32u * 64u * sizeof(hip_bfloat16)));
+            impl->gdp_wy.g_buf = static_cast<float*>(impl->arena.alloc(n_chunks * HV * 16u * sizeof(float)));
+        }
+    }
     impl->gdp_norm_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(hip_bfloat16)));
     impl->logits_buf = static_cast<float*>(impl->arena.alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
 

@@ -216,11 +216,99 @@ static void test_paged_gqa_splitk_and_fp8(hipStream_t s) {
     check_hip(hipFree(d_sml), "free sml");
 }
 
+static void test_gdp_conv1d_and_wy_recurrence(hipStream_t s) {
+    const int M = 3, H = 8, HV = 96, K = 64, V = 32;
+    const int vdim = HV * V;
+    const int kdim = H * K;
+    const int cdim = M * vdim + (M + 1) * kdim;
+
+    for (int T : {50, 64}) {
+        const int n_chunks = (T + 15) / 16;
+        std::vector<uint16_t> h_conv(static_cast<size_t>(T) * cdim);
+        std::vector<uint16_t> h_b(static_cast<size_t>(T) * M * HV);
+        std::vector<uint16_t> h_a(static_cast<size_t>(T) * HV);
+        std::vector<float> h_Alog(HV), h_dt(HV);
+        std::vector<float> h_ssm0(static_cast<size_t>(HV) * V * K);
+
+        for (size_t i = 0; i < h_conv.size(); ++i) h_conv[i] = dory2_f32_to_bf16(std::sin(0.011f * (i % 997 + 1)) * 0.35f);
+        for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = dory2_f32_to_bf16(std::cos(0.019f * (i % 509 + 1)) * 0.6f);
+        for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = dory2_f32_to_bf16(-0.5f + 0.3f * std::sin(0.023f * (i % 311 + 1)));
+        for (int i = 0; i < HV; ++i) {
+            h_Alog[i] = -1.2f + 0.01f * (i % 17);
+            h_dt[i] = -0.3f + 0.02f * (i % 13);
+        }
+        for (size_t i = 0; i < h_ssm0.size(); ++i) h_ssm0[i] = std::sin(0.007f * (i % 1021 + 1)) * 0.05f;
+
+        hip_bfloat16 *d_conv = nullptr, *d_b = nullptr, *d_a = nullptr, *d_out_ref = nullptr, *d_out_wy = nullptr;
+        float *d_Alog = nullptr, *d_dt = nullptr, *d_ssm_ref = nullptr, *d_ssm_wy = nullptr;
+        check_hip(hipMalloc(&d_conv, h_conv.size() * sizeof(hip_bfloat16)), "d_conv");
+        check_hip(hipMalloc(&d_b, h_b.size() * sizeof(hip_bfloat16)), "d_b");
+        check_hip(hipMalloc(&d_a, h_a.size() * sizeof(hip_bfloat16)), "d_a");
+        check_hip(hipMalloc(&d_out_ref, static_cast<size_t>(T) * vdim * sizeof(hip_bfloat16)), "d_out_ref");
+        check_hip(hipMalloc(&d_out_wy, static_cast<size_t>(T) * vdim * sizeof(hip_bfloat16)), "d_out_wy");
+        check_hip(hipMalloc(&d_Alog, HV * sizeof(float)), "d_Alog");
+        check_hip(hipMalloc(&d_dt, HV * sizeof(float)), "d_dt");
+        check_hip(hipMalloc(&d_ssm_ref, h_ssm0.size() * sizeof(float)), "d_ssm_ref");
+        check_hip(hipMalloc(&d_ssm_wy, h_ssm0.size() * sizeof(float)), "d_ssm_wy");
+
+        check_hip(hipMemcpy(d_conv, h_conv.data(), h_conv.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "h2d conv");
+        check_hip(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "h2d b");
+        check_hip(hipMemcpy(d_a, h_a.data(), h_a.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "h2d a");
+        check_hip(hipMemcpy(d_Alog, h_Alog.data(), HV * sizeof(float), hipMemcpyHostToDevice), "h2d Alog");
+        check_hip(hipMemcpy(d_dt, h_dt.data(), HV * sizeof(float), hipMemcpyHostToDevice), "h2d dt");
+        check_hip(hipMemcpy(d_ssm_ref, h_ssm0.data(), h_ssm0.size() * sizeof(float), hipMemcpyHostToDevice), "h2d ssm_ref");
+        check_hip(hipMemcpy(d_ssm_wy, h_ssm0.data(), h_ssm0.size() * sizeof(float), hipMemcpyHostToDevice), "h2d ssm_wy");
+
+        dory2_rocm::GdpWyScratch wy{};
+        wy.max_chunks = n_chunks;
+        check_hip(hipMalloc(&wy.u_buf, static_cast<size_t>(n_chunks) * HV * 48 * 32 * sizeof(hip_bfloat16)), "wy.u");
+        check_hip(hipMalloc(&wy.w_buf, static_cast<size_t>(n_chunks) * HV * 48 * 64 * sizeof(hip_bfloat16)), "wy.w");
+        check_hip(hipMalloc(&wy.k_norm, static_cast<size_t>(n_chunks) * H * 48 * 64 * sizeof(hip_bfloat16)), "wy.k");
+        check_hip(hipMalloc(&wy.s_hist, static_cast<size_t>(n_chunks) * HV * 32 * 64 * sizeof(hip_bfloat16)), "wy.s");
+        check_hip(hipMalloc(&wy.g_buf, static_cast<size_t>(n_chunks) * HV * 16 * sizeof(float)), "wy.g");
+
+        dory2_rocm::gdp_recurrence(d_conv, d_b, d_a, d_Alog, d_dt, d_ssm_ref, d_out_ref, nullptr, T, M, H, HV, K, V, s, nullptr);
+        dory2_rocm::gdp_recurrence(d_conv, d_b, d_a, d_Alog, d_dt, d_ssm_wy, d_out_wy, nullptr, T, M, H, HV, K, V, s, &wy);
+        check_hip(hipStreamSynchronize(s), "sync gdp");
+
+        std::vector<uint16_t> ho_ref(static_cast<size_t>(T) * vdim), ho_wy(static_cast<size_t>(T) * vdim);
+        std::vector<float> f_ref(ho_ref.size()), f_wy(ho_wy.size());
+        check_hip(hipMemcpy(ho_ref.data(), d_out_ref, ho_ref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h oref");
+        check_hip(hipMemcpy(ho_wy.data(), d_out_wy, ho_wy.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h owy");
+        for (size_t i = 0; i < ho_ref.size(); ++i) {
+            f_ref[i] = dory2_bf16_to_f32(ho_ref[i]);
+            f_wy[i] = dory2_bf16_to_f32(ho_wy[i]);
+        }
+        expect_close(T == 64 ? "dory2_gdp_wy_out_t64" : "dory2_gdp_wy_out_t50", f_wy, f_ref, 0.015f);
+
+        std::vector<float> hs_ref(h_ssm0.size()), hs_wy(h_ssm0.size());
+        check_hip(hipMemcpy(hs_ref.data(), d_ssm_ref, hs_ref.size() * sizeof(float), hipMemcpyDeviceToHost), "d2h sref");
+        check_hip(hipMemcpy(hs_wy.data(), d_ssm_wy, hs_wy.size() * sizeof(float), hipMemcpyDeviceToHost), "d2h swy");
+        expect_close(T == 64 ? "dory2_gdp_wy_state_t64" : "dory2_gdp_wy_state_t50", hs_wy, hs_ref, 0.015f);
+
+        check_hip(hipFree(wy.u_buf), "free wy.u");
+        check_hip(hipFree(wy.w_buf), "free wy.w");
+        check_hip(hipFree(wy.k_norm), "free wy.k");
+        check_hip(hipFree(wy.s_hist), "free wy.s");
+        check_hip(hipFree(wy.g_buf), "free wy.g");
+        check_hip(hipFree(d_conv), "free d_conv");
+        check_hip(hipFree(d_b), "free d_b");
+        check_hip(hipFree(d_a), "free d_a");
+        check_hip(hipFree(d_out_ref), "free d_out_ref");
+        check_hip(hipFree(d_out_wy), "free d_out_wy");
+        check_hip(hipFree(d_Alog), "free d_Alog");
+        check_hip(hipFree(d_dt), "free d_dt");
+        check_hip(hipFree(d_ssm_ref), "free d_ssm_ref");
+        check_hip(hipFree(d_ssm_wy), "free d_ssm_wy");
+    }
+}
+
 int main() {
     hipStream_t s = nullptr;
     check_hip(hipStreamCreate(&s), "stream");
     test_nvfp4_and_mxfp8_dequant_and_linear(s);
     test_paged_gqa_splitk_and_fp8(s);
+    test_gdp_conv1d_and_wy_recurrence(s);
     check_hip(hipStreamDestroy(s), "destroy");
     printf("ALL DORY2 ROCM KERNEL TESTS PASSED\n");
     return 0;

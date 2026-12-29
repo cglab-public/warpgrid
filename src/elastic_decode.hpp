@@ -1,4 +1,5 @@
 #pragma once
+#include "models/nemochonk/adaptive_draft_k.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -370,6 +371,7 @@ struct ElasticDecodePolicy {
     int max_total_verify_rows = kMaxPackedVerifyRows;
     bool allow_stochastic_batch = true;
     bool allow_pause_to_zero = true;
+    bool use_mean_a_governor = false;
 };
 
 inline ElasticDecodePolicy elastic_policy_for(
@@ -575,6 +577,10 @@ public:
         last_concurrency_ = 1;
         last_planned_k_ = 0;
         last_mode_ = ElasticDecodeMode::Off;
+        AdaptiveDraftKConfig gcfg{};
+        gcfg.max_k = max_k_;
+        mean_a_gov_ = AdaptiveDraftKGovernor(gcfg);
+        mean_a_gov_.set_enabled(policy_.use_mean_a_governor);
         configured_ = true;
     }
 
@@ -618,6 +624,22 @@ public:
         }
         last_concurrency_ = concurrency;
 
+        if (policy_.use_mean_a_governor && concurrency == 1) {
+            if (mean_a_gov_.is_paused()) {
+                out.width = 0;
+                out.mode = ElasticDecodeMode::Paused;
+                last_planned_k_ = 0;
+                last_mode_ = out.mode;
+                return out;
+            }
+            const int gk = mean_a_gov_.effective_k(eff_max_k);
+            out.width = std::min({gk, eff_max_k, rem_tokens, ctx_rem});
+            out.mode = (out.width > 0) ? ElasticDecodeMode::SoloAdaptive : ElasticDecodeMode::Off;
+            last_planned_k_ = out.width;
+            last_mode_ = out.mode;
+            return out;
+        }
+
         if (is_paused()) {
             out.width = 0;
             out.mode = ElasticDecodeMode::Paused;
@@ -649,6 +671,12 @@ public:
 
     void observe_spec_round(int concurrency, int verify_k, int accepted, int emitted, double round_ms) {
         if (max_k_ <= 0 || verify_k <= 0) return;
+        if (policy_.use_mean_a_governor && concurrency <= 1) {
+            mean_a_gov_.observe_spec_round(verify_k, accepted);
+            solo_k_ = mean_a_gov_.current_k();
+            if (solo_k_ > 0) saved_solo_k_ = solo_k_;
+            return;
+        }
         const int clamped_acc = std::clamp(accepted, 0, verify_k);
         const int clamped_emit = std::max(1, emitted);
         const double step_rate = static_cast<double>(clamped_acc) / static_cast<double>(verify_k);
@@ -730,6 +758,11 @@ public:
                 ? ((1.0 - kEmaAlpha) * ema_plain_ms_ + kEmaAlpha * round_ms)
                 : round_ms;
         }
+        if (policy_.use_mean_a_governor && concurrency <= 1) {
+            mean_a_gov_.observe_plain_step();
+            solo_k_ = mean_a_gov_.current_k();
+            return;
+        }
         if (solo_k_ == 0 && max_k_ > 0) {
             if (pause_steps_remaining_ > 0) {
                 --pause_steps_remaining_;
@@ -759,6 +792,7 @@ private:
     int last_concurrency_ = 1;
     int last_planned_k_ = 0;
     ElasticDecodeMode last_mode_ = ElasticDecodeMode::Off;
+    AdaptiveDraftKGovernor mean_a_gov_{};
     bool configured_ = false;
 };
 

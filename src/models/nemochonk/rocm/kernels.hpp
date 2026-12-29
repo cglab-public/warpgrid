@@ -311,6 +311,15 @@ void launch_nemochonk_split_2_bf16(
     int c1,
     hipStream_t stream);
 
+struct NemoChonkGdpWyScratch {
+    __hip_bfloat16* u_buf = nullptr;
+    __hip_bfloat16* w_buf = nullptr;
+    __hip_bfloat16* k_norm = nullptr;
+    __hip_bfloat16* s_hist = nullptr;
+    float* g_buf = nullptr;
+    int max_chunks = 0;
+};
+
 void launch_nemochonk_gdp_recurrence(
     const __hip_bfloat16* q,
     const __hip_bfloat16* k,
@@ -329,7 +338,8 @@ void launch_nemochonk_gdp_recurrence(
     bool has_lower_bound,
     float lower_bound,
     hipStream_t stream,
-    float* ssm_ckpts = nullptr);
+    float* ssm_ckpts = nullptr,
+    const NemoChonkGdpWyScratch* wy = nullptr);
 
 void launch_nemochonk_gdp_gated_rmsnorm(
     const __hip_bfloat16* y_in,
@@ -699,6 +709,44 @@ void launch_nemochonk_map_ids_i32(
     int32_t* ids,
     const int32_t* row_to_vocab,
     int count,
+    hipStream_t stream);
+
+void launch_nemochonk_quantize_bf16_to_q4_g64_certified(
+    const __hip_bfloat16* w_bf16,
+    uint8_t* out_q4,
+    uint16_t* out_scales_f16,
+    float* out_err_l2,
+    int N,
+    int K,
+    hipStream_t stream,
+    float extra_rel_err = 0.0f);
+
+void launch_nemochonk_head_screen_q4_g64(
+    const __hip_bfloat16* x,
+    const uint8_t* q4_w,
+    const uint16_t* scales_f16,
+    const float* err_l2,
+    float* d_x_norm,
+    float* d_yhat,
+    int32_t* d_lmax_ord,
+    int32_t* d_nonfinite,
+    int32_t* d_survivors,
+    int32_t* d_survivor_count,
+    int V,
+    int K,
+    int max_survivors,
+    hipStream_t stream);
+
+void launch_nemochonk_head_screen_refine_bf16(
+    const __hip_bfloat16* x,
+    const __hip_bfloat16* w_bf16,
+    const int32_t* d_survivors,
+    const int32_t* d_survivor_count,
+    const int32_t* d_nonfinite,
+    int32_t* d_out_argmax,
+    int V,
+    int K,
+    int max_survivors,
     hipStream_t stream);
 
 }

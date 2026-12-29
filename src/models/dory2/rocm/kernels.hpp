@@ -36,11 +36,21 @@ void state_update_exit_bf16(hip_bfloat16* state, const hip_bfloat16* cur, const 
                             const float* alpha, const hip_bfloat16* exit_gate, int T, int D, hipStream_t s);
 void add_bf16(const hip_bfloat16* a, const hip_bfloat16* b, hip_bfloat16* out, int T, int D, hipStream_t s);
 
+struct GdpWyScratch {
+    hip_bfloat16* u_buf = nullptr;
+    hip_bfloat16* w_buf = nullptr;
+    hip_bfloat16* k_norm = nullptr;
+    hip_bfloat16* s_hist = nullptr;
+    float* g_buf = nullptr;
+    int max_chunks = 0;
+};
+
 void gdp_conv1d_silu(const hip_bfloat16* x_in, const hip_bfloat16* w_conv, hip_bfloat16* conv_state,
                      hip_bfloat16* x_out, hip_bfloat16* conv_ckpt, int T, int C, int K, hipStream_t s);
 void gdp_recurrence(const hip_bfloat16* conv_out, const hip_bfloat16* b_in, const hip_bfloat16* a_in,
                     const float* A_log, const float* dt_bias, float* ssm_state, hip_bfloat16* out, float* ssm_ckpt,
-                    int T, int M, int H, int HV, int K, int V, hipStream_t s);
+                    int T, int M, int H, int HV, int K, int V, hipStream_t s,
+                    const GdpWyScratch* wy = nullptr);
 void gdp_gated_group_rmsnorm(const hip_bfloat16* x, const hip_bfloat16* z, const hip_bfloat16* w,
                              hip_bfloat16* out, int T, int D, int group_size, float eps, hipStream_t s);
 

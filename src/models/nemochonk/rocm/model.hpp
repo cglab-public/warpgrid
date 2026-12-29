@@ -482,6 +482,8 @@ public:
     float* d_idx_w_scaled = nullptr;
     float* d_idx_scores = nullptr;
     int32_t* d_topk_indices = nullptr;
+    static constexpr int kIdxScoreChunk = 512;
+    NemoChonkGdpWyScratch gdp_wy{};
     static constexpr int kDsaSplitkMaxT = 16;
     static constexpr int kDsaSplitkMaxSplits = 16;
     float* d_dsa_splitk_out = nullptr;
@@ -516,6 +518,19 @@ public:
     size_t fp8_dequant_cap_elems = 0;
     bool has_exl3_weights = false;
     bool is_uma_apu = false;
+    bool head_screen = false;
+    bool head_screen_ready = false;
+    static constexpr int kHeadScreenMaxSurv = 256;
+    uint8_t* d_hs_q4 = nullptr;
+    uint16_t* d_hs_sc = nullptr;
+    float* d_hs_err = nullptr;
+    __hip_bfloat16* d_hs_x_bf16 = nullptr;
+    float* d_hs_xnorm = nullptr;
+    float* d_hs_yhat = nullptr;
+    int32_t* d_hs_lmax = nullptr;
+    int32_t* d_hs_nf = nullptr;
+    int32_t* d_hs_surv = nullptr;
+    int32_t* d_hs_scnt = nullptr;
     uint16_t* d_exl3_xh_f16 = nullptr;
     float* d_exl3_y_f32 = nullptr;
     float* d_exl3_moe_inter = nullptr;
@@ -581,6 +596,7 @@ public:
     int max_packed_verify_tokens() const { return max_packed_verify_rows; }
     ElasticDecodePolicy elastic_decode_policy() const {
         auto p = elastic_policy_for(ElasticModelFamily::NemoChonk, df2.loaded, spec_ngram && !mtp.loaded && !df2.loaded);
+        p.use_mean_a_governor = adaptive_draft_k_env_enabled() && (df2.loaded || mtp.loaded);
         if (df2.loaded && tp_size == 1 && !is_uma_apu) {
             p.max_batch_k_c2 = draft_k;
             p.max_batch_k_c4 = draft_k;

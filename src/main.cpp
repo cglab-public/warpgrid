@@ -4058,6 +4058,9 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+#if defined(WARPGRID_ROCM)
+            nmodel.head_screen = head_screen;
+#endif
             bool nc_is_df2 = false;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             if (!dflash2_dir.empty()) {

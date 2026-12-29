@@ -10174,6 +10174,192 @@ int main() {
         }
     }
 
+    {
+        const int n_heads = 4, dim_k = 128, dim_v = 64, M = 3;
+        hipStream_t s = nullptr;
+        for (int T : {50, 64}) {
+            const int n_chunks = (T + 15) / 16;
+            std::vector<__hip_bfloat16> h_q((size_t)T * n_heads * dim_k);
+            std::vector<__hip_bfloat16> h_k((size_t)T * n_heads * M * dim_k);
+            std::vector<__hip_bfloat16> h_v((size_t)T * n_heads * M * dim_v);
+            std::vector<__hip_bfloat16> h_dec((size_t)T * n_heads);
+            std::vector<__hip_bfloat16> h_beta((size_t)T * n_heads * M);
+            std::vector<float> h_Alog(n_heads), h_dt(n_heads);
+            std::vector<float> h_ssm0((size_t)n_heads * dim_v * dim_k);
+            for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = __float2bfloat16(std::sin(0.013f * (i % 997 + 1)) * 0.35f);
+            for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = __float2bfloat16(std::cos(0.017f * (i % 883 + 1)) * 0.35f);
+            for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = __float2bfloat16(std::sin(0.021f * (i % 773 + 1)) * 0.35f);
+            for (size_t i = 0; i < h_dec.size(); ++i) h_dec[i] = __float2bfloat16(-0.4f + 0.3f * std::sin(0.029f * (i + 1)));
+            for (size_t i = 0; i < h_beta.size(); ++i) h_beta[i] = __float2bfloat16(0.5f * std::cos(0.031f * (i + 1)));
+            for (int i = 0; i < n_heads; ++i) {
+                h_Alog[i] = -1.1f + 0.05f * i;
+                h_dt[i] = -0.25f + 0.03f * i;
+            }
+            for (size_t i = 0; i < h_ssm0.size(); ++i) h_ssm0[i] = std::sin(0.009f * (i % 1021 + 1)) * 0.04f;
+
+            __hip_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_dec = nullptr, *d_beta = nullptr;
+            __hip_bfloat16 *d_out_ref = nullptr, *d_out_wy = nullptr;
+            float *d_Alog = nullptr, *d_dt = nullptr, *d_ssm_ref = nullptr, *d_ssm_wy = nullptr;
+            CHECK_HIP(hipMalloc(&d_q, h_q.size() * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_k, h_k.size() * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_v, h_v.size() * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_dec, h_dec.size() * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_beta, h_beta.size() * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_out_ref, (size_t)T * n_heads * dim_v * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_out_wy, (size_t)T * n_heads * dim_v * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&d_Alog, n_heads * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_dt, n_heads * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ssm_ref, h_ssm0.size() * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_ssm_wy, h_ssm0.size() * sizeof(float)));
+
+            CHECK_HIP(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_k, h_k.data(), h_k.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_v, h_v.data(), h_v.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_dec, h_dec.data(), h_dec.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_Alog, h_Alog.data(), n_heads * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_dt, h_dt.data(), n_heads * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ssm_ref, h_ssm0.data(), h_ssm0.size() * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_ssm_wy, h_ssm0.data(), h_ssm0.size() * sizeof(float), hipMemcpyHostToDevice));
+
+            ink::NemoChonkGdpWyScratch wy{};
+            wy.max_chunks = n_chunks;
+            CHECK_HIP(hipMalloc(&wy.u_buf, (size_t)n_chunks * n_heads * 48 * dim_v * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&wy.w_buf, (size_t)n_chunks * n_heads * 48 * dim_k * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&wy.k_norm, (size_t)n_chunks * n_heads * 48 * dim_k * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&wy.s_hist, (size_t)n_chunks * n_heads * dim_v * dim_k * sizeof(__hip_bfloat16)));
+            CHECK_HIP(hipMalloc(&wy.g_buf, (size_t)n_chunks * n_heads * 16 * sizeof(float)));
+
+            ink::launch_nemochonk_gdp_recurrence(
+                d_q, d_k, d_v, d_dec, d_beta, d_Alog, d_dt, d_ssm_ref, d_out_ref,
+                T, n_heads, dim_k, dim_v, M, true, -20.0f, s, nullptr, nullptr);
+            ink::launch_nemochonk_gdp_recurrence(
+                d_q, d_k, d_v, d_dec, d_beta, d_Alog, d_dt, d_ssm_wy, d_out_wy,
+                T, n_heads, dim_k, dim_v, M, true, -20.0f, s, nullptr, &wy);
+            CHECK_HIP(hipStreamSynchronize(s));
+
+            std::vector<__hip_bfloat16> ho_ref((size_t)T * n_heads * dim_v), ho_wy((size_t)T * n_heads * dim_v);
+            CHECK_HIP(hipMemcpy(ho_ref.data(), d_out_ref, ho_ref.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ho_wy.data(), d_out_wy, ho_wy.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            float max_od = 0.0f;
+            bool od_finite = true;
+            for (size_t i = 0; i < ho_ref.size(); ++i) {
+                const float a = __bfloat162float(ho_wy[i]);
+                const float b = __bfloat162float(ho_ref[i]);
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    od_finite = false;
+                } else {
+                    max_od = std::max(max_od, std::fabs(a - b));
+                }
+            }
+            std::vector<float> hs_ref(h_ssm0.size()), hs_wy(h_ssm0.size());
+            CHECK_HIP(hipMemcpy(hs_ref.data(), d_ssm_ref, hs_ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(hs_wy.data(), d_ssm_wy, hs_wy.size() * sizeof(float), hipMemcpyDeviceToHost));
+            float max_sd = 0.0f;
+            bool sd_finite = true;
+            for (size_t i = 0; i < hs_ref.size(); ++i) {
+                if (!std::isfinite(hs_wy[i]) || !std::isfinite(hs_ref[i])) {
+                    sd_finite = false;
+                } else {
+                    max_sd = std::max(max_sd, std::fabs(hs_wy[i] - hs_ref[i]));
+                }
+            }
+            char lbl[128];
+            snprintf(lbl, sizeof(lbl), "nemochonk_rocm_gdp_wy_out_t%d (max_diff=%.5f)", T, max_od);
+            check_true(lbl, od_finite && max_od < 0.02f);
+            snprintf(lbl, sizeof(lbl), "nemochonk_rocm_gdp_wy_state_t%d (max_diff=%.5f)", T, max_sd);
+            check_true(lbl, sd_finite && max_sd < 0.02f);
+
+            CHECK_HIP(hipFree(wy.u_buf));
+            CHECK_HIP(hipFree(wy.w_buf));
+            CHECK_HIP(hipFree(wy.k_norm));
+            CHECK_HIP(hipFree(wy.s_hist));
+            CHECK_HIP(hipFree(wy.g_buf));
+            CHECK_HIP(hipFree(d_q));
+            CHECK_HIP(hipFree(d_k));
+            CHECK_HIP(hipFree(d_v));
+            CHECK_HIP(hipFree(d_dec));
+            CHECK_HIP(hipFree(d_beta));
+            CHECK_HIP(hipFree(d_out_ref));
+            CHECK_HIP(hipFree(d_out_wy));
+            CHECK_HIP(hipFree(d_Alog));
+            CHECK_HIP(hipFree(d_dt));
+            CHECK_HIP(hipFree(d_ssm_ref));
+            CHECK_HIP(hipFree(d_ssm_wy));
+        }
+    }
+
+    {
+        const int V = 2048, K = 512, max_surv = 256;
+        hipStream_t s = nullptr;
+        std::vector<__hip_bfloat16> h_w((size_t)V * K);
+        std::vector<__hip_bfloat16> h_x(K);
+        for (int r = 0; r < V; ++r) {
+            for (int c = 0; c < K; ++c) {
+                float v = std::sin(0.017f * (r + 1) + 0.031f * (c + 1)) * 0.12f;
+                if (r == 1337) v += 0.25f * std::cos(0.023f * (c + 1));
+                h_w[(size_t)r * K + c] = __float2bfloat16(v);
+            }
+        }
+        for (int c = 0; c < K; ++c) {
+            h_x[c] = __float2bfloat16(std::cos(0.023f * (c + 1)) * 1.5f);
+        }
+        int ref_argmax = 0;
+        float ref_best = -1e30f;
+        for (int r = 0; r < V; ++r) {
+            float acc = 0.0f;
+            for (int c = 0; c < K; ++c) acc += __bfloat162float(h_w[(size_t)r * K + c]) * __bfloat162float(h_x[c]);
+            if (acc > ref_best) { ref_best = acc; ref_argmax = r; }
+        }
+
+        __hip_bfloat16 *d_w = nullptr, *d_x = nullptr;
+        uint8_t* d_q4 = nullptr;
+        uint16_t* d_sc = nullptr;
+        float *d_err = nullptr, *d_xnorm = nullptr, *d_yhat = nullptr;
+        int32_t *d_lmax = nullptr, *d_nf = nullptr, *d_surv = nullptr, *d_scnt = nullptr, *d_argmax = nullptr;
+        CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_q4, (size_t)V * (K / 2)));
+        CHECK_HIP(hipMalloc(&d_sc, (size_t)V * (K / 64) * sizeof(uint16_t)));
+        CHECK_HIP(hipMalloc(&d_err, (size_t)V * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_xnorm, sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_yhat, (size_t)V * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_lmax, sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_nf, sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_surv, (size_t)max_surv * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_scnt, sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_argmax, sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        ink::launch_nemochonk_quantize_bf16_to_q4_g64_certified(d_w, d_q4, d_sc, d_err, V, K, s);
+        ink::launch_nemochonk_head_screen_q4_g64(
+            d_x, d_q4, d_sc, d_err, d_xnorm, d_yhat, d_lmax, d_nf, d_surv, d_scnt, V, K, max_surv, s);
+        ink::launch_nemochonk_head_screen_refine_bf16(
+            d_x, d_w, d_surv, d_scnt, d_nf, d_argmax, V, K, max_surv, s);
+        CHECK_HIP(hipStreamSynchronize(s));
+
+        int32_t got_argmax = -1, got_scnt = -1, got_nf = -1;
+        CHECK_HIP(hipMemcpy(&got_argmax, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(&got_scnt, d_scnt, sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(&got_nf, d_nf, sizeof(int32_t), hipMemcpyDeviceToHost));
+        check_true("nemochonk_rocm_head_screen_q4_argmax_exact", got_nf == 0 && got_argmax == ref_argmax);
+        check_true("nemochonk_rocm_head_screen_q4_prunes_rows", got_scnt >= 1 && got_scnt <= 64);
+
+        CHECK_HIP(hipFree(d_w));
+        CHECK_HIP(hipFree(d_x));
+        CHECK_HIP(hipFree(d_q4));
+        CHECK_HIP(hipFree(d_sc));
+        CHECK_HIP(hipFree(d_err));
+        CHECK_HIP(hipFree(d_xnorm));
+        CHECK_HIP(hipFree(d_yhat));
+        CHECK_HIP(hipFree(d_lmax));
+        CHECK_HIP(hipFree(d_nf));
+        CHECK_HIP(hipFree(d_surv));
+        CHECK_HIP(hipFree(d_scnt));
+        CHECK_HIP(hipFree(d_argmax));
+    }
+
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
