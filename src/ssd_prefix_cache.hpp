@@ -63,6 +63,7 @@ static constexpr uint32_t kSsdKvFlagQwen4CudaBf16 = 8u;
 static constexpr uint32_t kSsdKvFlagQwen4CudaFp8 = 16u;
 static constexpr uint32_t kSsdKvFlagErgoCudaFp8 = 32u;
 static constexpr uint32_t kSsdKvFlagErgoCudaBf16 = 64u;
+static constexpr uint32_t kSsdKvFlagQwen4CudaQ4 = 128u;
 
 struct SsdKvEntryHeader {
     char magic[8] = {'W', 'G', 'K', 'V', '0', '0', '0', '1'};

@@ -13,6 +13,7 @@
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/qwen4/cuda/kv_fp8_kernels.cuh"
+#include "models/qwen4/cuda/kv_q4_kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/qwen4/qwen4_tier_pool.hpp"
 #include "models/inkling/cuda/kernels.cuh"
@@ -557,8 +558,11 @@ public:
     Qwen4ExpertStream xstream;
     enum class TcDtype : int { BF16 = 0, FP16 = 1, TF32 = 2, OFF = 3 };
     TcDtype tc_dtype = TcDtype::BF16;
-    enum class KvDtype : int { BF16 = 0, FP8 = 1 };
+    enum class KvDtype : int { BF16 = 0, FP8 = 1, Q4 = 2 };
     KvDtype kv_dtype = KvDtype::BF16;
+    enum class KvOffloadMode : int { AUTO = 0, VRAM = 1, HOST = 2 };
+    KvOffloadMode kv_offload_mode = KvOffloadMode::AUTO;
+    bool kv_host_mapped = false;
     Qwen4MoeTierPool::MoeTcDtype moe_tc_dtype = Qwen4MoeTierPool::MoeTcDtype::FP16;
     int moe_tc_thresh = 8;
 
@@ -1074,6 +1078,7 @@ private:
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
     void forward_batch_verify_step_gpu(int B, int L, bool all_dense_attn = true);
     void* pinned_alloc(size_t bytes, bool mapped);
+    void* kv_alloc_mapped(size_t bytes);
     void release_weight(const void* p);
     void setup_expert_stream();
     void save_xstream_freq_profile();

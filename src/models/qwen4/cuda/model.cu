@@ -243,9 +243,26 @@ void* Qwen4Model::hicache_host_alloc(size_t bytes) {
     return p;
 }
 
+void* Qwen4Model::kv_alloc_mapped(size_t bytes) {
+    const size_t sz = std::max<size_t>(bytes, 64u);
+    void* h_ptr = nullptr;
+    Q4_CUDA_CHECK(cudaHostAlloc(&h_ptr, sz, cudaHostAllocMapped));
+    struct PinnedGuard {
+        void* ptr;
+        ~PinnedGuard() { if (ptr) cudaFreeHost(ptr); }
+    } guard{h_ptr};
+    std::memset(h_ptr, 0, sz);
+    void* d_ptr = nullptr;
+    Q4_CUDA_CHECK(cudaHostGetDevicePointer(&d_ptr, h_ptr, 0));
+    owned_host_allocs.push_back(h_ptr);
+    guard.ptr = nullptr;
+    return d_ptr;
+}
+
 Qwen4CudaSsdLayout Qwen4Model::build_ssd_layout() const {
     Qwen4CudaSsdLayout lay{};
     lay.fp8_kv = (kv_dtype == KvDtype::FP8);
+    lay.q4_kv = (kv_dtype == KvDtype::Q4);
     lay.n_full = cfg.num_full_layers();
     lay.n_lin = cfg.num_linear_layers();
     lay.kv_heads_loc = kv_heads_loc;
@@ -255,11 +272,13 @@ Qwen4CudaSsdLayout Qwen4Model::build_ssd_layout() const {
     lay.indexer_head_dim = cfg.indexer_head_dim;
     lay.max_seq_len = max_seq_len;
 
-    const size_t blk_kv_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc * (size_t)cfg.head_dim;
-    const size_t blk_sc_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc;
+    const size_t kv_dim_stored = lay.q4_kv ? (size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim) : (size_t)cfg.head_dim;
+    const size_t sc_groups = lay.q4_kv ? (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim) : 1u;
+    const size_t blk_kv_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc * kv_dim_stored;
+    const size_t blk_sc_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc * sc_groups;
     const size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
-    lay.blk_kv_bytes = (lay.fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16)) * blk_kv_elems;
-    lay.blk_sc_bytes = lay.fp8_kv ? (sizeof(float) * blk_sc_elems) : 0u;
+    lay.blk_kv_bytes = (lay.has_kv_scales() ? sizeof(uint8_t) : sizeof(__nv_bfloat16)) * blk_kv_elems;
+    lay.blk_sc_bytes = lay.has_kv_scales() ? (sizeof(float) * blk_sc_elems) : 0u;
     lay.blk_idx_bytes = sizeof(__nv_bfloat16) * blk_idx_elems;
 
     lay.conv_bytes = sizeof(__nv_bfloat16) * (size_t)(cfg.linear_conv_kernel_dim - 1) * (size_t)lin_conv_dim_loc;
@@ -273,18 +292,18 @@ Qwen4CudaSsdLayout Qwen4Model::build_ssd_layout() const {
 
 Qwen4CudaHostPoolView Qwen4Model::build_host_pool_view(int snap_id) const {
     Qwen4CudaHostPoolView v{};
-    const bool fp8_kv = (kv_dtype == KvDtype::FP8);
+    const bool quant_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
     const int n_full = cfg.num_full_layers();
     const int n_lin = cfg.num_linear_layers();
     v.kv_k.resize(n_full);
     v.kv_v.resize(n_full);
     v.kv_idx.resize(n_full);
-    if (fp8_kv) {
+    if (quant_kv) {
         v.kv_k_scale.resize(n_full);
         v.kv_v_scale.resize(n_full);
     }
     for (int fi = 0; fi < n_full; ++fi) {
-        if (fp8_kv) {
+        if (quant_kv) {
             v.kv_k[fi] = reinterpret_cast<uint8_t*>(kv_pool_k_fp8[fi]);
             v.kv_v[fi] = reinterpret_cast<uint8_t*>(kv_pool_v_fp8[fi]);
             v.kv_k_scale[fi] = reinterpret_cast<uint8_t*>(kv_pool_k_scale[fi]);
@@ -2172,6 +2191,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         std::string hc0 = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight";
         dense_nvfp4_prequant = (st.has(hc0) && st.info(hc0).dtype == "U8");
     }
+    if (kv_dtype == KvDtype::Q4 && !qwen4_kv_q4_supported(cfg.head_dim)) {
+        fprintf(stderr, "[warpgrid-qwen4] warn: --kv-dtype q4 requires head_dim%%32==0 && <=256 (got %d); falling back to fp8\n", cfg.head_dim);
+        kv_dtype = KvDtype::FP8;
+    }
 
     {
         int dev = 0, integrated = 0;
@@ -3204,6 +3227,64 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     rollback_graphs.assign(max_slots, std::vector<cudaGraphExec_t>(8, nullptr));
     batch_verify_graphs.assign(max_slots + 1, std::vector<cudaGraphExec_t>(9, nullptr));
     batch_sparse_graphs.assign(max_slots + 1, std::vector<cudaGraphExec_t>(9, nullptr));
+    // SPEC-24C: Host-Pinned Sparse KV Offload
+    {
+        if (const char* env_kv = std::getenv("WARPGRID_Q4_KV_OFFLOAD")) {
+            std::string v(env_kv);
+            if (v == "host" || v == "1") kv_offload_mode = KvOffloadMode::HOST;
+            else if (v == "vram" || v == "0") kv_offload_mode = KvOffloadMode::VRAM;
+            else if (v == "auto") kv_offload_mode = KvOffloadMode::AUTO;
+        }
+        size_t per_tok_kv = 0;
+        if (kv_dtype == KvDtype::Q4) {
+            per_tok_kv = 2u * (size_t)n_full * (size_t)kv_heads_loc *
+                ((size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim) * sizeof(uint8_t) +
+                 (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim) * sizeof(float));
+        } else if (kv_dtype == KvDtype::FP8) {
+            per_tok_kv = 2u * (size_t)n_full * (size_t)kv_heads_loc *
+                ((size_t)cfg.head_dim * sizeof(uint8_t) + sizeof(float));
+        } else {
+            per_tok_kv = 2u * (size_t)n_full * (size_t)kv_heads_loc * (size_t)cfg.head_dim * sizeof(__nv_bfloat16);
+        }
+        const size_t proj_kv_bytes = per_tok_kv * (size_t)max_slots * (size_t)max_seq_len;
+        size_t kv_free_vram = 0, kv_total_vram = 0;
+        Q4_CUDA_CHECK(cudaMemGetInfo(&kv_free_vram, &kv_total_vram));
+        int cur_dev = 0, can_map = 0;
+        (void)cudaGetDevice(&cur_dev);
+        (void)cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, cur_dev);
+        size_t host_avail_bytes = 0;
+        if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), fp)) {
+                unsigned long val = 0;
+                if (std::sscanf(line, "MemAvailable: %lu kB", &val) == 1) {
+                    host_avail_bytes = static_cast<size_t>(val) * 1024ULL;
+                    break;
+                }
+            }
+            std::fclose(fp);
+        }
+        const bool small_dgpu = (!xstream.mapped) && (kv_total_vram <= 8700ULL * 1024ULL * 1024ULL);
+        // Guard: when /proc/meminfo is absent (non-Linux), host_avail_bytes == 0.
+        // Do NOT assume unlimited RAM in auto mode; require explicit --kv-offload host.
+        const bool host_has_room = (host_avail_bytes > 0) &&
+                                   (host_avail_bytes >= proj_kv_bytes + 4ULL * 1024ULL * 1024ULL * 1024ULL);
+        if (kv_offload_mode == KvOffloadMode::HOST) {
+            kv_host_mapped = (can_map != 0);
+            if (!kv_host_mapped) {
+                fprintf(stderr, "[warpgrid-qwen4] WARNING: --kv-offload host requested but GPU does not support mapped host memory; using VRAM\n");
+            }
+        } else if (kv_offload_mode == KvOffloadMode::AUTO) {
+            kv_host_mapped = small_dgpu && (can_map != 0) && host_has_room &&
+                             (proj_kv_bytes > 256ULL * 1024ULL * 1024ULL);
+        } else {
+            kv_host_mapped = false;
+        }
+    }
+    auto alloc_kv = [&](size_t bytes) -> void* {
+        return kv_host_mapped ? kv_alloc_mapped(bytes) : gpu_alloc(bytes);
+    };
+
     for (int s = 0; s < max_slots; ++s) {
         auto& sl = slots[s];
         sl.lin_conv_state.resize(n_lin);
@@ -3214,7 +3295,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             sl.lin_ssm_state[i] = reinterpret_cast<float*>(
                 gpu_alloc(sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim));
         }
-        if (kv_dtype == KvDtype::FP8) {
+        const bool quant_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
+        if (quant_kv) {
             sl.k_cache_fp8.resize(n_full);
             sl.v_cache_fp8.resize(n_full);
             sl.k_scale.resize(n_full);
@@ -3226,17 +3308,24 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         sl.idx_k_tail.resize(n_full);
         sl.idx_comp_k.resize(n_full);
         for (int i = 0; i < n_full; ++i) {
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                size_t kv_q4_bytes = sizeof(uint8_t) * (size_t)max_seq_len * kv_heads_loc * (size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim);
+                size_t kv_sc_bytes = sizeof(float)   * (size_t)max_seq_len * kv_heads_loc * (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim);
+                sl.k_cache_fp8[i] = reinterpret_cast<uint8_t*>(alloc_kv(kv_q4_bytes));
+                sl.v_cache_fp8[i] = reinterpret_cast<uint8_t*>(alloc_kv(kv_q4_bytes));
+                sl.k_scale[i]     = reinterpret_cast<float*>(alloc_kv(kv_sc_bytes));
+                sl.v_scale[i]     = reinterpret_cast<float*>(alloc_kv(kv_sc_bytes));
+            } else if (kv_dtype == KvDtype::FP8) {
                 size_t kv_fp8_bytes = sizeof(uint8_t) * (size_t)max_seq_len * kv_heads_loc * cfg.head_dim;
                 size_t kv_sc_bytes  = sizeof(float)   * (size_t)max_seq_len * kv_heads_loc;
-                sl.k_cache_fp8[i] = reinterpret_cast<uint8_t*>(gpu_alloc(kv_fp8_bytes));
-                sl.v_cache_fp8[i] = reinterpret_cast<uint8_t*>(gpu_alloc(kv_fp8_bytes));
-                sl.k_scale[i]     = reinterpret_cast<float*>(gpu_alloc(kv_sc_bytes));
-                sl.v_scale[i]     = reinterpret_cast<float*>(gpu_alloc(kv_sc_bytes));
+                sl.k_cache_fp8[i] = reinterpret_cast<uint8_t*>(alloc_kv(kv_fp8_bytes));
+                sl.v_cache_fp8[i] = reinterpret_cast<uint8_t*>(alloc_kv(kv_fp8_bytes));
+                sl.k_scale[i]     = reinterpret_cast<float*>(alloc_kv(kv_sc_bytes));
+                sl.v_scale[i]     = reinterpret_cast<float*>(alloc_kv(kv_sc_bytes));
             } else {
                 size_t kv_bytes = sizeof(__nv_bfloat16) * (size_t)max_seq_len * kv_heads_loc * cfg.head_dim;
-                sl.k_cache[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
-                sl.v_cache[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(kv_bytes));
+                sl.k_cache[i] = reinterpret_cast<__nv_bfloat16*>(alloc_kv(kv_bytes));
+                sl.v_cache[i] = reinterpret_cast<__nv_bfloat16*>(alloc_kv(kv_bytes));
             }
             sl.idx_k_tail[i] = reinterpret_cast<__nv_bfloat16*>(
                 gpu_alloc(sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim));
@@ -3246,7 +3335,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         sl.ple_tok_hist = reinterpret_cast<int64_t*>(gpu_alloc(sizeof(int64_t) * (cfg.ngram_size - 1)));
         sl.ple_tok_hist_pre = reinterpret_cast<int64_t*>(gpu_alloc(sizeof(int64_t) * (cfg.ngram_size - 1)));
         sl.ple_conv_state = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(sizeof(__nv_bfloat16) * ple_conv_state_len * hc_D));
-        // Local cache zeroing without TP broadcast (all ranks execute load() independently)
         size_t conv_bytes = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
         size_t ssm_bytes = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
         for (int i = 0; i < n_lin; ++i) {
@@ -3259,7 +3347,16 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, init_hist, sizeof(init_hist), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemsetAsync(sl.ple_conv_state, 0, sizeof(__nv_bfloat16) * ple_conv_state_len * hc_D, stream));
     }
-    if (kv_dtype == KvDtype::FP8) {
+    if (kv_dtype == KvDtype::Q4) {
+        const double bf16_mib = (double)max_slots * n_full * 2.0 * max_seq_len * kv_heads_loc * cfg.head_dim * sizeof(__nv_bfloat16) / (1024.0 * 1024.0);
+        const double fp8_mib  = (double)max_slots * n_full * 2.0 * max_seq_len * kv_heads_loc * ((double)cfg.head_dim * sizeof(uint8_t) + sizeof(float)) / (1024.0 * 1024.0);
+        const double q4_mib   = (double)max_slots * n_full * 2.0 * max_seq_len * kv_heads_loc *
+            ((double)qwen4_kv_q4_bytes_per_head(cfg.head_dim) * sizeof(uint8_t) +
+             (double)qwen4_kv_q4_groups_per_head(cfg.head_dim) * sizeof(float)) / (1024.0 * 1024.0);
+        fprintf(stderr,
+                "[warpgrid-qwen4] SPEC-24B Dynamic Q4_1_G32 KV cache enabled: %.1f MiB %s (vs %.1f MiB BF16 / %.1f MiB FP8, saved %.1f MiB vs FP8; slots=%d, max_seq=%d, full_layers=%d)\n",
+                q4_mib, kv_host_mapped ? "DDR5 host-pinned (0.0 MiB VRAM!)" : "VRAM", bf16_mib, fp8_mib, fp8_mib - q4_mib, max_slots, max_seq_len, n_full);
+    } else if (kv_dtype == KvDtype::FP8) {
         const double bf16_mib = (double)max_slots * n_full * 2.0 * max_seq_len * kv_heads_loc * cfg.head_dim * sizeof(__nv_bfloat16) / (1024.0 * 1024.0);
         const double fp8_mib  = (double)max_slots * n_full * 2.0 * max_seq_len * kv_heads_loc * ((double)cfg.head_dim * sizeof(uint8_t) + sizeof(float)) / (1024.0 * 1024.0);
         const double saved_mib = bf16_mib - fp8_mib;
@@ -3382,7 +3479,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     d_batch_ssm_snap_ptrs  = reinterpret_cast<float**>(gpu_alloc(sizeof(float*) * n_lin * max_slots));
     d_batch_k_ptrs         = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(sizeof(__nv_bfloat16*) * n_full * max_slots));
     d_batch_v_ptrs         = reinterpret_cast<__nv_bfloat16**>(gpu_alloc(sizeof(__nv_bfloat16*) * n_full * max_slots));
-    if (kv_dtype == KvDtype::FP8) {
+    if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
         d_batch_k_fp8_ptrs   = reinterpret_cast<uint8_t**>(gpu_alloc(sizeof(uint8_t*) * n_full * max_slots));
         d_batch_v_fp8_ptrs   = reinterpret_cast<uint8_t**>(gpu_alloc(sizeof(uint8_t*) * n_full * max_slots));
         d_batch_k_scale_ptrs = reinterpret_cast<float**>(gpu_alloc(sizeof(float*) * n_full * max_slots));
@@ -3400,7 +3497,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     h_batch_ssm_snap_ptrs.assign((size_t)n_lin * max_slots, nullptr);
     h_batch_k_ptrs.assign((size_t)n_full * max_slots, nullptr);
     h_batch_v_ptrs.assign((size_t)n_full * max_slots, nullptr);
-    if (kv_dtype == KvDtype::FP8) {
+    if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
         h_batch_k_fp8_ptrs.assign((size_t)n_full * max_slots, nullptr);
         h_batch_v_fp8_ptrs.assign((size_t)n_full * max_slots, nullptr);
         h_batch_k_scale_ptrs.assign((size_t)n_full * max_slots, nullptr);
@@ -3556,8 +3653,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     decode_loop_graphs.resize(max_slots);
     tiered_decode_graphs.resize(max_slots);
     if (!loop_sidecar_path.empty()) {
-        if (kv_dtype == KvDtype::FP8) {
-            fprintf(stderr, "[warpgrid-qwen4] Note: disabling --loop-sidecar because --kv-dtype fp8 is active\n");
+        if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
+            fprintf(stderr, "[warpgrid-qwen4] Note: disabling --loop-sidecar because --kv-dtype %s is active\n",
+                    kv_dtype == KvDtype::Q4 ? "q4" : "fp8");
         } else {
             init_loop_sidecar();
         }
@@ -3586,10 +3684,13 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     const double eff_hicache_ram_gb = resolve_hicache_ram_gb_from_env(hicache_ram_gb);
     const double hicache_headroom_gb = resolve_hicache_headroom_gb_from_env();
 
-    const size_t blk_kv_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc * (size_t)cfg.head_dim;
-    const size_t blk_sc_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc;
+    const bool quant_kv_pool = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
+    const size_t blk_kv_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim) : (size_t)cfg.head_dim);
+    const size_t blk_sc_elems = (size_t)kKvBlockSize * (size_t)kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim) : 1u);
     const size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * (size_t)cfg.indexer_head_dim;
-    const size_t bytes_per_kv_block = (kv_dtype == KvDtype::FP8)
+    const size_t bytes_per_kv_block = quant_kv_pool
         ? ((size_t)n_full * (2 * blk_kv_elems * sizeof(uint8_t) + 2 * blk_sc_elems * sizeof(float) + blk_idx_elems * sizeof(__nv_bfloat16)))
         : ((size_t)n_full * (2 * blk_kv_elems + blk_idx_elems) * sizeof(__nv_bfloat16));
     const size_t hc_conv_bytes = sizeof(__nv_bfloat16) * (size_t)(cfg.linear_conv_kernel_dim - 1) * (size_t)lin_conv_dim;
@@ -3616,7 +3717,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         auto pool_alloc = [&](size_t sz) -> void* {
             return plan.host_backed ? hicache_host_alloc(sz) : gpu_alloc(sz);
         };
-        if (kv_dtype == KvDtype::FP8) {
+        if (quant_kv_pool) {
             kv_pool_k_fp8.resize(n_full);
             kv_pool_v_fp8.resize(n_full);
             kv_pool_k_scale.resize(n_full);
@@ -3627,7 +3728,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
         kv_pool_idx_comp_k.resize(n_full);
         for (int fi = 0; fi < n_full; ++fi) {
-            if (kv_dtype == KvDtype::FP8) {
+            if (quant_kv_pool) {
                 kv_pool_k_fp8[fi] = reinterpret_cast<uint8_t*>(
                     pool_alloc(sizeof(uint8_t) * (size_t)num_kv_blocks * blk_kv_elems));
                 kv_pool_v_fp8[fi] = reinterpret_cast<uint8_t*>(
@@ -3931,7 +4032,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         hc_req.host_mem_avail_gib = read_host_mem_available_gib(&mem_ok);
         hc_req.host_mem_known = mem_ok;
         hc_req.requested_ram_gb = eff_hicache_ram_gb;
-        hc_req.os_headroom_gb = hicache_headroom_gb;
+        hc_req.os_headroom_gb = kv_host_mapped ? std::max(hicache_headroom_gb, 5.0) : hicache_headroom_gb;
         hc_req.max_slots = max_slots;
         hc_req.max_seq_len = max_seq_len;
         hc_req.bytes_per_block = bytes_per_kv_block;
@@ -3952,7 +4053,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     // SPEC-23: Tier-3 NVMe SSD persistent prefix cache (--ssd-cache <dir>) for tp_size == 1
     if (!ssd_cache_dir.empty()) {
         const bool pool_ready = (num_snapshots > 0) &&
-                                !(kv_dtype == KvDtype::FP8 ? kv_pool_k_fp8.empty() : kv_pool_k.empty());
+                                !(quant_kv_pool ? kv_pool_k_fp8.empty() : kv_pool_k.empty());
         if (!hicache_should_use_tier3_ssd(ssd_cache_dir, pool_ready, tp_size)) {
             if (tp_size != 1) {
                 fprintf(stderr, "[warpgrid-qwen4] NVMe SSD prefix cache skipped: currently supported for tp_size=1 only\n");
@@ -3990,7 +4091,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                         "[warpgrid-qwen4] HiCache Tier-3 (NVMe SSD) enabled: %s "
                         "(quota=%.1f GiB, %s+DeltaNet, fp=%016llx)\n",
                         ssd_cache_dir.c_str(), ssd_cache_gb,
-                        kv_dtype == KvDtype::FP8 ? "FP8" : "BF16",
+                        kv_dtype == KvDtype::Q4 ? "Q4" : (kv_dtype == KvDtype::FP8 ? "FP8" : "BF16"),
                         static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
             }
         }
@@ -4836,16 +4937,22 @@ void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
 void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
     constexpr double kMiB = 1024.0 * 1024.0;
     const double bf16_bpt = 2.0 * cfg.num_full_layers() * kv_heads_loc * cfg.head_dim * (double)sizeof(__nv_bfloat16);
-    if (kv_dtype == KvDtype::FP8) {
-        p.kv_format = "FP8_E4M3";
+    if (kv_dtype == KvDtype::Q4) {
+        p.kv_format = kv_host_mapped ? "Q4_1_G32+HOST" : "Q4_1_G32";
+        p.kv_bytes_per_token = 2.0 * cfg.num_full_layers() * kv_heads_loc *
+            ((double)qwen4_kv_q4_bytes_per_head(cfg.head_dim) * sizeof(uint8_t) +
+             (double)qwen4_kv_q4_groups_per_head(cfg.head_dim) * sizeof(float));
+        p.kv_compression_ratio = (p.kv_bytes_per_token > 0.0) ? (bf16_bpt / p.kv_bytes_per_token) : 1.0;
+    } else if (kv_dtype == KvDtype::FP8) {
+        p.kv_format = kv_host_mapped ? "FP8_E4M3+HOST" : "FP8_E4M3";
         p.kv_bytes_per_token = 2.0 * cfg.num_full_layers() * kv_heads_loc * ((double)cfg.head_dim * sizeof(uint8_t) + sizeof(float));
         p.kv_compression_ratio = (p.kv_bytes_per_token > 0.0) ? (bf16_bpt / p.kv_bytes_per_token) : 1.0;
     } else {
-        p.kv_format = "BF16";
+        p.kv_format = kv_host_mapped ? "BF16+HOST" : "BF16";
         p.kv_compression_ratio = 1.0;
         p.kv_bytes_per_token = bf16_bpt;
     }
-    p.kv_total_mib = p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB;
+    p.kv_total_mib = kv_host_mapped ? 0.0 : (p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB);
     const char* fmt_label = checkpoint_moe_fp8 ? "FP8_B128"
                           : (checkpoint_moe_mixed_q3_q2 ? "Q3+Q2_G32"
                           : (checkpoint_moe_q2 ? "Q2_G32" : (checkpoint_moe_q3 ? "Q3_G32" : "NVFP4")));
@@ -4859,6 +4966,7 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
         const auto& mt = moe_tier_pool.telemetry();
         p.vram_expert_slots = mt.num_vram_slots;
         p.total_experts = mt.total_experts;
+        p.parallel_cpu_split = moe_tier_pool.hybrid_cpu_miss_active();
     } else if (tier_mgr.active()) {
         p.vram_expert_slots = tier_mgr.num_vram_slots();
         p.total_experts = tier_mgr.total_experts();
@@ -5077,7 +5185,8 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
         cmd.extra = snap_id;
         q4_bcast_cmd(tp_comm, cmd);
     }
-    const bool fp8_kv = (kv_dtype == KvDtype::FP8);
+    const bool quant_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
+    const bool fp8_kv = quant_kv;
     if (num_snapshots <= 0 || (fp8_kv ? kv_pool_k_fp8.empty() : kv_pool_k.empty())) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
 
@@ -5088,14 +5197,17 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
     const int n_full = cfg.num_full_layers();
 
     int n_blocks = std::min(slot_prefilled_pos[slot_id] / kKvBlockSize, (int)blk_tbl.size());
-    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
-    size_t blk_sc_elems = (size_t)kKvBlockSize * kv_heads_loc;
+    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim) : (size_t)cfg.head_dim);
+    size_t blk_sc_elems = (size_t)kKvBlockSize * kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim) : 1u);
     size_t blk_kv_bytes = (fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16)) * blk_kv_elems;
     size_t blk_sc_bytes = sizeof(float) * blk_sc_elems;
     size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
     size_t blk_idx_bytes = sizeof(__nv_bfloat16) * blk_idx_elems;
 
     const cudaMemcpyKind copy_kind = hicache_host_backed ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+    const cudaMemcpyKind kv_copy_kind = kv_host_mapped ? cudaMemcpyDefault : copy_kind;
     size_t saved_bytes = 0;
 
     for (int b = slot_saved_blocks[slot_id]; b < n_blocks; ++b) {
@@ -5106,29 +5218,29 @@ void Qwen4Model::save_boundary_snapshot(int slot_id, int snap_id) {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_k_fp8[fi] + (size_t)phys * blk_kv_elems,
                     sl.k_cache_fp8[fi] + (size_t)b * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_v_fp8[fi] + (size_t)phys * blk_kv_elems,
                     sl.v_cache_fp8[fi] + (size_t)b * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_k_scale[fi] + (size_t)phys * blk_sc_elems,
                     sl.k_scale[fi] + (size_t)b * blk_sc_elems,
-                    blk_sc_bytes, copy_kind, stream));
+                    blk_sc_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_v_scale[fi] + (size_t)phys * blk_sc_elems,
                     sl.v_scale[fi] + (size_t)b * blk_sc_elems,
-                    blk_sc_bytes, copy_kind, stream));
+                    blk_sc_bytes, kv_copy_kind, stream));
                 saved_bytes += 2u * blk_kv_bytes + 2u * blk_sc_bytes;
             } else {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
                     sl.k_cache[fi] + (size_t)b * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
                     sl.v_cache[fi] + (size_t)b * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 saved_bytes += 2u * blk_kv_bytes;
             }
             Q4_CUDA_CHECK(cudaMemcpyAsync(
@@ -5197,7 +5309,8 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
         cmd.extra = snap_id;
         q4_bcast_cmd(tp_comm, cmd);
     }
-    const bool fp8_kv = (kv_dtype == KvDtype::FP8);
+    const bool quant_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
+    const bool fp8_kv = quant_kv;
     if (num_snapshots <= 0 || (fp8_kv ? kv_pool_k_fp8.empty() : kv_pool_k.empty())) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
 
@@ -5208,13 +5321,16 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     const int n_full = cfg.num_full_layers();
 
     int n_blocks = std::min(sn.pos / kKvBlockSize, (int)blk_tbl.size());
-    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc * cfg.head_dim;
-    size_t blk_sc_elems = (size_t)kKvBlockSize * kv_heads_loc;
+    size_t blk_kv_elems = (size_t)kKvBlockSize * kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_bytes_per_head(cfg.head_dim) : (size_t)cfg.head_dim);
+    size_t blk_sc_elems = (size_t)kKvBlockSize * kv_heads_loc *
+        (kv_dtype == KvDtype::Q4 ? (size_t)qwen4_kv_q4_groups_per_head(cfg.head_dim) : 1u);
     size_t blk_kv_bytes = (fp8_kv ? sizeof(uint8_t) : sizeof(__nv_bfloat16)) * blk_kv_elems;
     size_t blk_sc_bytes = sizeof(float) * blk_sc_elems;
     size_t blk_idx_elems = (size_t)(kKvBlockSize / cfg.indexer_compress_ratio) * cfg.indexer_head_dim;
     size_t blk_idx_bytes = sizeof(__nv_bfloat16) * blk_idx_elems;
     const cudaMemcpyKind copy_kind = hicache_host_backed ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    const cudaMemcpyKind kv_copy_kind = kv_host_mapped ? cudaMemcpyDefault : copy_kind;
     size_t restored_bytes = 0;
 
     for (int b = 0; b < n_blocks; ++b) {
@@ -5225,29 +5341,29 @@ void Qwen4Model::restore_boundary_snapshot(int slot_id, int snap_id) {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.k_cache_fp8[fi] + (size_t)b * blk_kv_elems,
                     kv_pool_k_fp8[fi] + (size_t)phys * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.v_cache_fp8[fi] + (size_t)b * blk_kv_elems,
                     kv_pool_v_fp8[fi] + (size_t)phys * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.k_scale[fi] + (size_t)b * blk_sc_elems,
                     kv_pool_k_scale[fi] + (size_t)phys * blk_sc_elems,
-                    blk_sc_bytes, copy_kind, stream));
+                    blk_sc_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.v_scale[fi] + (size_t)b * blk_sc_elems,
                     kv_pool_v_scale[fi] + (size_t)phys * blk_sc_elems,
-                    blk_sc_bytes, copy_kind, stream));
+                    blk_sc_bytes, kv_copy_kind, stream));
                 restored_bytes += 2u * blk_kv_bytes + 2u * blk_sc_bytes;
             } else {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.k_cache[fi] + (size_t)b * blk_kv_elems,
                     kv_pool_k[fi] + (size_t)phys * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(
                     sl.v_cache[fi] + (size_t)b * blk_kv_elems,
                     kv_pool_v[fi] + (size_t)phys * blk_kv_elems,
-                    blk_kv_bytes, copy_kind, stream));
+                    blk_kv_bytes, kv_copy_kind, stream));
                 restored_bytes += 2u * blk_kv_bytes;
             }
             Q4_CUDA_CHECK(cudaMemcpyAsync(
@@ -5308,7 +5424,7 @@ bool Qwen4Model::export_prefix_to_ssd(
     int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
 {
     (void)slot_id;
-    const bool fp8_kv = (kv_dtype == KvDtype::FP8);
+    const bool fp8_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
     if (!ssd_cache.enabled() || tp_size != 1 || num_snapshots <= 0 ||
         (fp8_kv ? kv_pool_k_fp8.empty() : kv_pool_k.empty())) {
         return false;
@@ -5420,7 +5536,7 @@ bool Qwen4Model::import_prefix_from_ssd(
     const std::vector<int64_t>& prompt_tokens,
     RadixPrefixCache& pcache, PrefixMatch& out_match)
 {
-    const bool fp8_kv = (kv_dtype == KvDtype::FP8);
+    const bool fp8_kv = (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4);
     if (!ssd_cache.enabled() || tp_size != 1 || num_snapshots <= 0 ||
         (fp8_kv ? kv_pool_k_fp8.empty() : kv_pool_k.empty())) {
         return false;
@@ -5548,7 +5664,8 @@ bool Qwen4Model::import_prefix_from_ssd(
     out_match = pcache.acquire_prefix(prompt_tokens);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr, "[warpgrid-ssd] Rehydrated %d cached prefix tokens (%d blocks, %s) from NVMe SSD in %.1f ms!\n",
-            out_match.hit_tokens, num_blocks, fp8_kv ? "FP8" : "BF16", ms);
+            out_match.hit_tokens, num_blocks,
+            kv_dtype == KvDtype::Q4 ? "Q4" : (kv_dtype == KvDtype::FP8 ? "FP8" : "BF16"), ms);
     return out_match.hit_tokens > 0;
 }
 
@@ -5949,7 +6066,15 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
 
                     Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
                     Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-                    if (kv_dtype == KvDtype::FP8) {
+                    if (kv_dtype == KvDtype::Q4) {
+                        launch_qwen4_attn_qk_prep_decode_q4_dpos(
+                            p_q, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
+                            d_attn_q, d_attn_gate,
+                            sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                            sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                            d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+                    } else if (kv_dtype == KvDtype::FP8) {
                         launch_qwen4_attn_qk_prep_decode_fp8_dpos(
                             p_q, p_k, p_v, lw.attn_q_norm, lw.attn_k_norm,
                             d_attn_q, d_attn_gate,
@@ -5972,7 +6097,17 @@ void Qwen4Model::capture_tiered_decode_graphs(int slot_id) {
                     Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
                     Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
 
-                    if (kv_dtype == KvDtype::FP8) {
+                    if (kv_dtype == KvDtype::Q4) {
+                        launch_qwen4_sparse_attn_q4_dpos(
+                            d_attn_q, d_attn_gate,
+                            sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                            sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                            d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                            d_attn_part_o, d_attn_part_ml, d_attn_out,
+                            1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                            cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                            stream);
+                    } else if (kv_dtype == KvDtype::FP8) {
                         launch_qwen4_sparse_attn_fp8_dpos(
                             d_attn_q, d_attn_gate,
                             sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
@@ -6551,7 +6686,15 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
             sync_mark(prof.full_proj_ms, ev0, ev1);
 
             mark_start();
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_attn_qk_prep_and_cache_q4(
+                    d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_attn_qk_prep_and_cache_fp8(
                     d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
                     d_attn_q, d_attn_gate,
@@ -6575,7 +6718,16 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
                 cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, stream,
                 save_verify_snaps ? sl.verify_qsa_tail_snaps[lw.full_idx] : nullptr);
 
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_sparse_attn_q4(
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel, d_attn_out,
+                    T, start_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                    stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_sparse_attn_fp8(
                     d_attn_q, d_attn_gate,
                     sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
@@ -7414,7 +7566,15 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
 
             Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
             Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_attn_qk_prep_decode_q4_dpos(
+                    d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_attn_qk_prep_decode_fp8_dpos(
                     d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
                     d_attn_q, d_attn_gate,
@@ -7439,7 +7599,17 @@ void Qwen4Model::forward_decode_loop_segment_gpu(int slot_id, int seg_id) {
             Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
 
             int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_sparse_attn_q4_dpos(
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                    d_attn_part_o, d_attn_part_ml, d_attn_out,
+                    1, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                    stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_sparse_attn_fp8_dpos(
                     d_attn_q, d_attn_gate,
                     sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
@@ -8029,7 +8199,15 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
 
             Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
             Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_attn_qk_prep_q4_dpos(
+                    d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    T, d_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_attn_qk_prep_fp8_dpos(
                     d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
                     d_attn_q, d_attn_gate,
@@ -8055,7 +8233,17 @@ void Qwen4Model::forward_verify_step_gpu(int slot_id, int L) {
             Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
 
             int max_groups_stride = max_seq_len / cfg.indexer_compress_ratio + 2;
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_sparse_attn_q4_dpos(
+                    d_attn_q, d_attn_gate,
+                    sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
+                    sl.k_scale[lw.full_idx], sl.v_scale[lw.full_idx],
+                    d_idx_q, sl.idx_comp_k[lw.full_idx], d_qsa_scores, d_qsa_sel,
+                    d_attn_part_o, d_attn_part_ml, d_attn_out,
+                    T, d_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                    stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_sparse_attn_fp8_dpos(
                     d_attn_q, d_attn_gate,
                     sl.k_cache_fp8[lw.full_idx], sl.v_cache_fp8[lw.full_idx],
@@ -8579,7 +8767,7 @@ void Qwen4Model::forward_batch_hidden(
             }
         }
         for (int i = 0; i < n_full; ++i) {
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
                 h_batch_k_fp8_ptrs[i * max_slots + b] = sl.k_cache_fp8[i];
                 h_batch_v_fp8_ptrs[i * max_slots + b] = sl.v_cache_fp8[i];
                 h_batch_k_scale_ptrs[i * max_slots + b] = sl.k_scale[i];
@@ -8603,7 +8791,7 @@ void Qwen4Model::forward_batch_hidden(
     }
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_ptrs, h_conv_ptrs.data(), sizeof(__nv_bfloat16*) * h_conv_ptrs.size(), cudaMemcpyHostToDevice, stream));
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_ptrs, h_ssm_ptrs.data(), sizeof(float*) * h_ssm_ptrs.size(), cudaMemcpyHostToDevice, stream));
-    if (kv_dtype == KvDtype::FP8) {
+    if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs, h_batch_k_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_k_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs, h_batch_v_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_v_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_scale_ptrs, h_batch_k_scale_ptrs.data(), sizeof(float*) * h_batch_k_scale_ptrs.size(), cudaMemcpyHostToDevice, stream));
@@ -8859,7 +9047,15 @@ void Qwen4Model::forward_batch_hidden_gpu(
             int fbase = lw.full_idx * max_slots;
             Q4_CUDA_CHECK(cudaEventRecord(fork_ev, stream));
             Q4_CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_ev, 0));
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::Q4) {
+                launch_qwen4_attn_qk_prep_batch_q4(
+                    d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
+                    d_attn_q, d_attn_gate,
+                    d_batch_k_fp8_ptrs + fbase, d_batch_v_fp8_ptrs + fbase,
+                    d_batch_k_scale_ptrs + fbase, d_batch_v_scale_ptrs + fbase,
+                    B, L, d_batch_pos, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                    cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps, stream);
+            } else if (kv_dtype == KvDtype::FP8) {
                 launch_qwen4_attn_qk_prep_batch_fp8(
                     d_attn_qproj, d_attn_k, d_attn_v, lw.attn_q_norm, lw.attn_k_norm,
                     d_attn_q, d_attn_gate,
@@ -8881,7 +9077,14 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     B, L, d_batch_pos, cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.rotary_dim,
                     cfg.indexer_compress_ratio, cfg.rope_theta, cfg.rms_norm_eps, aux_stream,
                     save_verify_snaps ? (d_batch_qsa_snap_ptrs + fbase) : nullptr);
-                if (kv_dtype == KvDtype::FP8) {
+                if (kv_dtype == KvDtype::Q4) {
+                    launch_qwen4_dense_attn_batch_q4(
+                        d_attn_q, d_attn_gate,
+                        d_batch_k_fp8_ptrs + fbase, d_batch_v_fp8_ptrs + fbase,
+                        d_batch_k_scale_ptrs + fbase, d_batch_v_scale_ptrs + fbase,
+                        d_attn_part_o, d_attn_part_ml,
+                        d_attn_out, B, L, d_batch_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream);
+                } else if (kv_dtype == KvDtype::FP8) {
                     launch_qwen4_dense_attn_batch_fp8(
                         d_attn_q, d_attn_gate,
                         d_batch_k_fp8_ptrs + fbase, d_batch_v_fp8_ptrs + fbase,
@@ -8908,7 +9111,17 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     save_verify_snaps ? (d_batch_qsa_snap_ptrs + fbase) : nullptr);
                 Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
                 Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
-                if (kv_dtype == KvDtype::FP8) {
+                if (kv_dtype == KvDtype::Q4) {
+                    launch_qwen4_sparse_attn_batch_q4(
+                        d_attn_q, d_attn_gate,
+                        d_batch_k_fp8_ptrs + fbase, d_batch_v_fp8_ptrs + fbase,
+                        d_batch_k_scale_ptrs + fbase, d_batch_v_scale_ptrs + fbase,
+                        d_idx_q, d_batch_qsa_comp_ptrs + fbase, d_qsa_scores, d_qsa_sel,
+                        d_attn_part_o, d_attn_part_ml, d_attn_out,
+                        B, L, d_batch_pos, max_groups_stride, q_heads_loc, kv_heads_loc, cfg.head_dim,
+                        cfg.indexer_n_heads, cfg.indexer_head_dim, cfg.indexer_compress_ratio, cfg.indexer_budget,
+                        stream);
+                } else if (kv_dtype == KvDtype::FP8) {
                     launch_qwen4_sparse_attn_batch_fp8(
                         d_attn_q, d_attn_gate,
                         d_batch_k_fp8_ptrs + fbase, d_batch_v_fp8_ptrs + fbase,
@@ -9160,7 +9373,7 @@ void Qwen4Model::forward_batch_decode_step(
                     h_batch_ssm_ptrs[i * max_slots + b] = sl.lin_ssm_state[i];
                 }
                 for (int i = 0; i < n_full; ++i) {
-                    if (kv_dtype == KvDtype::FP8) {
+                    if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
                         h_batch_k_fp8_ptrs[i * max_slots + b] = sl.k_cache_fp8[i];
                         h_batch_v_fp8_ptrs[i * max_slots + b] = sl.v_cache_fp8[i];
                         h_batch_k_scale_ptrs[i * max_slots + b] = sl.k_scale[i];
@@ -9177,7 +9390,7 @@ void Qwen4Model::forward_batch_decode_step(
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ple_conv_ptrs, h_batch_ple_conv_ptrs.data(), sizeof(__nv_bfloat16*) * B, cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_ptrs, h_batch_conv_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_conv_ptrs.size(), cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_ptrs, h_batch_ssm_ptrs.data(), sizeof(float*) * h_batch_ssm_ptrs.size(), cudaMemcpyHostToDevice, stream));
-            if (kv_dtype == KvDtype::FP8) {
+            if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
                 Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs, h_batch_k_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_k_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs, h_batch_v_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_v_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
                 Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_scale_ptrs, h_batch_k_scale_ptrs.data(), sizeof(float*) * h_batch_k_scale_ptrs.size(), cudaMemcpyHostToDevice, stream));
@@ -9594,7 +9807,7 @@ void Qwen4Model::forward_batch_verify_greedy(
                 }
             }
             for (int i = 0; i < n_full; ++i) {
-                if (kv_dtype == KvDtype::FP8) {
+                if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
                     h_batch_k_fp8_ptrs[i * max_slots + b] = sl.k_cache_fp8[i];
                     h_batch_v_fp8_ptrs[i * max_slots + b] = sl.v_cache_fp8[i];
                     h_batch_k_scale_ptrs[i * max_slots + b] = sl.k_scale[i];
@@ -9615,7 +9828,7 @@ void Qwen4Model::forward_batch_verify_greedy(
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ple_snap_ptrs, h_batch_ple_snap_ptrs.data(), sizeof(__nv_bfloat16*) * B, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_ptrs, h_batch_conv_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_conv_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_ptrs, h_batch_ssm_ptrs.data(), sizeof(float*) * h_batch_ssm_ptrs.size(), cudaMemcpyHostToDevice, stream));
-        if (kv_dtype == KvDtype::FP8) {
+        if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs, h_batch_k_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_k_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs, h_batch_v_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_v_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_scale_ptrs, h_batch_k_scale_ptrs.data(), sizeof(float*) * h_batch_k_scale_ptrs.size(), cudaMemcpyHostToDevice, stream));
@@ -9772,7 +9985,7 @@ void Qwen4Model::forward_batch_verify_sampled(
                 }
             }
             for (int i = 0; i < n_full; ++i) {
-                if (kv_dtype == KvDtype::FP8) {
+                if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
                     h_batch_k_fp8_ptrs[i * max_slots + b] = sl.k_cache_fp8[i];
                     h_batch_v_fp8_ptrs[i * max_slots + b] = sl.v_cache_fp8[i];
                     h_batch_k_scale_ptrs[i * max_slots + b] = sl.k_scale[i];
@@ -9793,7 +10006,7 @@ void Qwen4Model::forward_batch_verify_sampled(
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ple_snap_ptrs, h_batch_ple_snap_ptrs.data(), sizeof(__nv_bfloat16*) * B, cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_conv_ptrs, h_batch_conv_ptrs.data(), sizeof(__nv_bfloat16*) * h_batch_conv_ptrs.size(), cudaMemcpyHostToDevice, stream));
         Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_ssm_ptrs, h_batch_ssm_ptrs.data(), sizeof(float*) * h_batch_ssm_ptrs.size(), cudaMemcpyHostToDevice, stream));
-        if (kv_dtype == KvDtype::FP8) {
+        if (kv_dtype == KvDtype::FP8 || kv_dtype == KvDtype::Q4) {
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_fp8_ptrs, h_batch_k_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_k_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_v_fp8_ptrs, h_batch_v_fp8_ptrs.data(), sizeof(uint8_t*) * h_batch_v_fp8_ptrs.size(), cudaMemcpyHostToDevice, stream));
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_batch_k_scale_ptrs, h_batch_k_scale_ptrs.data(), sizeof(float*) * h_batch_k_scale_ptrs.size(), cudaMemcpyHostToDevice, stream));
