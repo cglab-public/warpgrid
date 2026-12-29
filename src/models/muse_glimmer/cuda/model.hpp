@@ -348,9 +348,9 @@ public:
         return pol;
     }
     int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if (!df2.loaded && !spec_ngram) return 0;
-        return elastic_batch_draft_k(
-            elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
+        return mg_cuda_effective_batch_draft_k(
+            df2.loaded, spec_ngram, elastic_decode_policy(),
+            batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void set_slot_block_table(int, const int32_t*, int) override {}
     void set_common_prefix_pages(int) {}

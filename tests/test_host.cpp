@@ -29744,6 +29744,23 @@ int main(int argc, char** argv) {
         const float target_score = (cap * std::tanh(raw * mult / cap)) * user_stoch.inv_temp;
         EXPECT_TRUE(std::fabs(scaled_score - target_score) <= 1e-4f);
     });
+    run_test("muse_glimmer_cuda_effective_batch_draft_k_solo_only", []() {
+        const auto pol_df2 = ink::elastic_policy_for(ink::ElasticModelFamily::MuseGlimmer, true, false);
+        const auto pol_ng = ink::elastic_policy_for(ink::ElasticModelFamily::MuseGlimmer, false, true);
+
+        EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(true, false, pol_df2, 1, 15, false, 1024), 15);
+        EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(true, false, pol_df2, 1, 15, true, 1024), 15);
+        EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(true, false, pol_df2, 1, 20, false, 1024), 15);
+        EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(false, true, pol_ng, 1, 5, false, 1024), 5);
+        EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(false, false, pol_df2, 1, 15, false, 1024), 0);
+
+        for (int b : {-1, 0, 2, 4, 8, 12, 16}) {
+            EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(true, false, pol_df2, b, 15, false, 1024), 0);
+            EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(true, false, pol_df2, b, 15, true, 1024), 0);
+            EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(false, true, pol_ng, b, 5, false, 1024), 0);
+            EXPECT_EQ(ink::mg_cuda_effective_batch_draft_k(false, true, pol_ng, b, 5, true, 1024), 0);
+        }
+    });
     run_test("muse_glimmer_chat_template", []() {
         ink::Tokenizer tok;
         tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);

@@ -1,4 +1,5 @@
 #pragma once
+#include "elastic_decode.hpp"
 
 namespace ink {
 
@@ -20,6 +21,19 @@ inline bool mg_should_use_gpu_batch_sampler(
         return false;
     }
     return (tp_size == 1) && !pp_enabled && (B <= max_slots);
+}
+
+inline int mg_cuda_effective_batch_draft_k(
+    bool df2_loaded,
+    bool spec_ngram,
+    const ElasticDecodePolicy& policy,
+    int batch_size,
+    int requested_k,
+    bool any_stochastic,
+    int max_batch_tokens) {
+    if ((!df2_loaded && !spec_ngram) || batch_size != 1) return 0;
+    return elastic_batch_draft_k(
+        policy, batch_size, requested_k, any_stochastic, max_batch_tokens);
 }
 
 }  // namespace ink
