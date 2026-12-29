@@ -68,53 +68,73 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Build and run NO_CUDA host tests
-        run: make NO_CUDA=1 test-nocuda
+        run: make -j"$(nproc)" NO_CUDA=1 test-nocuda
       - name: Run benchmark harness unit tests
         run: make bench-test
       - name: Build and run ultralight dashboard TUI tests
-        run: make warpgrid-tui test-ultralight-dash
+        run: make -j"$(nproc)" warpgrid-tui test-ultralight-dash
       - name: Build and run SPEC-23 HiCache host tests
-        run: make test-spec23-host
+        run: make -j"$(nproc)" test-spec23-host
 
   macos-host:
     name: macOS Apple Silicon host tests
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.metal == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-macos-host-${{ hashFiles('Makefile', 'src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-macos-host-
+      - name: Ensure ccache is available
+        run: |
+          command -v ccache >/dev/null 2>&1 || brew install ccache
+          ccache --zero-stats
       - name: Build and run host tests
-        run: make test-host
+        run: make -j"$(sysctl -n hw.ncpu)" CXX="ccache clang++" test-host
       - name: Build and run ultralight dashboard TUI tests
-        run: make warpgrid-tui test-ultralight-dash
+        run: make -j"$(sysctl -n hw.ncpu)" DASH_CXX="ccache clang++" warpgrid-tui test-ultralight-dash
       - name: Build and run SPEC-23 HiCache host tests
-        run: make test-spec23-host
+        run: make -j"$(sysctl -n hw.ncpu)" SPEC23_CXX="ccache clang++" test-spec23-host
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats
 
   linux-asan:
     name: Linux ASan + UBSan host tests
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build and run host tests under ASan/UBSan
-        run: make asan
+        run: make -j"$(nproc)" asan
       - name: Run ultralight dashboard tests under ASan/UBSan
-        run: make test-ultralight-dash-asan
+        run: make -j"$(nproc)" test-ultralight-dash-asan
       - name: Run SPEC-23 HiCache tests under ASan/UBSan
-        run: make test-spec23-host-asan
+        run: make -j"$(nproc)" test-spec23-host-asan
 
   linux-coverage:
     name: Linux host line coverage (>= 80%)
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Ensure clang and llvm-cov are installed
@@ -123,23 +143,41 @@ jobs:
             sudo apt-get update && sudo apt-get install -y clang llvm
           fi
       - name: Run host tests with LLVM coverage gate (>= 80%)
-        run: make NO_CUDA=1 coverage COV_MIN_LINES=80
+        run: make -j"$(nproc)" NO_CUDA=1 coverage COV_MIN_LINES=80
 
   macos-coverage:
     name: macOS Apple Silicon host line coverage (>= 80%)
-    needs: changes
+    needs: [changes, macos-host]
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.metal == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-macos-coverage-${{ hashFiles('Makefile', 'src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-macos-coverage-
+      - name: Ensure ccache is available
+        run: |
+          command -v ccache >/dev/null 2>&1 || brew install ccache
+          ccache --zero-stats
       - name: Run host tests with LLVM coverage gate (>= 80%)
-        run: make coverage COV_MIN_LINES=80
+        run: make -j"$(sysctl -n hw.ncpu)" COV_CXX="ccache $(xcrun --find clang++)" coverage COV_MIN_LINES=80
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats
 
   windows-mingw:
     name: Windows MSYS2/MinGW NO_CUDA host tests
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.windows == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: windows-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: msys2 {0}

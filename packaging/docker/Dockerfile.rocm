@@ -1,0 +1,50 @@
+ARG ROCM_VERSION=7.2.4
+ARG ROCM_ARCH=gfx950,gfx1100
+ARG WARPGRID_VERSION=dev
+
+FROM rocm/dev-ubuntu-24.04:${ROCM_VERSION} AS builder
+
+ARG ROCM_ARCH
+ARG WARPGRID_VERSION
+
+ENV PATH="/opt/rocm/bin:${PATH}"
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+      hipblas-dev \
+      hipblaslt-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN make -j"$(nproc)" ROCM=1 ROCM_ARCH="${ROCM_ARCH}" WARPGRID_VERSION="${WARPGRID_VERSION}" warpgrid
+
+FROM rocm/dev-ubuntu-24.04:${ROCM_VERSION}
+
+ENV PATH="/opt/rocm/bin:${PATH}"
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      hipblas \
+      hipblaslt && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --create-home --uid 10001 warpgrid
+
+COPY --from=builder /src/warpgrid /usr/local/bin/warpgrid
+RUN chmod +x /usr/local/bin/warpgrid
+
+USER warpgrid
+WORKDIR /home/warpgrid
+
+EXPOSE 8888
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8888/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/warpgrid"]
+CMD ["--host", "0.0.0.0", "--port", "8888"]

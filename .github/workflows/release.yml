@@ -1,0 +1,183 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label (defaults to ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-darwin-arm64:
+    name: Build darwin-arm64 (Metal)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-release-darwin-arm64-${{ hashFiles('Makefile', 'src/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-release-darwin-arm64-
+      - name: Ensure ccache is available
+        run: |
+          command -v ccache >/dev/null 2>&1 || brew install ccache
+          ccache --zero-stats
+      - name: Build darwin-arm64 Metal binary
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" CXX="ccache clang++" WARPGRID_VERSION="$RELEASE_TAG" warpgrid
+          ./warpgrid --version
+      - name: Package darwin-arm64 tarball
+        run: |
+          mkdir -p dist stage
+          cp warpgrid LICENSE README.md stage/
+          chmod +x stage/warpgrid
+          tar -C stage -czf "dist/warpgrid-${RELEASE_TAG}-darwin-arm64.tar.gz" warpgrid LICENSE README.md
+          ls -lh "dist/warpgrid-${RELEASE_TAG}-darwin-arm64.tar.gz"
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpgrid-darwin-arm64
+          path: dist/warpgrid-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+
+  build-linux-x86_64:
+    name: Build linux-x86_64 (CPU portable)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build linux-x86_64 NO_CUDA binary
+        run: |
+          make -j"$(nproc)" NO_CUDA=1 WARPGRID_VERSION="$RELEASE_TAG" warpgrid-nocuda
+          ./warpgrid-nocuda --version
+      - name: Package linux-x86_64 tarball
+        run: |
+          mkdir -p dist stage
+          cp warpgrid-nocuda stage/warpgrid
+          cp LICENSE README.md stage/
+          chmod +x stage/warpgrid
+          tar -C stage -czf "dist/warpgrid-${RELEASE_TAG}-linux-x86_64.tar.gz" warpgrid LICENSE README.md
+          ls -lh "dist/warpgrid-${RELEASE_TAG}-linux-x86_64.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpgrid-linux-x86_64
+          path: dist/warpgrid-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build linux-arm64 (CPU portable)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build linux-arm64 NO_CUDA binary
+        run: |
+          make -j"$(nproc)" NO_CUDA=1 NOCUDA_SIMD_FLAGS="-march=armv8.2-a+dotprod" WARPGRID_VERSION="$RELEASE_TAG" warpgrid-nocuda
+          ./warpgrid-nocuda --version
+      - name: Package linux-arm64 tarball
+        run: |
+          mkdir -p dist stage
+          cp warpgrid-nocuda stage/warpgrid
+          cp LICENSE README.md stage/
+          chmod +x stage/warpgrid
+          tar -C stage -czf "dist/warpgrid-${RELEASE_TAG}-linux-arm64.tar.gz" warpgrid LICENSE README.md
+          ls -lh "dist/warpgrid-${RELEASE_TAG}-linux-arm64.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpgrid-linux-arm64
+          path: dist/warpgrid-*-linux-arm64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Checksums and GitHub Release
+    needs: [build-darwin-arm64, build-linux-x86_64, build-linux-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum warpgrid-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Render Homebrew formula with release digest
+        run: |
+          DARWIN_TAR="dist/warpgrid-${RELEASE_TAG}-darwin-arm64.tar.gz"
+          DARWIN_SHA="$(sha256sum "$DARWIN_TAR" | awk '{print $1}')"
+          FORMULA_VER="${RELEASE_TAG#v}"
+          python3 - "$FORMULA_VER" "$DARWIN_SHA" <<'PY'
+          import pathlib, sys
+          ver, sha = sys.argv[1], sys.argv[2]
+          src = pathlib.Path("packaging/homebrew/warpgrid.rb").read_text(encoding="utf-8")
+          out = src.replace('version "1.0.0"', f'version "{ver}"').replace(
+              "REPLACE_WITH_DARWIN_ARM64_TARBALL_SHA256", sha
+          )
+          assert "REPLACE_WITH_DARWIN_ARM64_TARBALL_SHA256" not in out
+          pathlib.Path("dist/warpgrid.rb").write_text(out, encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpgrid-release-bundle
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if gh release download "$RELEASE_TAG" -p SHA256SUMS -D dist/existing --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              python3 - <<'PY'
+              import pathlib
+              existing = pathlib.Path("dist/existing/SHA256SUMS").read_text(encoding="utf-8").splitlines()
+              fresh = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+              merged = {}
+              for line in existing + fresh:
+                  parts = line.split()
+                  if len(parts) >= 2:
+                      merged[parts[-1].lstrip("./")] = f"{parts[0]}  {parts[-1].lstrip('./')}"
+              body = "\n".join(merged[k] for k in sorted(merged)) + "\n"
+              pathlib.Path("dist/SHA256SUMS.txt").write_text(body, encoding="utf-8")
+              pathlib.Path("dist/SHA256SUMS").write_text(body, encoding="utf-8")
+              PY
+              gh release upload "$RELEASE_TAG" dist/warpgrid-*.tar.gz dist/SHA256SUMS.txt dist/SHA256SUMS dist/warpgrid.rb --clobber --repo "$GITHUB_REPOSITORY"
+            else
+              gh release upload "$RELEASE_TAG" dist/warpgrid-*.tar.gz dist/SHA256SUMS.txt dist/warpgrid.rb --clobber --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$RELEASE_TAG" dist/warpgrid-*.tar.gz dist/SHA256SUMS.txt dist/warpgrid.rb \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "WarpGrid $RELEASE_TAG" \
+              --generate-notes
+          fi

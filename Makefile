@@ -9,7 +9,7 @@ COMMON_HDRS := src/anthropic_api.hpp src/auth.hpp src/cold_moe_cache.hpp src/mod
 COMMON_HDRS += src/expert_offload.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/cuda/exl3_moe_det.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/reap_profile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp src/fitq_format.hpp src/fitq2_format.hpp src/fitq2_loader.hpp src/fitq_loader.hpp src/ct_int4_format.hpp src/models/qwen4/fitq_weights.hpp src/dflash2/config.hpp src/dspark_sampled_chain.hpp src/elastic_decode.hpp src/warplink_ws.hpp src/pp_comm.hpp src/pp_wan_scheduler.hpp src/ha_proxy.hpp src/dsml_stream.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp
 
 ifeq ($(UNAME_S),Darwin)
-CXX := clang++
+CXX ?= clang++
 CXXFLAGS := -O3 -std=c++20 -Isrc -Wall -Wno-unused-function -DWARPGRID_METAL
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread

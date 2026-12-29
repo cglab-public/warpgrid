@@ -1,0 +1,45 @@
+ARG CUDA_VERSION=12.8.1
+ARG CUDA_ARCH=sm_120a
+ARG NVCC_SIMD_FLAGS="-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c"
+ARG WARPGRID_VERSION=dev
+
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS builder
+
+ARG CUDA_ARCH
+ARG NVCC_SIMD_FLAGS
+ARG WARPGRID_VERSION
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      git && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN make -j"$(nproc)" CUDA_ARCH="${CUDA_ARCH}" NVCC_SIMD_FLAGS="${NVCC_SIMD_FLAGS}" WARPGRID_VERSION="${WARPGRID_VERSION}" warpgrid
+
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --system --create-home --uid 10001 warpgrid
+
+COPY --from=builder /src/warpgrid /usr/local/bin/warpgrid
+RUN chmod +x /usr/local/bin/warpgrid
+
+USER warpgrid
+WORKDIR /home/warpgrid
+
+EXPOSE 8888
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8888/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/warpgrid"]
+CMD ["--host", "0.0.0.0", "--port", "8888"]
