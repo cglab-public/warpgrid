@@ -23,7 +23,8 @@ enum class ChatTemplate : uint8_t {
     MuseGlimmer,
     Mistral5,
     Hy4Flash,
-    Dory2
+    Dory2,
+    Jinja
 };
 
 enum class PreTokPolicy : uint8_t {
@@ -62,7 +63,7 @@ enum class ResponseFormatPolicy : uint8_t {
 };
 
 inline constexpr int32_t kKeepExistingTokenId = -2;
-inline constexpr size_t kChatTemplateCount = 12;
+inline constexpr size_t kChatTemplateCount = 13;
 inline constexpr size_t kChatFormatCount = 2;
 
 struct ChatTemplateSpec {
@@ -719,6 +720,56 @@ inline constexpr std::array<ChatTemplateSpec, kChatTemplateCount> kChatTemplateS
         nullptr,
         "<tool_response>",
         -1,
+        nullptr,
+        kKeepExistingTokenId,
+        "<|im_start|>",
+        "<|im_end|>",
+        nullptr,
+        -1,
+        nullptr,
+        -1,
+        nullptr,
+        -1,
+        {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}
+    },
+    {
+        ChatTemplate::Jinja,
+        "jinja",
+        PreTokPolicy::Default,
+        false,
+        ThinkTagPolicy::IfTokensPresent,
+        PromptThinkOpenPolicy::WhitespaceAfterThink,
+        false,
+        0,
+        ToolCallFormat::Json,
+        false,
+        false,
+        false,
+        ResponseFormatPolicy::None,
+        false,
+        false,
+        false,
+        false,
+        false,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        nullptr,
+        -1,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        kKeepExistingTokenId,
+        nullptr,
+        nullptr,
+        nullptr,
+        kKeepExistingTokenId,
         nullptr,
         kKeepExistingTokenId,
         "<|im_start|>",

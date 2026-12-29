@@ -1,5 +1,5 @@
 static void test_chat_template_registry_completeness() {
-    static_assert(ink::kChatTemplateCount == 12, "expected 12 chat templates");
+    static_assert(ink::kChatTemplateCount == 13, "expected 13 chat templates");
     std::vector<std::string> names;
     for (size_t i = 0; i < ink::kChatTemplateCount; ++i) {
         const auto tpl = static_cast<ink::ChatTemplate>(i);

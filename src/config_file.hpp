@@ -57,6 +57,7 @@ inline std::string normalize_config_key(std::string_view raw) {
 inline const std::unordered_map<std::string, ConfigKeyKind>& config_key_schema() {
     static const std::unordered_map<std::string, ConfigKeyKind> schema = {
         {"model", ConfigKeyKind::Value},
+        {"chat-template-file", ConfigKeyKind::Value},
         {"served-model-name", ConfigKeyKind::Value},
         {"host", ConfigKeyKind::Value},
         {"port", ConfigKeyKind::Value},

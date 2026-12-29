@@ -929,7 +929,31 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     } else if (fam.family == ModelFamily::DeepSeekV2MLA) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
     } else {
-        throw std::runtime_error("gguf: cannot pick a chat template for '" + arch + "' (no ChatML/Llama-3/DeepSeek-R1 markers)");
+        int64_t g_bos = g.get_int("tokenizer.ggml.bos_token_id", -1);
+        int64_t g_eos = g.get_int("tokenizer.ggml.eos_token_id", -1);
+        std::string bos_str = (g_bos >= 0 && g_bos < static_cast<int64_t>(tokens->size())) ? (*tokens)[static_cast<size_t>(g_bos)] : tok.bos_text;
+        std::string eos_str = (g_eos >= 0 && g_eos < static_cast<int64_t>(tokens->size())) ? (*tokens)[static_cast<size_t>(g_eos)] : "";
+        if (g_bos >= 0 && g_bos < static_cast<int64_t>(tokens->size())) {
+            tok.bos_id = static_cast<int32_t>(g_bos);
+            tok.bos_text = bos_str;
+        }
+        if (g_eos >= 0 && g_eos < static_cast<int64_t>(tokens->size())) {
+            tok.eos_id = static_cast<int32_t>(g_eos);
+            tok.end_message_id = static_cast<int32_t>(g_eos);
+        }
+        std::string g_tpl = g.get_str("tokenizer.chat_template");
+        std::string jerr;
+        if (!g_tpl.empty() && tok.set_jinja_template(g_tpl, bos_str, eos_str, &jerr)) {
+            if (!quiet) {
+                fprintf(stderr, "[warpgrid] Using GGUF Jinja2 chat_template for '%s'\n", arch.c_str());
+            }
+        } else {
+            if (!g_tpl.empty() && !quiet) {
+                fprintf(stderr, "[warpgrid] warning: failed to parse GGUF chat_template (%s); falling back to ChatML\n",
+                        jerr.c_str());
+            }
+            tok.set_chat_template(Tokenizer::ChatTemplate::ChatML);
+        }
     }
     int64_t eos = g.get_int("tokenizer.ggml.eos_token_id", -1);
     if (eos >= 0 && eos < (int64_t)tokens->size() && eos != tok.eos_id && tok.eos_alt_id < 0) tok.eos_alt_id = (int32_t)eos;

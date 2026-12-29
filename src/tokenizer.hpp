@@ -1,5 +1,6 @@
 #pragma once
 #include "chat_template_registry.hpp"
+#include "jinja_template.hpp"
 #include "json.hpp"
 #include "unicode_tables.hpp"
 #include "deepseek_unicode_tables.hpp"
@@ -419,7 +420,7 @@ private:
             bpe = bytes_to_bpe_str(piece);
         }
         if (ignore_merges_ || pre_tokenizer == PreTokenizer::Llama3 ||
-            (chat_template_spec(chat_template).whole_newline_vocab_lookup &&
+            (template_spec().whole_newline_vocab_lookup &&
              piece.find_first_not_of('\n') == std::string::npos)) {
             auto whole = vocab_.find(bpe);
             if (whole != vocab_.end()) {
@@ -1258,13 +1259,121 @@ public:
     // Llama3: <|start_header_id|>...<|eot_id|>.
     using ChatTemplate = ink::ChatTemplate;
     ChatTemplate chat_template = ChatTemplate::Inkling;
+    ChatTemplate jinja_policy_template_ = ChatTemplate::Jinja;
+    std::shared_ptr<jinja::Template> jinja_template_;
+    std::string jinja_bos_token_;
+    std::string jinja_eos_token_;
+
+    std::string resolve_token_text(int32_t id) const {
+        if (id < 0) return "";
+        auto sit = special_id_to_str_.find(id);
+        if (sit != special_id_to_str_.end()) return sit->second;
+        auto ait = added_id_to_str_.find(id);
+        if (ait != added_id_to_str_.end()) return ait->second;
+        if (static_cast<size_t>(id) < id_to_token_.size()) return id_to_token_[static_cast<size_t>(id)];
+        return "";
+    }
+
+    ChatTemplate effective_policy_template() const noexcept {
+        return (chat_template == ChatTemplate::Jinja && jinja_policy_template_ != ChatTemplate::Jinja)
+                   ? jinja_policy_template_
+                   : chat_template;
+    }
+
+    bool set_jinja_template(const std::string& source,
+                            const std::string& bos = "",
+                            const std::string& eos = "",
+                            std::string* err = nullptr) {
+        try {
+            auto compiled = std::make_shared<jinja::Template>(source);
+            if (chat_template != ChatTemplate::Jinja) {
+                jinja_policy_template_ = chat_template;
+            }
+            jinja_template_ = std::move(compiled);
+            jinja_bos_token_ = !bos.empty() ? bos : (!bos_text.empty() ? bos_text : resolve_token_text(bos_id));
+            jinja_eos_token_ = !eos.empty() ? eos : resolve_token_text(eos_id);
+            chat_template = ChatTemplate::Jinja;
+            if (err) err->clear();
+            return true;
+        } catch (const std::exception& e) {
+            if (err) *err = e.what();
+            return false;
+        }
+    }
+
+    bool load_jinja_template_file(const std::string& path,
+                                  const std::string& bos = "",
+                                  const std::string& eos = "",
+                                  std::string* err = nullptr) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            if (err) *err = "failed to open chat template file: " + path;
+            return false;
+        }
+        std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return set_jinja_template(src, bos, eos, err);
+    }
+
+    bool auto_discover_jinja_template(const std::string& model_dir, std::string* err = nullptr) {
+        std::string bos = bos_text;
+        std::string eos;
+        std::string cfg_template;
+        auto extract_tok_str = [](const json::Value& v) -> std::string {
+            if (v.is_string()) return v.as_str();
+            if (v.is_object() && v.contains("content") && v["content"].is_string()) return v["content"].as_str();
+            return "";
+        };
+        std::ifstream cfg_in(model_dir + "/tokenizer_config.json", std::ios::binary);
+        if (cfg_in) {
+            std::string raw((std::istreambuf_iterator<char>(cfg_in)), std::istreambuf_iterator<char>());
+            try {
+                auto cj = json::parse(raw);
+                if (cj.is_object()) {
+                    if (cj.contains("bos_token")) {
+                        std::string b = extract_tok_str(cj["bos_token"]);
+                        if (!b.empty()) bos = b;
+                    }
+                    if (cj.contains("eos_token")) {
+                        std::string e = extract_tok_str(cj["eos_token"]);
+                        if (!e.empty()) eos = e;
+                    }
+                    if (cj.contains("chat_template")) {
+                        const auto& ct = cj["chat_template"];
+                        if (ct.is_string()) {
+                            cfg_template = ct.as_str();
+                        } else if (ct.is_array()) {
+                            for (const auto& entry : ct.arr) {
+                                if (entry.is_object() && entry.contains("template") && entry["template"].is_string()) {
+                                    if (cfg_template.empty() ||
+                                        (entry.contains("name") && entry["name"].is_string() && entry["name"].as_str() == "default")) {
+                                        cfg_template = entry["template"].as_str();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        std::ifstream jf(model_dir + "/chat_template.jinja", std::ios::binary);
+        if (jf) {
+            std::string src((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+            return set_jinja_template(src, bos, eos, err);
+        }
+        if (!cfg_template.empty()) {
+            return set_jinja_template(cfg_template, bos, eos, err);
+        }
+        if (err) *err = "no chat_template.jinja or tokenizer_config.json chat_template found";
+        return false;
+    }
 
     const ChatTemplateSpec& template_spec() const noexcept {
-        return chat_template_spec(chat_template);
+        return chat_template_spec(effective_policy_template());
     }
 
     bool is_spm_bpe() const {
-        const auto policy = chat_template_spec(chat_template).pretok_policy;
+        const auto policy = template_spec().pretok_policy;
         return is_sentencepiece_ || policy == PreTokPolicy::SpmWholeChunk ||
                (policy == PreTokPolicy::Gemma4NewlineSplit &&
                 (vocab_.find("\xE2\x96\x81") != vocab_.end() ||
@@ -1325,7 +1434,7 @@ public:
     }
 
     bool uses_think_tags() const {
-        switch (chat_template_spec(chat_template).think_tag_policy) {
+        switch (template_spec().think_tag_policy) {
             case ThinkTagPolicy::Always: return true;
             case ThinkTagPolicy::IfTokensPresent: return thinking_id >= 0 && thinking_end_id >= 0;
             case ThinkTagPolicy::None: return false;
@@ -1334,7 +1443,7 @@ public:
     }
 
     bool prompt_opens_muse_content(const std::vector<int32_t>& ids) const {
-        return chat_template_spec(chat_template).uses_muse_content_prefill &&
+        return template_spec().uses_muse_content_prefill &&
                muse_message_id >= 0 && !ids.empty() && ids.back() == muse_message_id;
     }
 
@@ -1342,7 +1451,7 @@ public:
         if (ids.empty() || thinking_id < 0) return false;
         if (thinking_end_id >= 0 && ids.back() == thinking_end_id) return false;
         if (ids.back() == thinking_id) return true;
-        switch (chat_template_spec(chat_template).prompt_think_open_policy) {
+        switch (template_spec().prompt_think_open_policy) {
             case PromptThinkOpenPolicy::ExactThinkOnly:
                 return false;
             case PromptThinkOpenPolicy::Gemma4ThoughtChannel:
@@ -1392,6 +1501,10 @@ public:
 
     void set_chat_template(ChatTemplate tpl) {
         chat_template = tpl;
+        if (tpl != ChatTemplate::Jinja) {
+            jinja_policy_template_ = tpl;
+            jinja_template_.reset();
+        }
         tool_calls_start_id = -1;
         tool_calls_end_id = -1;
         const auto& spec = chat_template_spec(tpl);
@@ -1881,7 +1994,7 @@ public:
     }
 
     void encode_plain_chunk(const std::string& chunk, std::vector<int32_t>& ids) const {
-        const auto policy = chat_template_spec(chat_template).pretok_policy;
+        const auto policy = template_spec().pretok_policy;
         if (is_sentencepiece_ || policy == PreTokPolicy::SpmWholeChunk) {
             bpe_encode_piece(chunk, ids);
             return;
@@ -4487,6 +4600,80 @@ public:
         return segs;
     }
 
+    std::string render_jinja_chat(const json::Value& req, bool add_generation_prompt = true) const {
+        if (!jinja_template_) {
+            throw std::runtime_error("Jinja chat template is active but not loaded");
+        }
+        jinja::Context ctx;
+        if (req.contains("messages")) {
+            jinja::Value msgs = jinja::Value::from_json(req["messages"]);
+            if (msgs.is_list()) {
+                for (auto& m : *msgs.list) {
+                    if (!m.is_mapping()) continue;
+                    jinja::Value* tcs = m.dict->find("tool_calls");
+                    if (!tcs || !tcs->is_list()) continue;
+                    for (auto& tc : *tcs->list) {
+                        if (!tc.is_mapping()) continue;
+                        jinja::Value* fn = tc.dict->find("function");
+                        jinja::Value* holder = (fn && fn->is_mapping()) ? fn : &tc;
+                        jinja::Value* args = holder->dict->find("arguments");
+                        if (args && args->is_string()) {
+                            size_t first_nb = args->s.find_first_not_of(" \t\r\n");
+                            if (first_nb != std::string::npos && args->s[first_nb] == '{') {
+                                try {
+                                    auto parsed = json::parse(args->s);
+                                    if (parsed.is_object()) *args = jinja::Value::from_json(parsed);
+                                } catch (...) {
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ctx["messages"] = std::move(msgs);
+        } else {
+            ctx["messages"] = jinja::Value::make_list();
+        }
+        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
+                                req["tool_choice"].as_str() == "none";
+        if (!tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            ctx["tools"] = jinja::Value::from_json(req["tools"]);
+        }
+        bool agp = add_generation_prompt;
+        if (req.contains("add_generation_prompt") && req["add_generation_prompt"].is_bool()) {
+            agp = req["add_generation_prompt"].as_bool(true);
+        }
+        ctx["add_generation_prompt"] = jinja::Value::make_bool(agp);
+        ctx["bos_token"] = jinja::Value::make_string(
+            !jinja_bos_token_.empty() ? jinja_bos_token_
+                                      : (!bos_text.empty() ? bos_text : resolve_token_text(bos_id)));
+        ctx["eos_token"] = jinja::Value::make_string(
+            !jinja_eos_token_.empty() ? jinja_eos_token_ : resolve_token_text(eos_id));
+        if (req.contains("reasoning_effort") && !req["reasoning_effort"].is_null()) {
+            ctx["reasoning_effort"] = jinja::Value::from_json(req["reasoning_effort"]);
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            jinja::Value ctk = jinja::Value::from_json(req["chat_template_kwargs"]);
+            if (ctk.is_mapping()) {
+                for (const auto& [k, v] : ctk.dict->entries) ctx[k] = v;
+            }
+        }
+        return jinja_template_->render(ctx);
+    }
+
+    std::vector<ChatSegment> render_jinja_chat_segments(const json::Value& req) const {
+        return {{render_jinja_chat(req, true), true}};
+    }
+
+    std::string format_chat(const json::Value& req, bool add_generation_prompt = true) const {
+        if (chat_template == ChatTemplate::Jinja && jinja_template_) {
+            return render_jinja_chat(req, add_generation_prompt);
+        }
+        std::string out;
+        for (const auto& seg : render_segments_for_template(req)) out += seg.text;
+        return out;
+    }
+
     std::vector<ChatSegment> render_segments_for_template(
         const json::Value& req, const std::vector<int>* image_token_counts = nullptr,
         const std::vector<std::pair<int,int>>* image_grids = nullptr) const {
@@ -4503,6 +4690,7 @@ public:
             case ChatTemplate::Mistral5: return render_mistral5_chat_segments(req, image_grids);
             case ChatTemplate::Hy4Flash: return render_hy4_flash_segments(req, image_token_counts);
             case ChatTemplate::Dory2: return render_dory2_chat_segments(req);
+            case ChatTemplate::Jinja: return render_jinja_chat_segments(req);
         }
         return render_chat_segments(req, image_token_counts);
     }
@@ -5283,7 +5471,7 @@ inline bool Tokenizer::parse_tool_call(const std::string& raw, std::string& fnam
                                        const json::Value* req_tools) const {
     size_t first_non_ws = raw.find_first_not_of(" \t\r\n");
     if (first_non_ws == std::string::npos) return false;
-    switch (chat_template_spec(chat_template).tool_call_format) {
+    switch (template_spec().tool_call_format) {
         case ToolCallFormat::Hy4FlashArgs:
             if (raw[first_non_ws] != '{') {
                 return parse_hy4_flash_tool_call(raw, fname, fargs, req_tools);

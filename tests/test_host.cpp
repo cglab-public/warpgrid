@@ -19021,6 +19021,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_v1_server_hardening.inc"
 #include "test_openai_sampling_parity.inc"
 #include "test_nemochonk_paged_kv.inc"
+#include "test_jinja_template.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48133,6 +48134,14 @@ int main(int argc, char** argv) {
     run_test("nemochonk_cuda_prefix_cache_planner_uma_and_discrete", test_nemochonk_cuda_prefix_cache_planner_uma_and_discrete);
     run_test("server_shared_prefix_deferral_policy", test_server_shared_prefix_deferral_policy);
     run_test("server_shared_prefix_admission_and_leader_cancel", test_server_shared_prefix_admission_and_leader_cancel);
+    run_test("jinja_literals_expressions_and_operators", jinja_template_tests::test_jinja_literals_expressions_and_operators);
+    run_test("jinja_indexing_slicing_and_whitespace", jinja_template_tests::test_jinja_indexing_slicing_and_whitespace);
+    run_test("jinja_control_flow_loops_namespace_and_macros", jinja_template_tests::test_jinja_control_flow_loops_namespace_and_macros);
+    run_test("jinja_tests_filters_and_methods", jinja_template_tests::test_jinja_tests_filters_and_methods);
+    run_test("jinja_safety_limits_and_errors", jinja_template_tests::test_jinja_safety_limits_and_errors);
+    run_test("jinja_golden_chatml_and_llama3", jinja_template_tests::test_jinja_golden_chatml_and_llama3);
+    run_test("jinja_golden_dory2_multiturn_tools", jinja_template_tests::test_jinja_golden_dory2_multiturn_tools);
+    run_test("jinja_tokenizer_autodiscovery_and_config_flag", jinja_template_tests::test_jinja_tokenizer_autodiscovery_and_config_flag);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -103,6 +103,7 @@ int effective_prefill_chunk(const ModelT& m) {
 
 struct GenericRunOptions {
     std::string model_path;
+    std::string chat_template_file;
     std::string served_name;
     bool served_name_explicit = false;
     std::string bind_host = "127.0.0.1";
@@ -260,6 +261,13 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
                 tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
             } else if (tok.find_special_or_vocab("<|start_header_id|>", -1) >= 0) {
                 tok.set_chat_template(ink::Tokenizer::ChatTemplate::Llama3);
+            } else {
+                std::string jerr;
+                if (!tok.auto_discover_jinja_template(o.model_path, &jerr)) {
+                    fprintf(stderr, "[warpgrid] warning: Jinja chat_template auto-discovery failed (%s); falling back to ChatML\n",
+                            jerr.c_str());
+                    tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
+                }
             }
             std::string cfg_txt;
             if (ink::detail::read_safe_child_text_file(o.model_path, "config.json", cfg_txt)) {
@@ -280,6 +288,12 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         }
     } else {
         ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
+    }
+    if (!o.chat_template_file.empty()) {
+        std::string jerr;
+        if (!tok.load_jinja_template_file(o.chat_template_file, tok.bos_text, "", &jerr)) {
+            throw std::runtime_error("failed to load --chat-template-file '" + o.chat_template_file + "': " + jerr);
+        }
     }
     if (o.served_name.empty() || o.served_name == "Inkling-2-Mini") o.served_name = model.cfg.name;
     fprintf(stderr, "[warpgrid] Generic engine: family=%s (detected from %s as %s), chat template=%d\n",
@@ -1717,6 +1731,7 @@ int main(int argc, char** argv) {
     }
     std::string otlp_endpoint;
     std::string api_key;
+    std::string chat_template_file;
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
     int default_top_k = ink::kDefaultTopK;
@@ -1892,6 +1907,13 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: %s\n", key_err.c_str());
                 return 1;
             }
+        }
+        else if (a == "--chat-template-file") {
+            if (i + 1 >= argc || std::strlen(argv[i + 1]) == 0) {
+                fprintf(stderr, "Error: --chat-template-file requires a file path\n");
+                return 1;
+            }
+            chat_template_file = argv[++i];
         }
         else if (a == "--default-temp" && i + 1 < argc) { default_temp = std::stof(argv[++i]); default_temp_explicit = true; }
         else if (a == "--default-top-p" && i + 1 < argc) { default_top_p = std::stof(argv[++i]); default_top_p_explicit = true; }
@@ -2361,6 +2383,7 @@ int main(int argc, char** argv) {
                     "  --auto, --auto-optimize Auto-detect hardware/model and select optimal safe serving switches\n"
                     "  --auto-dry-run         Print auto-resolved switches and equivalent CLI command, then exit 0\n"
                     "  --config <path>        Load default CLI options from JSON or key=value/TOML file (CLI flags override)\n"
+                    "  --chat-template-file <path>  Load explicit Jinja2 chat template (.jinja) file\n"
                     "  --print-config         Validate and print resolved config as JSON (also --config-check), then exit 0\n"
                     "  --host <addr>          HTTP server bind address (default: 127.0.0.1; use 0.0.0.0 for LAN/containers)\n"
                     "  --port <N>             HTTP server port (default: 8888)\n"
@@ -2749,9 +2772,18 @@ int main(int argc, char** argv) {
             return scfg;
         };
 #endif
+        auto apply_explicit_chat_template = [&](ink::Tokenizer& tok_ref) {
+            if (!chat_template_file.empty()) {
+                std::string jerr;
+                if (!tok_ref.load_jinja_template_file(chat_template_file, tok_ref.bos_text, "", &jerr)) {
+                    throw std::runtime_error("failed to load --chat-template-file '" + chat_template_file + "': " + jerr);
+                }
+            }
+        };
         auto make_generic_run_opts = [&]() -> GenericRunOptions {
             GenericRunOptions o;
             o.model_path = model_dir;
+            o.chat_template_file = chat_template_file;
             o.served_name = served_name;
             o.served_name_explicit = served_name_explicit;
             o.bind_host = bind_host;
@@ -2943,6 +2975,9 @@ int main(int argc, char** argv) {
                 *ds, static_cast<uint32_t>(ds->cfg.hidden_size), static_cast<uint32_t>(ds->cfg.n_routed_experts),
                 expert_peers, expert_peer_deadline_ms, ds_pool_digest, ds_pool_quant, cluster_disc_opts, ep_transport);
             ink::Tokenizer tok;
+            if (!chat_template_file.empty()) {
+                throw std::runtime_error("--chat-template-file is not supported with the DeepSeek-V4.1 DSML backend");
+            }
             if (ds_kind == Ds41Kind::Exl3) {
                 tok.load(model_dir + "/tokenizer.json");
                 tok.configure_deepseek_format();
@@ -3121,6 +3156,7 @@ int main(int argc, char** argv) {
                 tok.load(model_dir + "/tokenizer.json");
             }
             tok.select_qwen4_chat_template();
+            apply_explicit_chat_template(tok);
             if (tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML) {
                 fprintf(stderr, "[warpgrid] tokenizer lacks Qwen4 control tokens; using ChatML template\n");
             }
@@ -3722,6 +3758,7 @@ int main(int argc, char** argv) {
             std::string tok_path = model_dir + "/tokenizer.json";
             tok.load(tok_path);
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+            apply_explicit_chat_template(tok);
 
             ink::ErgoModel emodel;
             emodel.tp_size = tp_size;
@@ -3760,6 +3797,7 @@ int main(int argc, char** argv) {
             ink::Tokenizer tok;
             tok.load(model_dir + "/tokenizer.json");
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Dory2);
+            apply_explicit_chat_template(tok);
             ink::Dory2Model dmodel;
             dmodel.default_loops_override = dory2_num_loops;
             dmodel.kv_mode_override = dory2_kv_mode;
@@ -3813,6 +3851,7 @@ int main(int argc, char** argv) {
             ink::Tokenizer tok;
             tok.load(model_dir + "/tokenizer.json");
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Hy4Flash);
+            apply_explicit_chat_template(tok);
 
             ink::Hy4FlashModel hmodel;
             hmodel.tp_size = tp_size;
@@ -3938,6 +3977,7 @@ int main(int argc, char** argv) {
             ink::Tokenizer tok;
             tok.load(model_dir + "/tokenizer.json");
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::ChatML);
+            apply_explicit_chat_template(tok);
 
             ink::GlmLoopModel gmodel;
             gmodel.tp_size = tp_size;
@@ -4007,6 +4047,7 @@ int main(int argc, char** argv) {
             std::string tok_path = model_dir + "/tekken.json";
             tok.load_tekken(tok_path);
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::Mistral5);
+            apply_explicit_chat_template(tok);
 
             ink::NemoChonkModel nmodel;
             nmodel.tp_size = tp_size;
@@ -4254,6 +4295,7 @@ int main(int argc, char** argv) {
             ink::Tokenizer tok;
             tok.load(model_dir + "/tokenizer.json");
             tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+            apply_explicit_chat_template(tok);
 
             ink::MuseGlimmerModel mgmodel;
             mgmodel.tp_size = tp_size;
@@ -4548,6 +4590,7 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_NO_CUDA)
         ink::Tokenizer tok;
         tok.load(model_dir + "/tokenizer.json");
+        apply_explicit_chat_template(tok);
 
         ink::Inkling2Model model;
         model.use_bf16_gemv = !no_gemv;
