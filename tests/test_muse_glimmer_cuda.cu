@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/cuda/kernels.cuh"
+#include "pinforge_kv.hpp"
 #include "sampling.hpp"
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -1305,6 +1306,257 @@ static void test_gqa_splitk_attn_parity(cudaStream_t stream) {
     cudaFree(sk.m); cudaFree(sk.l); cudaFree(sk.o);
 }
 
+static void test_bf16_logits_to_f32_softcap_parity(cudaStream_t stream) {
+    constexpr int M = 8;
+    constexpr int V = 202048;
+    constexpr int N_pad = 202112;
+    const float mult = 0.19611613513818404f;
+    const float cap = 20.0f;
+    std::mt19937 rng(701);
+    std::uniform_real_distribution<float> dist(-40.0f, 40.0f);
+    std::vector<__nv_bfloat16> h_in((size_t)M * N_pad);
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N_pad; ++n) {
+            h_in[(size_t)m * N_pad + n] = __float2bfloat16((n < V) ? dist(rng) : 0.0f);
+        }
+    }
+    __nv_bfloat16* d_in = nullptr;
+    float* d_out = nullptr;
+    cudaMalloc(&d_in, h_in.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out, (size_t)M * V * sizeof(float));
+    cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    launch_mg_bf16_logits_to_f32_softcap(d_in, d_out, M, V, N_pad, mult, cap, stream);
+    cudaStreamSynchronize(stream);
+    std::vector<float> h_out((size_t)M * V);
+    cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    float max_diff = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        for (int v = 0; v < V; ++v) {
+            const float x = __bfloat162float(h_in[(size_t)m * N_pad + v]);
+            const float ref = cap * std::tanh(x * (mult / cap));
+            max_diff = std::max(max_diff, std::fabs(h_out[(size_t)m * V + v] - ref));
+        }
+    }
+    check_tol("mg_bf16_logits_to_f32_softcap_V202048", max_diff, 1e-5f);
+    cudaFree(d_in);
+    cudaFree(d_out);
+}
+
+static void test_cascade_prefix_attn_parity(cudaStream_t stream) {
+    constexpr int HD = 128;
+    constexpr int max_B = 16;
+    constexpr int max_Hq = 32;
+    constexpr int max_Hkv = 2;
+    constexpr int kv_cap = 3072;
+    constexpr int prefix_len = 2048;
+
+    std::mt19937 rng(2028);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    std::vector<__nv_bfloat16> h_q((size_t)max_B * max_Hq * HD);
+    std::vector<__nv_bfloat16> h_g((size_t)max_B * max_Hq * HD);
+    for (auto& v : h_q) v = __float2bfloat16(dist(rng));
+    for (auto& v : h_g) v = __float2bfloat16(dist(rng));
+
+    std::vector<__nv_bfloat16> h_shared_k((size_t)prefix_len * max_Hkv * HD);
+    std::vector<__nv_bfloat16> h_shared_v((size_t)prefix_len * max_Hkv * HD);
+    for (auto& v : h_shared_k) v = __float2bfloat16(dist(rng));
+    for (auto& v : h_shared_v) v = __float2bfloat16(dist(rng));
+
+    __nv_bfloat16 *d_q = nullptr, *d_gate = nullptr, *d_out_ref = nullptr, *d_out_cas = nullptr;
+    cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_gate, h_g.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_ref, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_cas, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_gate, h_g.data(), h_g.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+    std::vector<__nv_bfloat16*> d_slot_k(max_B, nullptr), d_slot_v(max_B, nullptr);
+    const size_t kv_elems = (size_t)kv_cap * max_Hkv * HD;
+    std::vector<__nv_bfloat16> h_kv(kv_elems);
+    for (int s = 0; s < max_B; ++s) {
+        cudaMalloc(&d_slot_k[s], kv_elems * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_slot_v[s], kv_elems * sizeof(__nv_bfloat16));
+        std::memcpy(h_kv.data(), h_shared_k.data(), h_shared_k.size() * sizeof(__nv_bfloat16));
+        for (size_t i = h_shared_k.size(); i < kv_elems; ++i) h_kv[i] = __float2bfloat16(dist(rng));
+        cudaMemcpy(d_slot_k[s], h_kv.data(), kv_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        std::memcpy(h_kv.data(), h_shared_v.data(), h_shared_v.size() * sizeof(__nv_bfloat16));
+        for (size_t i = h_shared_v.size(); i < kv_elems; ++i) h_kv[i] = __float2bfloat16(dist(rng));
+        cudaMemcpy(d_slot_v[s], h_kv.data(), kv_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    }
+
+    __nv_bfloat16 **d_k_ptrs = nullptr, **d_v_ptrs = nullptr;
+    int32_t *d_pos = nullptr, *d_pref = nullptr;
+    cudaMalloc(&d_k_ptrs, max_B * sizeof(__nv_bfloat16*));
+    cudaMalloc(&d_v_ptrs, max_B * sizeof(__nv_bfloat16*));
+    cudaMalloc(&d_pos, max_B * sizeof(int32_t));
+    cudaMalloc(&d_pref, sizeof(int32_t));
+    cudaMemcpy(d_k_ptrs, d_slot_k.data(), max_B * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v_ptrs, d_slot_v.data(), max_B * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice);
+    const int32_t pref_val = prefix_len;
+    cudaMemcpy(d_pref, &pref_val, sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    MuseGlimmerCudaAttnSplitkScratch sk{};
+    sk.max_rows = max_B;
+    sk.max_Hq = max_Hq;
+    sk.max_splits = 32;
+    const size_t ml_elems = (size_t)sk.max_rows * sk.max_Hq * sk.max_splits;
+    cudaMalloc(&sk.m, ml_elems * sizeof(float));
+    cudaMalloc(&sk.l, ml_elems * sizeof(float));
+    cudaMalloc(&sk.o, ml_elems * HD * sizeof(float));
+
+    const int32_t pos_pool[16] = {
+        2048, 2055, 2100, 2300, 2500, 2800, 3000, 2049,
+        2150, 2222, 2400, 2600, 2900, 3050, 2077, 2199
+    };
+    std::vector<__nv_bfloat16> h_ref(h_q.size()), h_cas(h_q.size());
+    for (int B : {2, 4, 8, 12, 16}) {
+        cudaMemcpy(d_pos, pos_pool, (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice);
+        for (int cfg_i = 0; cfg_i < 2; ++cfg_i) {
+            const int Hq = (cfg_i == 0) ? 16 : 32;
+            const int Hkv = (cfg_i == 0) ? 1 : 2;
+            const int ps = muse_glimmer_cascade_prefix_splits(B, Hkv, prefix_len, sk.max_splits);
+            launch_mg_attn_gated_batch(d_q, d_gate, d_k_ptrs, d_v_ptrs, d_out_ref, d_pos, B, Hq, Hkv, HD, kv_cap, 0, stream, &sk);
+            launch_mg_attn_gated_cascade_batch(d_q, d_gate, d_k_ptrs, d_v_ptrs, d_out_cas, d_pos, d_pref, B, Hq, Hkv, HD, kv_cap, ps, stream, &sk);
+            cudaStreamSynchronize(stream);
+            const size_t n = (size_t)B * Hq * HD;
+            cudaMemcpy(h_ref.data(), d_out_ref, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_cas.data(), d_out_cas, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            float mx = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                mx = std::max(mx, std::fabs(__bfloat162float(h_ref[i]) - __bfloat162float(h_cas[i])));
+            }
+            char label[96];
+            snprintf(label, sizeof(label), "mg_cascade_attn_B%d_Hq%d", B, Hq);
+            check_tol(label, mx, 1e-3f);
+        }
+    }
+
+    cudaFree(d_q); cudaFree(d_gate); cudaFree(d_out_ref); cudaFree(d_out_cas);
+    cudaFree(d_k_ptrs); cudaFree(d_v_ptrs); cudaFree(d_pos); cudaFree(d_pref);
+    for (int s = 0; s < max_B; ++s) { cudaFree(d_slot_k[s]); cudaFree(d_slot_v[s]); }
+    cudaFree(sk.m); cudaFree(sk.l); cudaFree(sk.o);
+}
+
+static void test_pinforge_kv_int2_attn_parity(cudaStream_t stream) {
+    constexpr int HD = 128;
+    constexpr int Hq = 16;
+    constexpr int Hkv = 1;
+    constexpr int T = 64;
+    constexpr int kv_cap = 128;
+    const float eps = 1e-5f;
+    const float qk_scale = 3.87f;
+
+    std::mt19937 rng(9001);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+    std::vector<__nv_bfloat16> h_q((size_t)T * Hq * HD);
+    std::vector<__nv_bfloat16> h_k((size_t)T * Hkv * HD);
+    std::vector<__nv_bfloat16> h_v((size_t)T * Hkv * HD);
+    std::vector<__nv_bfloat16> h_g((size_t)T * Hq * HD);
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < Hq * HD; ++d) {
+            h_q[(size_t)t * Hq * HD + d] = __float2bfloat16(ndist(rng));
+            h_g[(size_t)t * Hq * HD + d] = __float2bfloat16(ndist(rng));
+        }
+        for (int d = 0; d < Hkv * HD; ++d) {
+            const float dc = (d % 4 == 0) ? 2.5f : -1.0f;
+            h_k[(size_t)t * Hkv * HD + d] = __float2bfloat16(dc + 0.5f * ndist(rng));
+            h_v[(size_t)t * Hkv * HD + d] = __float2bfloat16(0.5f * ndist(rng));
+        }
+    }
+
+    __nv_bfloat16 *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr;
+    __nv_bfloat16 *d_q_bf = nullptr, *d_kc_bf = nullptr, *d_vc_bf = nullptr;
+    __nv_bfloat16 *d_out_pf = nullptr, *d_out_bf = nullptr;
+    uint8_t *d_ki2 = nullptr, *d_vi2 = nullptr;
+    __half *d_ksc = nullptr, *d_vsc = nullptr, *d_muk = nullptr;
+
+    cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_q_bf, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_k, h_k.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_v, h_v.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_g, h_g.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_kc_bf, (size_t)kv_cap * Hkv * HD * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_vc_bf, (size_t)kv_cap * Hkv * HD * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_pf, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_out_bf, h_q.size() * sizeof(__nv_bfloat16));
+    cudaMalloc(&d_ki2, (size_t)kv_cap * Hkv * 32u);
+    cudaMalloc(&d_vi2, (size_t)kv_cap * Hkv * 32u);
+    cudaMalloc(&d_ksc, (size_t)kv_cap * Hkv * sizeof(__half));
+    cudaMalloc(&d_vsc, (size_t)kv_cap * Hkv * sizeof(__half));
+    cudaMalloc(&d_muk, (size_t)Hkv * HD * sizeof(__half));
+
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q_bf, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_g, h_g.data(), h_g.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+
+    MuseGlimmerCudaAttnSplitkScratch sk{};
+    sk.max_rows = T;
+    sk.max_Hq = Hq;
+    sk.max_splits = 16;
+    const size_t ml_elems = (size_t)sk.max_rows * sk.max_Hq * sk.max_splits;
+    cudaMalloc(&sk.m, ml_elems * sizeof(float));
+    cudaMalloc(&sk.l, ml_elems * sizeof(float));
+    cudaMalloc(&sk.o, ml_elems * HD * sizeof(float));
+
+    launch_mg_qk_norm_rope_kv_write(d_q_bf, d_k, d_v, d_kc_bf, d_vc_bf, nullptr, 0, T, Hq, Hkv, HD, kv_cap, 0.0f, eps, qk_scale, stream);
+    launch_mg_attn_gated(d_q_bf, d_g, d_kc_bf, d_vc_bf, d_out_bf, nullptr, 0, T, Hq, Hkv, HD, kv_cap, 0, stream, &sk);
+
+    launch_mg_pinforge_qk_norm_encode_kv(d_q, d_k, d_v, d_ki2, d_vi2, d_ksc, d_vsc, d_muk, nullptr, 0, T, Hq, Hkv, HD, kv_cap, eps, qk_scale, stream);
+    launch_mg_pinforge_attn_gated(d_q, d_g, d_ki2, d_vi2, d_ksc, d_vsc, d_muk, d_out_pf, nullptr, 0, T, Hq, Hkv, HD, kv_cap, stream, &sk);
+    cudaStreamSynchronize(stream);
+
+    std::vector<__nv_bfloat16> out_pf(h_q.size()), out_bf(h_q.size());
+    cudaMemcpy(out_pf.data(), d_out_pf, h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    cudaMemcpy(out_bf.data(), d_out_bf, h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < h_q.size(); ++i) {
+        const double a = __bfloat162float(out_pf[i]);
+        const double b = __bfloat162float(out_bf[i]);
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const float cos_sim = (float)(dot / std::sqrt(std::max(1e-12, na * nb)));
+    check_tol("mg_pinforge_int2_vs_bf16_cosine_err", 1.0f - cos_sim, 0.12f);
+
+    std::vector<uint8_t> h_ki2(T * 32u);
+    std::vector<__half> h_ksc(T), h_muk(HD);
+    cudaMemcpy(h_ki2.data(), d_ki2, h_ki2.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_ksc.data(), d_ksc, T * sizeof(__half), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_muk.data(), d_muk, HD * sizeof(__half), cudaMemcpyDeviceToHost);
+
+    float k0_norm[HD];
+    double ss = 0.0;
+    for (int d = 0; d < HD; ++d) {
+        const float v = __bfloat162float(h_k[d]);
+        ss += (double)v * (double)v;
+    }
+    const float inv_rms = 1.0f / std::sqrt((float)(ss / (double)HD) + eps);
+    for (int d = 0; d < HD; ++d) k0_norm[d] = __bfloat162float(h_k[d]) * inv_rms;
+    uint16_t mu_u16[HD];
+    for (int d = 0; d < HD; ++d) {
+        uint16_t raw = 0;
+        std::memcpy(&raw, &h_muk[d], sizeof(uint16_t));
+        mu_u16[d] = raw;
+    }
+    uint8_t cpu_pk[32];
+    uint16_t cpu_sc_u16 = 0;
+    pinforge_encode_token_128(k0_norm, mu_u16, cpu_pk, &cpu_sc_u16);
+    float gpu_sc = __half2float(h_ksc[0]);
+    float cpu_sc = pinforge_f16_to_f32(cpu_sc_u16);
+    check_tol("mg_pinforge_encode_scale_vs_cpu", std::fabs(gpu_sc - cpu_sc), 5e-3f);
+
+    cudaFree(d_q); cudaFree(d_q_bf); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g);
+    cudaFree(d_kc_bf); cudaFree(d_vc_bf); cudaFree(d_out_pf); cudaFree(d_out_bf);
+    cudaFree(d_ki2); cudaFree(d_vi2); cudaFree(d_ksc); cudaFree(d_vsc); cudaFree(d_muk);
+    cudaFree(sk.m); cudaFree(sk.l); cudaFree(sk.o);
+}
+
 int main() {
     cudaStream_t stream;
     cudaStreamCreate(&stream);
@@ -1319,6 +1571,9 @@ int main() {
     test_b1_sampled_transition_b2_b1_b2(stream);
     test_b1_sampled_protocol_v202048_overflow_transition(stream);
     test_gqa_splitk_attn_parity(stream);
+    test_bf16_logits_to_f32_softcap_parity(stream);
+    test_cascade_prefix_attn_parity(stream);
+    test_pinforge_kv_int2_attn_parity(stream);
     cudaStreamDestroy(stream);
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

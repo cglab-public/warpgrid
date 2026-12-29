@@ -20,7 +20,10 @@ inline bool mg_should_use_gpu_batch_sampler(
     if (mg_should_bypass_b1_stochastic_to_t1_cpu(B, tp_size, pp_enabled, temp0)) {
         return false;
     }
-    return (tp_size == 1) && !pp_enabled && (B <= max_slots);
+    if (tp_size > 1 && B == 1 && temp0 > 0.0f) {
+        return false;
+    }
+    return (tp_size >= 1) && !pp_enabled && (B <= max_slots);
 }
 
 inline int mg_cuda_effective_batch_draft_k(

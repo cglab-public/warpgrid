@@ -443,6 +443,31 @@ inline constexpr bool muse_glimmer_use_gqa_splitk_attn(
     return g == 4 || g == 8 || g == 16;
 }
 
+inline constexpr int muse_glimmer_pad_n_128(int N) {
+    return (N > 0) ? (((N + 127) / 128) * 128) : 0;
+}
+
+inline constexpr bool muse_glimmer_kv_int2_eligible(bool kv_int2, bool is_sliding, int HD, bool is_nope = true) {
+    return kv_int2 && !is_sliding && is_nope && HD == 128;
+}
+
+inline constexpr bool muse_glimmer_use_cascade_prefix_attn(
+    int B, int common_prefix_len, int sliding_window, int Hq, int Hkv, int HD) {
+    if (B < 2 || common_prefix_len < 512 || sliding_window > 0) return false;
+    return muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD);
+}
+
+inline constexpr int muse_glimmer_cascade_prefix_splits(
+    int B, int Hkv, int common_prefix_len, int max_splits) {
+    if (B < 2 || Hkv <= 0 || common_prefix_len < 512 || max_splits < 2) return 0;
+    const int cap = (max_splits - 1 < kMgAttnMaxSplits - 1) ? (max_splits - 1) : (kMgAttnMaxSplits - 1);
+    int s = (common_prefix_len >= 8192) ? 24 : ((common_prefix_len >= 2048) ? 16 : 8);
+    const int b_tiles = (B + 7) / 8;
+    if (Hkv * b_tiles >= 4 && s > 16) s = 16;
+    if (s > cap) s = cap;
+    return (s < 1) ? 1 : s;
+}
+
 inline constexpr int muse_glimmer_gqa_splitk_num_splits(
     int rows, int Hkv, int pos_hint, int sliding_window,
     bool has_device_pos, bool has_scratch, int max_splits) {

@@ -2555,7 +2555,8 @@ class OpenAIServer : public HttpServerBase {
                     }
                     int min_pos = h_pos[0];
                     for (int b = 1; b < B; ++b) min_pos = std::min(min_pos, h_pos[b]);
-                    int common_pages = use_inplace_cache ? 0
+                    int common_pages = use_inplace_cache
+                        ? compute_common_inplace_prefix_pages(slot_inplace_toks, h_slots, B, min_pos, model_.cfg.rel_extent)
                         : compute_common_prefix_pages(slot_blocks, h_slots, B, min_pos, model_.cfg.rel_extent);
                     model_.set_common_prefix_pages(common_pages);
                     if (!any_stochastic) {
@@ -2734,7 +2735,8 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int min_pos = h_pos[0];
                 for (int b = 1; b < B; ++b) min_pos = std::min(min_pos, h_pos[b]);
-                int common_pages = use_inplace_cache ? 0
+                int common_pages = use_inplace_cache
+                    ? compute_common_inplace_prefix_pages(slot_inplace_toks, h_slots.data(), B, min_pos, model_.cfg.rel_extent)
                     : compute_common_prefix_pages(slot_blocks, h_slots.data(), B, min_pos, model_.cfg.rel_extent);
                 model_.set_common_prefix_pages(common_pages);
                 auto run_logits_decode = [&]() {

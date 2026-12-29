@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -354,5 +355,128 @@ void launch_mg_attn_gated_sparse(
     int n_sel,
     int n_pin,
     cudaStream_t stream);
+
+void launch_mg_bf16_logits_to_f32_softcap(
+    const __nv_bfloat16* logits_bf16,
+    float* logits_f32,
+    int M,
+    int V,
+    int N_pad,
+    float output_multiplier,
+    float softcap,
+    cudaStream_t stream);
+
+void launch_mg_attn_gated_cascade_batch(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* const* d_k_caches,
+    __nv_bfloat16* const* d_v_caches,
+    __nv_bfloat16* out,
+    const int32_t* d_positions,
+    const int32_t* d_common_prefix_len,
+    int B,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    int prefix_splits,
+    cudaStream_t stream,
+    const MuseGlimmerCudaAttnSplitkScratch* splitk);
+
+void launch_mg_gather_pinforge_ptrs(
+    const int32_t* d_batch_slots,
+    uint8_t* const* d_slot_k_i2_ptrs,
+    uint8_t* const* d_slot_v_i2_ptrs,
+    __half* const* d_slot_k_sc_ptrs,
+    __half* const* d_slot_v_sc_ptrs,
+    __half* const* d_slot_mu_k_ptrs,
+    uint8_t** d_batch_k_i2_ptrs,
+    uint8_t** d_batch_v_i2_ptrs,
+    __half** d_batch_k_sc_ptrs,
+    __half** d_batch_v_sc_ptrs,
+    __half** d_batch_mu_k_ptrs,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream);
+
+void launch_mg_pinforge_qk_norm_encode_kv(
+    __nv_bfloat16* q,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    uint8_t* k_i2,
+    uint8_t* v_i2,
+    __half* k_sc,
+    __half* v_sc,
+    __half* mu_k,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float eps,
+    float qk_scale_factor,
+    cudaStream_t stream);
+
+void launch_mg_pinforge_qk_norm_encode_kv_batch(
+    __nv_bfloat16* q,
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    uint8_t* const* d_k_i2,
+    uint8_t* const* d_v_i2,
+    __half* const* d_k_sc,
+    __half* const* d_v_sc,
+    __half* const* d_mu_k,
+    const int32_t* d_positions,
+    int B,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float eps,
+    float qk_scale_factor,
+    cudaStream_t stream);
+
+void launch_mg_pinforge_attn_gated(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    const uint8_t* k_i2,
+    const uint8_t* v_i2,
+    const __half* k_sc,
+    const __half* v_sc,
+    const __half* mu_k,
+    __nv_bfloat16* out,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    cudaStream_t stream,
+    const MuseGlimmerCudaAttnSplitkScratch* splitk = nullptr);
+
+void launch_mg_pinforge_attn_gated_batch(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    uint8_t* const* d_k_i2,
+    uint8_t* const* d_v_i2,
+    __half* const* d_k_sc,
+    __half* const* d_v_sc,
+    __half* const* d_mu_k,
+    __nv_bfloat16* out,
+    const int32_t* d_positions,
+    const int32_t* d_common_prefix_len,
+    int B,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    int prefix_splits,
+    cudaStream_t stream,
+    const MuseGlimmerCudaAttnSplitkScratch* splitk);
 
 }

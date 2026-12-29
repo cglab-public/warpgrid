@@ -1355,6 +1355,54 @@ inline int compute_common_prefix_pages(
     return (common >= 4) ? common : 0;
 }
 
+inline int compute_common_inplace_prefix_pages(
+    const std::vector<std::vector<int64_t>>& slot_inplace_toks,
+    const int32_t* slots,
+    int B,
+    int min_q_pos,
+    int rel_extent)
+{
+    if (B < 2 || !slots || min_q_pos <= rel_extent) return 0;
+    const int max_safe_tokens = min_q_pos - rel_extent;
+    if (max_safe_tokens < 8 * kKvBlockSize) return 0;
+    const int s0 = slots[0];
+    if (s0 < 0 || s0 >= (int)slot_inplace_toks.size()) return 0;
+    const auto& t0 = slot_inplace_toks[s0];
+    int limit = std::min(max_safe_tokens, (int)t0.size());
+    for (int b = 1; b < B; ++b) {
+        const int sb = slots[b];
+        if (sb < 0 || sb >= (int)slot_inplace_toks.size()) return 0;
+        limit = std::min(limit, (int)slot_inplace_toks[sb].size());
+    }
+    const int max_pages = limit / kKvBlockSize;
+    if (max_pages < 8) return 0;
+    const size_t full_bytes = static_cast<size_t>(max_pages) * static_cast<size_t>(kKvBlockSize) * sizeof(int64_t);
+    bool full_match = true;
+    for (int b = 1; b < B; ++b) {
+        if (std::memcmp(t0.data(), slot_inplace_toks[slots[b]].data(), full_bytes) != 0) {
+            full_match = false;
+            break;
+        }
+    }
+    if (full_match) return max_pages;
+    int common = 0;
+    for (int p = 0; p < max_pages; ++p) {
+        const size_t off = static_cast<size_t>(p) * static_cast<size_t>(kKvBlockSize);
+        bool all_match = true;
+        for (int b = 1; b < B; ++b) {
+            if (std::memcmp(t0.data() + off,
+                            slot_inplace_toks[slots[b]].data() + off,
+                            static_cast<size_t>(kKvBlockSize) * sizeof(int64_t)) != 0) {
+                all_match = false;
+                break;
+            }
+        }
+        if (!all_match) break;
+        common = p + 1;
+    }
+    return (common >= 8) ? common : 0;
+}
+
 inline bool can_resume_dspark_in_place(
     int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
     if (cached_tokens == 0) return true;

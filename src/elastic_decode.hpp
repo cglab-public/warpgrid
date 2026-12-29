@@ -440,8 +440,8 @@ inline ElasticDecodePolicy elastic_policy_for(
                 p.initial_solo_k = 15;
                 p.max_batch_k_c2 = 3;
                 p.max_batch_k_c4 = 2;
-                p.max_batch_k_hi = 1;
-                p.max_batch_spec_b = 16;
+                p.max_batch_k_hi = 0;
+                p.max_batch_spec_b = 4;
                 p.max_total_verify_rows = 512;
                 p.allow_stochastic_batch = true;
                 p.allow_pause_to_zero = false;

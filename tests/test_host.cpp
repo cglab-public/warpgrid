@@ -45128,7 +45128,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(16, 1, false, 16, 1.0f));
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(17, 1, false, 16, 1.0f));
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 2, false, 16, 1.0f));
-        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(2, 2, false, 16, 1.0f));
+        EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(2, 2, false, 16, 1.0f));
+        EXPECT_TRUE(ink::mg_should_use_gpu_batch_sampler(16, 2, false, 16, 1.0f));
+        EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(17, 2, false, 16, 1.0f));
         // PP, including packed speculative rows, keeps the original dispatcher.
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(1, 1, true, 16, 1.0f));
         EXPECT_TRUE(!ink::mg_should_use_gpu_batch_sampler(8, 1, true, 16, 1.0f));
@@ -48372,6 +48374,36 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_common_prefix_len(ptrs, pos, 2), 528);
         const int32_t pos_short[2] = {599, 500};
         EXPECT_EQ(ink::muse_glimmer_common_prefix_len(ptrs, pos_short, 2), 496);
+    });
+    run_test("muse_glimmer_cuda_c_gt_1_stack_helpers", []() {
+        EXPECT_EQ(ink::muse_glimmer_pad_n_128(202048), 202112);
+        EXPECT_EQ(ink::muse_glimmer_pad_n_128(128), 128);
+        EXPECT_EQ(ink::muse_glimmer_pad_n_128(0), 0);
+
+        EXPECT_TRUE(ink::muse_glimmer_kv_int2_eligible(true, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_kv_int2_eligible(false, false, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_kv_int2_eligible(true, true, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_kv_int2_eligible(true, false, 64));
+
+        EXPECT_TRUE(ink::muse_glimmer_use_cascade_prefix_attn(4, 2048, 0, 16, 1, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_cascade_prefix_attn(1, 2048, 0, 16, 1, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_cascade_prefix_attn(4, 256, 0, 16, 1, 128));
+        EXPECT_TRUE(!ink::muse_glimmer_use_cascade_prefix_attn(4, 2048, 2048, 16, 1, 128));
+        EXPECT_TRUE(ink::muse_glimmer_cascade_prefix_splits(16, 1, 20480, 32) >= 8);
+        EXPECT_TRUE(ink::muse_glimmer_cascade_prefix_splits(16, 1, 20480, 32) <= 31);
+
+        std::vector<std::vector<int64_t>> toks(4);
+        for (int s = 0; s < 4; ++s) {
+            toks[s].resize(1024);
+            for (int t = 0; t < 1024; ++t) {
+                toks[s][t] = (t < 768) ? (1000 + t) : (9000 + s * 1000 + t);
+            }
+        }
+        const int32_t sl[4] = {0, 1, 2, 3};
+        EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 4, 1024, 0), 12);
+        EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 1, 1024, 0), 0);
+        toks[2][100] = -1;
+        EXPECT_EQ(ink::compute_common_inplace_prefix_pages(toks, sl, 4, 1024, 0), 0);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

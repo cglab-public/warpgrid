@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,7 @@ struct MuseGlimmerNvfp4Weight {
     uint8_t* sc = nullptr;
     uint8_t* sc_swiz = nullptr;
     int N = 0;
+    int N_pad = 0;
     int K = 0;
     float global_scale = 1.0f;
 };
@@ -67,6 +69,11 @@ struct MuseGlimmerLayerWeightsCuda {
 struct MuseGlimmerSlotCacheCuda {
     std::vector<__nv_bfloat16*> k_caches;
     std::vector<__nv_bfloat16*> v_caches;
+    std::vector<uint8_t*> k_i2_caches;
+    std::vector<uint8_t*> v_i2_caches;
+    std::vector<__half*> k_sc_caches;
+    std::vector<__half*> v_sc_caches;
+    std::vector<__half*> mu_k_caches;
     std::vector<__nv_bfloat16*> kvqsa_k_tails;
     std::vector<__nv_bfloat16*> kvqsa_blk_caches;
     std::vector<__nv_bfloat16*> kvqsa_tail_snaps;
@@ -158,6 +165,10 @@ public:
     bool decode_lt_o = true;
     bool decode_lt_gateup = true;
     int decode_lt_qkvg_min_b = 16;
+    int decode_lt_lm_head_min_b = 4;
+    bool kv_int2 = false;
+    int common_prefix_pages = 0;
+    bool use_cascade_prefix = true;
 
     int inplace_max_trunc_ = 0;
     int tp_size = 1;
@@ -217,6 +228,8 @@ public:
     __nv_bfloat16* d_mlp_up = nullptr;
     __nv_bfloat16* d_mlp_act = nullptr;
     __nv_bfloat16* d_dequant_scratch = nullptr;
+    __nv_bfloat16* d_lm_head_bf16 = nullptr;
+    int lm_head_bf16_max_m_ = 0;
     float* d_logits_f32 = nullptr;
     float* d_tc_splitk_scratch = nullptr;
     MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
@@ -229,10 +242,22 @@ public:
 
     int32_t* d_batch_positions = nullptr;
     int32_t* d_batch_slots = nullptr;
+    int32_t* d_common_prefix_len = nullptr;
+    int32_t* h_common_prefix_len_pinned = nullptr;
     __nv_bfloat16** d_slot_k_ptrs = nullptr;
     __nv_bfloat16** d_slot_v_ptrs = nullptr;
     __nv_bfloat16** d_batch_k_ptrs = nullptr;
     __nv_bfloat16** d_batch_v_ptrs = nullptr;
+    uint8_t** d_slot_k_i2_ptrs = nullptr;
+    uint8_t** d_slot_v_i2_ptrs = nullptr;
+    __half** d_slot_k_sc_ptrs = nullptr;
+    __half** d_slot_v_sc_ptrs = nullptr;
+    __half** d_slot_mu_k_ptrs = nullptr;
+    uint8_t** d_batch_k_i2_ptrs = nullptr;
+    uint8_t** d_batch_v_i2_ptrs = nullptr;
+    __half** d_batch_k_sc_ptrs = nullptr;
+    __half** d_batch_v_sc_ptrs = nullptr;
+    __half** d_batch_mu_k_ptrs = nullptr;
     std::vector<__nv_bfloat16*> h_batch_k_ptrs;
     std::vector<__nv_bfloat16*> h_batch_v_ptrs;
 
@@ -252,6 +277,8 @@ public:
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_graphs;
     std::vector<cudaGraphExec_t> batch_decode_logits_graphs;
+    std::vector<cudaGraphExec_t> batch_decode_cascade_graphs;
+    std::vector<cudaGraphExec_t> batch_decode_cascade_logits_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_greedy_graphs;
     std::vector<std::array<cudaGraphExec_t, 17>> verify_logits_graphs;
     std::vector<std::vector<int32_t>> slot_ngram_hist;
@@ -353,7 +380,7 @@ public:
             batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     void set_slot_block_table(int, const int32_t*, int) override {}
-    void set_common_prefix_pages(int) {}
+    void set_common_prefix_pages(int pages) { common_prefix_pages = (use_cascade_prefix && pages >= 8) ? pages : 0; }
     void save_boundary_snapshot(int, int) override {}
     void restore_boundary_snapshot(int, int) override {}
     bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
@@ -479,6 +506,7 @@ private:
         RollbackConv = 15,
         SetSlotVision = 15,
         ClearSlotVision = 16,
+        ForwardBatchDecodeLogitsGpuOnly = 17,
     };
     struct MgTpCmd {
         MgTpOp op = MgTpOp::Shutdown;
@@ -512,10 +540,10 @@ private:
     void* host_pinned_alloc(size_t bytes);
     void host_pinned_free(void* ptr);
     __nv_bfloat16* load_bf16_tensor(const std::string& name);
-    MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false);
+    MuseGlimmerNvfp4Weight load_nvfp4_tensor(const std::string& prefix, int N, int K, bool need_swiz = false, bool pad_n_128 = false);
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
         const std::string& prefix, int full_N, int full_K,
-        int row_start, int local_N, int col_start, int local_K, bool need_swiz = false);
+        int row_start, int local_N, int col_start, int local_K, bool need_swiz = false, bool pad_n_128 = false);
     void reset_cache_local(int slot_id);
     int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     int32_t forward_and_sample_impl(const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id);
@@ -544,7 +572,7 @@ private:
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
                                           bool run_embed = true, bool run_lm_head = true,
                                           int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
-                                          bool allow_lt = true);
+                                          bool allow_lt = true, bool use_cascade = false);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,
