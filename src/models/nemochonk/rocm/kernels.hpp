@@ -386,7 +386,9 @@ void launch_nemochonk_moe_router_topk(
     hipStream_t stream,
     int32_t* topk_slot_ids = nullptr,
     int e_start = 0,
-    int e_count = 0);
+    int e_count = 0,
+    int prune_k = 0,
+    int prune_limit = 0);
 
 void launch_nemochonk_mxfp4_expert_w1_clamped_relu2(
     const __hip_bfloat16* h_lat,

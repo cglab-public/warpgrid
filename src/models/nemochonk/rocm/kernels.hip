@@ -2342,8 +2342,12 @@ __global__ void nemochonk_moe_router_topk_kernel(
     float routed_scale,
     bool bias_on_logits,
     int e_start,
-    int e_count) {
+    int e_count,
+    int prune_k,
+    int prune_limit) {
     int t = blockIdx.x;
+    const bool do_prune = (t < prune_limit && prune_k > 0 && prune_k < topk);
+    const int k_active = do_prune ? prune_k : topk;
     const float* row = logits + (int64_t)t * num_experts;
     int32_t* out_ids = topk_ids + (int64_t)t * topk;
     float* out_wts = topk_wts + (int64_t)t * topk;
@@ -2369,7 +2373,7 @@ __global__ void nemochonk_moe_router_topk_kernel(
     int warp = threadIdx.x / warpSize;
     int n_warps = (blockDim.x + warpSize - 1) / warpSize;
 
-    for (int k = 0; k < topk; ++k) {
+    for (int k = 0; k < k_active; ++k) {
         float bv = -1e30f;
         int32_t bi = num_experts;
         for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
@@ -2414,14 +2418,21 @@ __global__ void nemochonk_moe_router_topk_kernel(
 
     if (threadIdx.x == 0) {
         float sum = 0.0f;
-        for (int k = 0; k < topk; ++k) sum += s_sel_scores[k];
+        for (int k = 0; k < k_active; ++k) sum += s_sel_scores[k];
         float inv_sum = (sum > 0.0f) ? (routed_scale / sum) : 0.0f;
-        for (int k = 0; k < topk; ++k) {
+        for (int k = 0; k < k_active; ++k) {
             int32_t eid = s_sel_ids[k];
             out_ids[k] = eid;
             out_wts[k] = s_sel_scores[k] * inv_sum;
             if (out_slots) {
                 out_slots[k] = (eid >= e_start && eid < e_start + e_count) ? (eid - e_start) : -1;
+            }
+        }
+        for (int k = k_active; k < topk; ++k) {
+            out_ids[k] = -1;
+            out_wts[k] = 0.0f;
+            if (out_slots) {
+                out_slots[k] = -1;
             }
         }
     }
@@ -4942,11 +4953,13 @@ void launch_nemochonk_moe_router_topk(
     hipStream_t stream,
     int32_t* topk_slot_ids,
     int e_start,
-    int e_count) {
+    int e_count,
+    int prune_k,
+    int prune_limit) {
     int ec = (e_count > 0) ? e_count : num_experts;
     nemochonk_moe_router_topk_kernel<<<T, 256, 0, stream>>>(
         logits, biases, topk_ids, topk_wts, topk_slot_ids,
-        num_experts, topk, routed_scale, bias_on_logits, e_start, ec);
+        num_experts, topk, routed_scale, bias_on_logits, e_start, ec, prune_k, prune_limit);
 }
 
 void launch_nemochonk_mxfp4_expert_w1_clamped_relu2(

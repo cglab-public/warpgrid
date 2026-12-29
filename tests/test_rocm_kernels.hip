@@ -10360,6 +10360,95 @@ int main() {
         CHECK_HIP(hipFree(d_argmax));
     }
 
+    {
+        const int T = 10;
+        const int E = 512;
+        const int topk = 10;
+        const int prune_k = 4;
+        const int prune_limit = 6;
+        const float routed_scale = 3.16f;
+        std::vector<float> h_logits((size_t)T * E);
+        std::vector<float> h_bias((size_t)E);
+        for (int e = 0; e < E; ++e) h_bias[e] = 0.01f * std::sin((float)(e * 7 + 1));
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < E; ++e) {
+                h_logits[(size_t)t * E + e] = 2.0f * std::sin((float)(t * 31 + e * 13 + 3));
+            }
+        }
+        float* d_logits = nullptr;
+        float* d_bias = nullptr;
+        int32_t* d_ids_exact = nullptr;
+        float* d_wts_exact = nullptr;
+        int32_t* d_slots_exact = nullptr;
+        int32_t* d_ids_fast = nullptr;
+        float* d_wts_fast = nullptr;
+        int32_t* d_slots_fast = nullptr;
+        CHECK_HIP(hipMalloc(&d_logits, h_logits.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_bias, h_bias.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_ids_exact, (size_t)T * topk * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_wts_exact, (size_t)T * topk * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_slots_exact, (size_t)T * topk * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_ids_fast, (size_t)T * topk * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_wts_fast, (size_t)T * topk * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_slots_fast, (size_t)T * topk * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        ink::launch_nemochonk_moe_router_topk(
+            d_logits, d_bias, d_ids_exact, d_wts_exact, T, E, topk, routed_scale, true, nullptr, d_slots_exact, 0, E);
+        ink::launch_nemochonk_moe_router_topk(
+            d_logits, d_bias, d_ids_fast, d_wts_fast, T, E, topk, routed_scale, true, nullptr, d_slots_fast, 0, E,
+            prune_k, prune_limit);
+        CHECK_HIP(hipDeviceSynchronize());
+
+        std::vector<int32_t> ids_ex((size_t)T * topk), slots_ex((size_t)T * topk);
+        std::vector<float> wts_ex((size_t)T * topk);
+        std::vector<int32_t> ids_fa((size_t)T * topk), slots_fa((size_t)T * topk);
+        std::vector<float> wts_fa((size_t)T * topk);
+        CHECK_HIP(hipMemcpy(ids_ex.data(), d_ids_exact, ids_ex.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(slots_ex.data(), d_slots_exact, slots_ex.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(wts_ex.data(), d_wts_exact, wts_ex.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(ids_fa.data(), d_ids_fast, ids_fa.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(slots_fa.data(), d_slots_fast, slots_fa.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(wts_fa.data(), d_wts_fast, wts_fa.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+        bool pruned_ok = true;
+        bool tail_exact_ok = true;
+        for (int t = 0; t < T; ++t) {
+            if (t < prune_limit) {
+                float wsum = 0.0f;
+                for (int k = 0; k < prune_k; ++k) {
+                    if (ids_fa[(size_t)t * topk + k] != ids_ex[(size_t)t * topk + k]) pruned_ok = false;
+                    if (slots_fa[(size_t)t * topk + k] != slots_ex[(size_t)t * topk + k]) pruned_ok = false;
+                    wsum += wts_fa[(size_t)t * topk + k];
+                }
+                if (std::fabs(wsum - routed_scale) > 1e-4f) pruned_ok = false;
+                for (int k = prune_k; k < topk; ++k) {
+                    if (ids_fa[(size_t)t * topk + k] != -1) pruned_ok = false;
+                    if (slots_fa[(size_t)t * topk + k] != -1) pruned_ok = false;
+                    if (wts_fa[(size_t)t * topk + k] != 0.0f) pruned_ok = false;
+                }
+            } else {
+                for (int k = 0; k < topk; ++k) {
+                    if (ids_fa[(size_t)t * topk + k] != ids_ex[(size_t)t * topk + k]) tail_exact_ok = false;
+                    if (slots_fa[(size_t)t * topk + k] != slots_ex[(size_t)t * topk + k]) tail_exact_ok = false;
+                    if (wts_fa[(size_t)t * topk + k] != wts_ex[(size_t)t * topk + k]) tail_exact_ok = false;
+                }
+            }
+        }
+        check_true("nemochonk_rocm_moe_router_topk_prune_renorm", pruned_ok);
+        check_true("nemochonk_rocm_moe_router_topk_tail_exact", tail_exact_ok);
+
+        CHECK_HIP(hipFree(d_logits));
+        CHECK_HIP(hipFree(d_bias));
+        CHECK_HIP(hipFree(d_ids_exact));
+        CHECK_HIP(hipFree(d_wts_exact));
+        CHECK_HIP(hipFree(d_slots_exact));
+        CHECK_HIP(hipFree(d_ids_fast));
+        CHECK_HIP(hipFree(d_wts_fast));
+        CHECK_HIP(hipFree(d_slots_fast));
+    }
+
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

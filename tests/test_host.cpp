@@ -19025,6 +19025,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_nemochonk_pca_and_dsa.inc"
 #include "test_nemochonk_adaptive_draft_k.inc"
 #include "test_gumbo_spec.inc"
+#include "test_nemochonk_prefill_plan.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48245,6 +48246,8 @@ int main(int argc, char** argv) {
     run_test("nemochonk_pca_lm_head_loader_and_config", test_nemochonk_pca_lm_head_loader_and_config);
     run_test("nemochonk_adaptive_draft_k_governor", test_nemochonk_adaptive_draft_k_governor);
     run_test("nemochonk_adaptive_draft_k_env_escape_hatch", test_nemochonk_adaptive_draft_k_env_escape_hatch);
+    run_test("nemochonk_exl3_scratch_sizing", test_nemochonk_exl3_scratch_sizing);
+    run_test("nemochonk_prefill_prune_plan", test_nemochonk_prefill_prune_plan);
     run_test("nemochonk_elastic_controller_mean_a_governor", test_nemochonk_elastic_controller_mean_a_governor);
     run_test("gumbo_gumbel_noise_determinism_and_distribution", gumbo_spec_tests::test_gumbo_gumbel_noise_determinism_and_distribution);
     run_test("gumbo_tree_select_top_gumbel_scores", gumbo_spec_tests::test_gumbo_tree_select_top_gumbel_scores);

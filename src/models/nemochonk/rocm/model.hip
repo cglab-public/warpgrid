@@ -2133,13 +2133,29 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             2 * D, cfg.hidden_dim, max_moe_inter,
             q_dim_loc, k_dim_loc, v_dim_loc, dsa_q_dim_loc
         });
-        const size_t max_lin_n = (size_t)std::max({
-            cfg.hidden_dim, max_moe_inter,
-            q_dim_loc, k_dim_loc, v_dim_loc, dsa_q_dim_loc
-        });
-        d_exl3_xh_f16 = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)Tmax * max_lin_k * sizeof(uint16_t)));
-        d_exl3_y_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * max_lin_n * sizeof(float)));
-        d_exl3_moe_inter = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * (size_t)cfg.moe.num_experts_per_tok * (size_t)max_moe_inter * sizeof(float)));
+        const int exl3_lin_t = nemochonk_exl3_lin_subchunk(Tmax);
+        d_exl3_xh_f16 = reinterpret_cast<uint16_t*>(gpu_alloc((size_t)exl3_lin_t * max_lin_k * sizeof(uint16_t)));
+        bool use_gfx11_wmma_f16 = (cold_plan.n_cold == 0) && nemochonk_rocm_is_gfx11_wmma() &&
+                                  tp_plan.e_count <= 512 && ((cfg.moe.expert_latent_dim & 127) == 0);
+        if (use_gfx11_wmma_f16) {
+            for (const auto& bw : blocks) {
+                if (bw.has_exl3_experts()) {
+                    const uint32_t i_use = bw.exp_max_inter > 0u ? bw.exp_max_inter : (uint32_t)cfg.moe.expert_hidden_dim;
+                    if ((i_use & 127u) != 0u) {
+                        use_gfx11_wmma_f16 = false;
+                        break;
+                    }
+                }
+            }
+            if (use_gfx11_wmma_f16 && mtp.loaded && mtp.layer.has_exl3_experts()) {
+                const uint32_t i_use = mtp.layer.exp_max_inter > 0u ? mtp.layer.exp_max_inter : (uint32_t)cfg.moe.expert_hidden_dim;
+                if (mtp.e_count > 512 || (i_use & 127u) != 0u) {
+                    use_gfx11_wmma_f16 = false;
+                }
+            }
+        }
+        d_exl3_moe_inter = reinterpret_cast<float*>(gpu_alloc(
+            nemochonk_exl3_moe_inter_bytes(Tmax, cfg.moe.num_experts_per_tok, max_moe_inter, use_gfx11_wmma_f16)));
     }
 
     int max_idx_h = mtp.loaded ? std::max(cfg.dsa.n_heads, cfg.mtp.dsa_n_heads) : cfg.dsa.n_heads;
@@ -2191,8 +2207,20 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
     d_moe_sorted_pairs = reinterpret_cast<int32_t*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(int32_t)));
     d_moe_wts = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.num_experts_per_tok * sizeof(float)));
     d_h_lat = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
-    d_moe_inter = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(
-        (size_t)Tmax * cfg.moe.num_experts_per_tok * cfg.moe.expert_hidden_dim * sizeof(__hip_bfloat16)));
+    bool needs_mxfp4_moe_inter = false;
+    for (const auto& bw : blocks) {
+        if (bw.spec.ffn == NemoChonkFfnType::MoE && !bw.has_exl3_experts() && !bw.has_fitq2_experts()) {
+            needs_mxfp4_moe_inter = true;
+            break;
+        }
+    }
+    if (!needs_mxfp4_moe_inter && mtp.loaded && !mtp.layer.has_exl3_experts() && !mtp.layer.has_fitq2_experts()) {
+        needs_mxfp4_moe_inter = true;
+    }
+    if (needs_mxfp4_moe_inter) {
+        d_moe_inter = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(
+            (size_t)Tmax * cfg.moe.num_experts_per_tok * cfg.moe.expert_hidden_dim * sizeof(__hip_bfloat16)));
+    }
     d_y_lat_f32 = reinterpret_cast<float*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(float)));
     d_y_lat = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
     d_y_lat_normed = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)Tmax * cfg.moe.expert_latent_dim * sizeof(__hip_bfloat16)));
@@ -2289,10 +2317,12 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         if (const char* ev = std::getenv("WARPGRID_NC_PREFIX_GB"); ev && ev[0] != '\0') {
             env_prefix_gb = std::atof(ev);
         }
+        const bool eff_prefix_cache = nemochonk_rocm_effective_prefix_cache(
+            prefix_cache_enabled, prefill_topk, cfg.moe.num_experts_per_tok);
         const NemoChonkMetalPrefixCachePlan pc_plan = nemochonk_plan_rocm_prefix_cache(
             cfg, max_seq_len, max_slots, kKvBlockSize, kNemoChonkIndexerRowBytes, kNemoChonkKvRowBytes,
             mtp.loaded, 0u, free_budget_bytes, cold_plan.n_cold > 0,
-            prefix_cache_enabled, env_prefix_cache, env_snaps, env_prefix_gb, df2_kv_row_bytes);
+            eff_prefix_cache, env_prefix_cache, env_snaps, env_prefix_gb, df2_kv_row_bytes);
         if (pc_plan.num_snapshots > 0 && pc_plan.num_kv_blocks > 0) {
             num_kv_blocks = pc_plan.num_kv_blocks;
             num_snapshots = pc_plan.num_snapshots;
@@ -3438,21 +3468,26 @@ void NemoChonkModel::linear_proj(
         return;
     }
     if (W.is_exl3()) {
-        rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
-            reinterpret_cast<const uint16_t*>(x), W.exl3_suh, d_exl3_xh_f16,
-            (uint32_t)T, (uint32_t)W.cols, st);
-        if (T >= 16) {
-            rocm_exl3::launch_exl3_prefill_dense_f16_to_bf16(
-                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y),
-                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2, st, false, false);
-            if (apply_clamped_relu2) {
-                launch_nemochonk_clamped_relu2_bf16(y, T * W.rows, cfg.clamped_relu2_scale, st);
+        for (int off = 0; off < T; off += kNemoChonkExl3LinSubchunk) {
+            const int sub_t = std::min(kNemoChonkExl3LinSubchunk, T - off);
+            const __hip_bfloat16* x_sub = x + (size_t)off * (size_t)W.cols;
+            __hip_bfloat16* y_sub = y + (size_t)off * (size_t)W.rows;
+            rocm_exl3::launch_hadamard128_pre_bf16_to_f16(
+                reinterpret_cast<const uint16_t*>(x_sub), W.exl3_suh, d_exl3_xh_f16,
+                (uint32_t)sub_t, (uint32_t)W.cols, st);
+            if (sub_t >= 16) {
+                rocm_exl3::launch_exl3_prefill_dense_f16_to_bf16(
+                    d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y_sub),
+                    (uint32_t)sub_t, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2, st, false, false);
+                if (apply_clamped_relu2) {
+                    launch_nemochonk_clamped_relu2_bf16(y_sub, sub_t * W.rows, cfg.clamped_relu2_scale, st);
+                }
+            } else {
+                rocm_exl3::launch_exl3_gemv_from_xh_f16_to_bf16(
+                    d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y_sub),
+                    (uint32_t)sub_t, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2,
+                    apply_clamped_relu2 ? cfg.clamped_relu2_scale : 0.0f, st, false);
             }
-        } else {
-            rocm_exl3::launch_exl3_gemv_from_xh_f16_to_bf16(
-                d_exl3_xh_f16, W.exl3_trellis, W.exl3_svh, reinterpret_cast<uint16_t*>(y),
-                (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits_x2,
-                apply_clamped_relu2 ? cfg.clamped_relu2_scale : 0.0f, st, false);
         }
         return;
     }
@@ -3661,7 +3696,9 @@ void NemoChonkModel::run_forward_chunk(
     bool save_verify_ckpts,
     bool all_t_logits,
     const int32_t* d_tree_parent_ptr,
-    const uint32_t* d_tree_ancestor_mask_ptr) {
+    const uint32_t* d_tree_ancestor_mask_ptr,
+    int prune_k,
+    int prune_limit) {
     auto& sl = slots[(size_t)slot_id];
     const int D = cfg.dim;
     const int R = cfg.num_residuals;
@@ -3745,7 +3782,7 @@ void NemoChonkModel::run_forward_chunk(
                     d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
                     T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
                     cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, moe_stream,
-                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count, prune_k, prune_limit);
                 if (down_safe) {
                     linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat, false, moe_stream, moe_hipblas);
                 }
@@ -4025,12 +4062,14 @@ void NemoChonkModel::run_forward_chunk(
             }
             if (!used_remote_pool) {
             if (!early_routed && !pool_early_routed) {
+                const int eff_pk = (cold_plan.n_cold == 0 && !bw.has_fitq2_experts()) ? prune_k : 0;
+                const int eff_pl = (eff_pk > 0) ? prune_limit : 0;
                 linear_bf16_to_f32(T, d_sc_norm, bw.gate_w, d_router_logits, cfg.moe.num_experts, D);
                 launch_nemochonk_moe_router_topk(
                     d_router_logits, bw.router_biases, d_moe_ids, d_moe_wts,
                     T, cfg.moe.num_experts, cfg.moe.num_experts_per_tok, cfg.moe.routed_scale,
                     cfg.moe.router_bias_space == NemoChonkRouterBiasSpace::Logit, stream,
-                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count);
+                    d_moe_slot_ids, tp_plan.e_start, tp_plan.e_count, eff_pk, eff_pl);
             }
             if (!pool_early_routed) {
                 linear_proj(T, d_sc_norm, bw.down_proj, d_h_lat);
@@ -5424,6 +5463,8 @@ int NemoChonkModel::forward_spec_step_greedy(int32_t anchor_tok, int anchor_pos,
 }
 
 int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    const int saved_tail_rem = prefill_tail_remaining;
+    prefill_tail_remaining = 0;
     if (T <= 0) return 0;
     auto& sl = slots[(size_t)slot_id];
     sl.chain_draft_valid = false;
@@ -5492,8 +5533,13 @@ int32_t NemoChonkModel::execute_forward_greedy_local(const int32_t* h_tokens, in
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
+        const int rem_after = (T - (offset + chunk)) + saved_tail_rem;
+        const auto prune = nemochonk_prefill_prune_plan(
+            prefill_topk, prefill_exact_tail, cfg.moe.num_experts_per_tok,
+            chunk, rem_after, T + saved_tail_rem);
         nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), hipMemcpyHostToDevice, stream), "copy_toks");
-        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, false);
+        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, false,
+                          false, false, nullptr, nullptr, prune.prune_k, prune.prune_limit);
         if (df2.loaded && !is_last) {
             commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
             df2_precommitted_len[(size_t)slot_id] += chunk;
@@ -5527,6 +5573,8 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
 }
 
 void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id) {
+    const int saved_tail_rem = prefill_tail_remaining;
+    prefill_tail_remaining = 0;
     if (T <= 0) return;
     if (slot_id >= 0 && slot_id < (int)slots.size()) {
         slots[(size_t)slot_id].chain_draft_valid = false;
@@ -5544,8 +5592,13 @@ void NemoChonkModel::execute_forward_logits_local(const int32_t* h_tokens, int T
     while (offset < T) {
         int chunk = std::min(max_chunk, T - offset);
         bool is_last = (offset + chunk == T);
+        const int rem_after = (T - (offset + chunk)) + saved_tail_rem;
+        const auto prune = nemochonk_prefill_prune_plan(
+            prefill_topk, prefill_exact_tail, cfg.moe.num_experts_per_tok,
+            chunk, rem_after, T + saved_tail_rem);
         nc_hip_check(hipMemcpyAsync(d_tok_ids, h_tokens + offset, (size_t)chunk * sizeof(int32_t), hipMemcpyHostToDevice, stream), "copy_toks");
-        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, true);
+        run_forward_chunk(chunk, start_pos + offset, nullptr, slot_id, is_last, true,
+                          false, false, nullptr, nullptr, prune.prune_k, prune.prune_limit);
         if (df2.loaded && !is_last) {
             commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
             df2_precommitted_len[(size_t)slot_id] += chunk;

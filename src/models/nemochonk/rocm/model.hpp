@@ -3,6 +3,7 @@
 #include "expert_pool.hpp"
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
+#include "models/nemochonk/prefill_plan.hpp"
 #include "models/nemochonk/rocm/dflash2.hpp"
 #include "models/nemochonk/rocm/kernels.hpp"
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
@@ -532,7 +533,6 @@ public:
     int32_t* d_hs_surv = nullptr;
     int32_t* d_hs_scnt = nullptr;
     uint16_t* d_exl3_xh_f16 = nullptr;
-    float* d_exl3_y_f32 = nullptr;
     float* d_exl3_moe_inter = nullptr;
     int32_t* d_mtp_tok = nullptr;
     int32_t* d_chain_acc = nullptr;
@@ -554,6 +554,9 @@ public:
     float* h_verify_logits_pinned = nullptr;
 
     int max_chunk = 512;
+    int prefill_topk = 0;
+    int prefill_exact_tail = 64;
+    int prefill_tail_remaining = 0;
 
     NemoChonkModel() = default;
     ~NemoChonkModel() override;
@@ -670,7 +673,7 @@ public:
     int vision_merge_size() const { return 2; }
     void set_common_prefix_pages(int pages) { common_prefix_pages = pages > 0 ? pages : 0; }
     void set_next_forward_is_prefill(bool) {}
-    void set_prefill_tail_remaining(int) {}
+    void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
     void spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {
         if (spec_ngram && slot_id >= 0 && slot_id < (int)ngram_drafters.size()) {
             ngram_drafters[(size_t)slot_id].restore_history(toks);
@@ -780,7 +783,7 @@ private:
     void mtp_draft_lm_head_proj(int T, const __hip_bfloat16* x, float* y);
     void run_mtp_draft_argmax(const __hip_bfloat16* x, int32_t* d_out_tok);
     void run_eagle3_fuse_in_place(int T, __hip_bfloat16* d_h, const __hip_bfloat16* taps_base = nullptr);
-    void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
+    void run_forward_chunk(int T, int start_pos, const int32_t* d_pos_ptr, int slot_id, bool compute_logits, bool need_full_logits, bool save_verify_ckpts = false, bool all_t_logits = false, const int32_t* d_tree_parent_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr, int prune_k = 0, int prune_limit = 0);
     void run_batch_decode_step(int B, bool need_full_logits);
     void run_batch_verify_ragged_step(int B, int total_rows, bool need_full_logits);
     void flush_mtp_tap_ring(int slot_id);
