@@ -3643,17 +3643,24 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
         std::vector<float> logits_flat;
         forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
         const size_t V = (size_t)cfg.vocab_size;
+        std::vector<std::pair<int32_t, float>> dry_pens;
         for (int b = 0; b < B; ++b) {
-            float* row = logits_flat.data() + (size_t)b * V;
-            const int tk = top_ks ? top_ks[b] : 0;
-            const float mp = min_ps ? min_ps[b] : 0.0f;
+            const float* row = logits_flat.data() + (size_t)b * V;
+            float tb = 0.0f;
+            int32_t btok = -1;
             if (think_trackers && think_trackers[b]) {
-                think_trackers[b]->apply_logit_bias(row, cfg.vocab_size);
+                tb = think_trackers[b]->end_message_bias();
+                if (tb > 0.0f) btok = think_trackers[b]->end_message_id;
             }
-            if (dry_trackers && dry_trackers[b]) {
-                dry_trackers[b]->apply_penalty(row, cfg.vocab_size);
+            const std::vector<std::pair<int32_t, float>>* dp = nullptr;
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->is_armed()) {
+                dry_pens.clear();
+                dry_trackers[b]->compute_penalties(nullptr, 0, dry_pens);
+                if (!dry_pens.empty()) dp = &dry_pens;
             }
-            h_out_tokens[b] = sample_token(row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b], tk, mp);
+            h_out_tokens[b] = sample_token(
+                row, cfg.vocab_size, temps[b], top_ps[b], *rngs[b],
+                0.0f, btok, tb, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f, dp);
         }
         return;
     }
