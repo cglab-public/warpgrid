@@ -322,12 +322,15 @@ struct Dory2Model::Impl {
     id<MTLComputePipelineState> p_bf16_gemv_t1 = nil;
     id<MTLComputePipelineState> p_bf16_gemm = nil;
     id<MTLComputePipelineState> p_bf16_gemm_mpp = nil;
+    id<MTLComputePipelineState> p_bf16_gemm_mpp64 = nil;
     id<MTLComputePipelineState> p_mxfp8_gemv_t1 = nil;
     id<MTLComputePipelineState> p_mxfp8_linear = nil;
     id<MTLComputePipelineState> p_mxfp8_linear_mpp = nil;
+    id<MTLComputePipelineState> p_mxfp8_linear_mpp64 = nil;
     id<MTLComputePipelineState> p_nvfp4_gemv_t1 = nil;
     id<MTLComputePipelineState> p_nvfp4_linear = nil;
     id<MTLComputePipelineState> p_nvfp4_linear_mpp = nil;
+    id<MTLComputePipelineState> p_nvfp4_linear_mpp64 = nil;
     id<MTLComputePipelineState> p_rmsnorm = nil;
     id<MTLComputePipelineState> p_rmsnorm_film = nil;
     id<MTLComputePipelineState> p_seam_entry = nil;
@@ -340,6 +343,9 @@ struct Dory2Model::Impl {
     id<MTLComputePipelineState> p_conv1d_silu_ckpt = nil;
     id<MTLComputePipelineState> p_gdp_rec = nil;
     id<MTLComputePipelineState> p_gdp_rec_ckpt = nil;
+    id<MTLComputePipelineState> p_gdp_wy_prep = nil;
+    id<MTLComputePipelineState> p_gdp_wy_scan = nil;
+    id<MTLComputePipelineState> p_gdp_wy_out = nil;
     id<MTLComputePipelineState> p_gdp_norm = nil;
     id<MTLComputePipelineState> p_kv_write = nil;
     id<MTLComputePipelineState> p_kv_write_fp8 = nil;
@@ -417,6 +423,12 @@ struct Dory2Model::Impl {
     id<MTLBuffer> gdp_conv_buf = nil;
     id<MTLBuffer> gdp_core_buf = nil;
     id<MTLBuffer> gdp_norm_buf = nil;
+    id<MTLBuffer> gdp_wy_u_buf = nil;
+    id<MTLBuffer> gdp_wy_w_buf = nil;
+    id<MTLBuffer> gdp_wy_k_buf = nil;
+    id<MTLBuffer> gdp_wy_g_buf = nil;
+    id<MTLBuffer> gdp_wy_s_buf = nil;
+    uint32_t gdp_wy_max_chunks = 0u;
     id<MTLBuffer> logits_buf = nil;
 
     id<MTLComputePipelineState> make_optional_pso(const char* name) {
@@ -481,7 +493,8 @@ struct Dory2Model::Impl {
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
             } else if (use_mpp && p_bf16_gemm_mpp != nil) {
-                [enc setComputePipelineState:p_bf16_gemm_mpp];
+                const bool use64 = (T > 32 && p_bf16_gemm_mpp64 != nil);
+                [enc setComputePipelineState:(use64 ? p_bf16_gemm_mpp64 : p_bf16_gemm_mpp)];
                 [enc setBuffer:x offset:0 atIndex:0];
                 [enc setBuffer:w.weight offset:0 atIndex:1];
                 [enc setBuffer:bias offset:0 atIndex:2];
@@ -490,7 +503,7 @@ struct Dory2Model::Impl {
                 [enc setBytes:&p length:sizeof(p) atIndex:5];
                 [enc setBuffer:gbuf offset:0 atIndex:6];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
-                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                NSUInteger tg_y = use64 ? ((static_cast<NSUInteger>(T) + 63u) / 64u) : ((static_cast<NSUInteger>(T) + 31u) / 32u);
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_bf16_gemm];
@@ -521,7 +534,8 @@ struct Dory2Model::Impl {
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
             } else if (use_mpp && p_mxfp8_linear_mpp != nil) {
-                [enc setComputePipelineState:p_mxfp8_linear_mpp];
+                const bool use64 = (T > 32 && p_mxfp8_linear_mpp64 != nil);
+                [enc setComputePipelineState:(use64 ? p_mxfp8_linear_mpp64 : p_mxfp8_linear_mpp)];
                 [enc setBuffer:x offset:0 atIndex:0];
                 [enc setBuffer:w.weight offset:0 atIndex:1];
                 [enc setBuffer:w.scale offset:0 atIndex:2];
@@ -531,7 +545,7 @@ struct Dory2Model::Impl {
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
                 [enc setBuffer:gbuf offset:0 atIndex:7];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
-                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                NSUInteger tg_y = use64 ? ((static_cast<NSUInteger>(T) + 63u) / 64u) : ((static_cast<NSUInteger>(T) + 31u) / 32u);
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_mxfp8_linear];
@@ -563,7 +577,8 @@ struct Dory2Model::Impl {
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + rows_per_tg - 1u) / rows_per_tg;
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
             } else if (use_mpp && p_nvfp4_linear_mpp != nil) {
-                [enc setComputePipelineState:p_nvfp4_linear_mpp];
+                const bool use64 = (T > 32 && p_nvfp4_linear_mpp64 != nil);
+                [enc setComputePipelineState:(use64 ? p_nvfp4_linear_mpp64 : p_nvfp4_linear_mpp)];
                 [enc setBuffer:x offset:0 atIndex:0];
                 [enc setBuffer:w.weight offset:0 atIndex:1];
                 [enc setBuffer:w.scale offset:0 atIndex:2];
@@ -573,7 +588,7 @@ struct Dory2Model::Impl {
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
                 [enc setBuffer:gbuf offset:0 atIndex:7];
                 NSUInteger tg_x = (static_cast<NSUInteger>(w.rows) + 63u) / 64u;
-                NSUInteger tg_y = (static_cast<NSUInteger>(T) + 31u) / 32u;
+                NSUInteger tg_y = use64 ? ((static_cast<NSUInteger>(T) + 63u) / 64u) : ((static_cast<NSUInteger>(T) + 31u) / 32u);
                 [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_nvfp4_linear];
@@ -859,6 +874,47 @@ struct Dory2Model::Impl {
                 [enc setBuffer:verify_ssm_ckpt[static_cast<size_t>(cidx)] offset:0 atIndex:7];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:8];
                 [enc dispatchThreadgroups:MTLSizeMake(gp.HV, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if (!save_ckpt && T >= 64 &&
+                       cfg.linear_num_householder == 3 &&
+                       cfg.linear_key_head_dim == 64 &&
+                       cfg.linear_value_head_dim == 32 &&
+                       p_gdp_wy_prep != nil && p_gdp_wy_scan != nil && p_gdp_wy_out != nil &&
+                       ((static_cast<uint32_t>(T) + 15u) / 16u) <= gdp_wy_max_chunks) {
+                struct Dory2GdpWyParams { uint32_t T; uint32_t H; uint32_t HV; uint32_t n_chunks; };
+                uint32_t n_chunks = (static_cast<uint32_t>(T) + 15u) / 16u;
+                Dory2GdpWyParams wp{static_cast<uint32_t>(T), gp.H, gp.HV, n_chunks};
+                [enc setComputePipelineState:p_gdp_wy_prep];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
+                [enc setBuffer:gdp_b_buf offset:0 atIndex:1];
+                [enc setBuffer:gdp_a_buf offset:0 atIndex:2];
+                [enc setBuffer:ly.A_log offset:0 atIndex:3];
+                [enc setBuffer:ly.dt_bias offset:0 atIndex:4];
+                [enc setBuffer:gdp_wy_u_buf offset:0 atIndex:5];
+                [enc setBuffer:gdp_wy_w_buf offset:0 atIndex:6];
+                [enc setBuffer:gdp_wy_k_buf offset:0 atIndex:7];
+                [enc setBuffer:gdp_wy_g_buf offset:0 atIndex:8];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(n_chunks, gp.HV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_gdp_wy_scan];
+                [enc setBuffer:gdp_wy_u_buf offset:0 atIndex:0];
+                [enc setBuffer:gdp_wy_w_buf offset:0 atIndex:1];
+                [enc setBuffer:gdp_wy_k_buf offset:0 atIndex:2];
+                [enc setBuffer:gdp_wy_g_buf offset:0 atIndex:3];
+                [enc setBuffer:sst offset:0 atIndex:4];
+                [enc setBuffer:gdp_wy_s_buf offset:0 atIndex:5];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(gp.HV, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_gdp_wy_out];
+                [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
+                [enc setBuffer:gdp_wy_u_buf offset:0 atIndex:1];
+                [enc setBuffer:gdp_wy_k_buf offset:0 atIndex:2];
+                [enc setBuffer:gdp_wy_s_buf offset:0 atIndex:3];
+                [enc setBuffer:gdp_wy_g_buf offset:0 atIndex:4];
+                [enc setBuffer:gdp_core_buf offset:0 atIndex:5];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_chunks, gp.HV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 [enc setComputePipelineState:p_gdp_rec];
                 [enc setBuffer:gdp_conv_buf offset:0 atIndex:0];
@@ -1064,12 +1120,15 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->p_bf16_gemv_t1 = impl->make_pso("dory2_bf16_gemv_t1");
         impl->p_bf16_gemm = impl->make_pso("dory2_bf16_gemm");
         impl->p_bf16_gemm_mpp = impl->make_optional_pso("dory2_bf16_gemm_mpp");
+        impl->p_bf16_gemm_mpp64 = impl->make_optional_pso("dory2_bf16_gemm_mpp64");
         impl->p_mxfp8_gemv_t1 = impl->make_pso("dory2_mxfp8_gemv_t1");
         impl->p_mxfp8_linear = impl->make_pso("dory2_mxfp8_linear");
         impl->p_mxfp8_linear_mpp = impl->make_optional_pso("dory2_mxfp8_linear_mpp");
+        impl->p_mxfp8_linear_mpp64 = impl->make_optional_pso("dory2_mxfp8_linear_mpp64");
         impl->p_nvfp4_gemv_t1 = impl->make_pso("dory2_nvfp4_gemv_t1");
         impl->p_nvfp4_linear = impl->make_pso("dory2_nvfp4_linear");
         impl->p_nvfp4_linear_mpp = impl->make_optional_pso("dory2_nvfp4_linear_mpp");
+        impl->p_nvfp4_linear_mpp64 = impl->make_optional_pso("dory2_nvfp4_linear_mpp64");
         impl->p_rmsnorm = impl->make_pso("dory2_rmsnorm_bf16");
         impl->p_rmsnorm_film = impl->make_pso("dory2_rmsnorm_film_bf16");
         impl->p_seam_entry = impl->make_pso("dory2_seam_entry_bf16");
@@ -1082,6 +1141,9 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->p_conv1d_silu_ckpt = impl->make_pso("dory2_gdp_conv1d_silu_ckpt");
         impl->p_gdp_rec = impl->make_pso("dory2_gdp_recurrence");
         impl->p_gdp_rec_ckpt = impl->make_pso("dory2_gdp_recurrence_ckpt");
+        impl->p_gdp_wy_prep = impl->make_optional_pso("dory2_gdp_wy_prepare");
+        impl->p_gdp_wy_scan = impl->make_optional_pso("dory2_gdp_wy_scan");
+        impl->p_gdp_wy_out = impl->make_optional_pso("dory2_gdp_wy_output");
         impl->p_gdp_norm = impl->make_pso("dory2_gdp_gated_group_rmsnorm");
         impl->p_kv_write = impl->make_pso("dory2_kv_cache_write");
         impl->p_kv_write_fp8 = impl->make_pso("dory2_kv_cache_write_fp8");
@@ -1342,6 +1404,16 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->gdp_conv_buf = make_buffer(impl->device, Tmax * cfg.conv_dim() * sizeof(uint16_t));
         impl->gdp_core_buf = make_buffer(impl->device, Tmax * cfg.value_dim() * sizeof(uint16_t));
         impl->gdp_norm_buf = make_buffer(impl->device, Tmax * cfg.value_dim() * sizeof(uint16_t));
+        if (impl->p_gdp_wy_prep != nil && impl->p_gdp_wy_scan != nil && impl->p_gdp_wy_out != nil &&
+            cfg.linear_num_householder == 3 && cfg.linear_key_head_dim == 64 && cfg.linear_value_head_dim == 32) {
+            const uint32_t max_ch = static_cast<uint32_t>((Tmax + 15u) / 16u);
+            impl->gdp_wy_max_chunks = max_ch;
+            impl->gdp_wy_u_buf = make_buffer_uninit(impl->device, size_t(max_ch) * cfg.linear_num_value_heads * 48u * 32u * sizeof(uint16_t));
+            impl->gdp_wy_w_buf = make_buffer_uninit(impl->device, size_t(max_ch) * cfg.linear_num_value_heads * 48u * 64u * sizeof(uint16_t));
+            impl->gdp_wy_k_buf = make_buffer_uninit(impl->device, size_t(max_ch) * cfg.linear_num_key_heads * 48u * 64u * sizeof(uint16_t));
+            impl->gdp_wy_g_buf = make_buffer_uninit(impl->device, size_t(max_ch) * cfg.linear_num_value_heads * 16u * sizeof(float));
+            impl->gdp_wy_s_buf = make_buffer_uninit(impl->device, size_t(max_ch) * cfg.linear_num_value_heads * 32u * 64u * sizeof(uint16_t));
+        }
         impl->logits_buf = make_buffer(impl->device, static_cast<size_t>(cfg.vocab_size) * sizeof(float));
     }
 

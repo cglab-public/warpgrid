@@ -245,6 +245,184 @@ struct Exl3UnpackParams {
     uint n_tiles;
 };
 
+struct Exl3HeadScreenUnpackParams {
+    uint block_start;
+    uint num_blocks;
+    uint N;
+    uint K;
+};
+
+struct Exl3HeadScreenRefineParams {
+    uint N;
+    uint K;
+    uint max_surv;
+};
+
+kernel void exl3_lm_head_unpack_post_chunk_f32(
+    device const uint* trellis [[buffer(0)]],
+    device const half* svh [[buffer(1)]],
+    device float* out_f32 [[buffer(2)]],
+    constant Exl3HeadScreenUnpackParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint tk = tgid.x;
+    uint b_loc = tgid.y;
+    uint tiles_k = p.K >> 4u;
+    uint tiles_n = p.N >> 4u;
+    if (tk >= tiles_k || b_loc >= p.num_blocks) return;
+    uint blk = p.block_start + b_loc;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint nwords = kBitsX2 * 4u;
+    threadgroup float s_mat[128 * 16];
+
+    for (uint nt = sg; nt < 8u; nt += 4u) {
+        uint tn = blk * 8u + nt;
+        ulong tile_idx = ulong(tk) * ulong(tiles_n) + ulong(tn);
+        Exl3TileRegs tr;
+        tr.load(trellis + tile_idx * ulong(nwords), lane, nwords);
+        uint r0 = (lane & 3u) * 2u;
+        uint c0 = lane >> 2u;
+        uint rows[8] = {r0, r0 + 1u, r0 + 8u, r0 + 9u, r0, r0 + 1u, r0 + 8u, r0 + 9u};
+        uint cols[8] = {c0, c0, c0, c0, c0 + 8u, c0 + 8u, c0 + 8u, c0 + 8u};
+        for (uint j = 0u; j < 8u; ++j) {
+            uint state = exl3_extract_state(tr, lane * 8u + j, kBitsX2, nwords);
+            float val = float(exl3_decode_mul1_half(state));
+            s_mat[(nt * 16u + cols[j]) * 16u + rows[j]] = val;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint col = sg; col < 16u; col += 4u) {
+        uint n_loc = lane * 4u;
+        float v0 = s_mat[(n_loc + 0u) * 16u + col];
+        float v1 = s_mat[(n_loc + 1u) * 16u + col];
+        float v2 = s_mat[(n_loc + 2u) * 16u + col];
+        float v3 = s_mat[(n_loc + 3u) * 16u + col];
+        qs_fwht128_f4(v0, v1, v2, v3, lane);
+        uint n_glob = blk * 128u + n_loc;
+        half4 sv = *reinterpret_cast<device const half4*>(svh + n_glob);
+        ulong k_glob = ulong(tk * 16u + col);
+        out_f32[ulong(b_loc * 128u + n_loc + 0u) * ulong(p.K) + k_glob] = v0 * float(sv.x);
+        out_f32[ulong(b_loc * 128u + n_loc + 1u) * ulong(p.K) + k_glob] = v1 * float(sv.y);
+        out_f32[ulong(b_loc * 128u + n_loc + 2u) * ulong(p.K) + k_glob] = v2 * float(sv.z);
+        out_f32[ulong(b_loc * 128u + n_loc + 3u) * ulong(p.K) + k_glob] = v3 * float(sv.w);
+    }
+}
+
+kernel void exl3_lm_head_screen_unique_blocks(
+    device const int* d_survivors [[buffer(0)]],
+    device const int* d_surv_count [[buffer(1)]],
+    device const int* d_nonfinite [[buffer(2)]],
+    device int* d_uniq_blocks [[buffer(3)]],
+    device int* d_n_uniq [[buffer(4)]],
+    device int* d_surv_block_slot [[buffer(5)]],
+    constant Exl3HeadScreenRefineParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (tid != 0u) return;
+    int sc = d_surv_count[0];
+    if (d_nonfinite[0] != 0 || sc <= 1 || uint(sc) > p.max_surv) {
+        d_n_uniq[0] = 0;
+        return;
+    }
+    int nu = 0;
+    for (int i = 0; i < sc; ++i) {
+        int blk = d_survivors[i] >> 7;
+        int found = -1;
+        for (int j = 0; j < nu; ++j) {
+            if (d_uniq_blocks[j] == blk) { found = j; break; }
+        }
+        if (found < 0) {
+            found = nu;
+            d_uniq_blocks[nu++] = blk;
+        }
+        d_surv_block_slot[i] = found;
+    }
+    d_n_uniq[0] = nu;
+}
+
+kernel void exl3_lm_head_screen_eval_blocks(
+    device const half* xh [[buffer(0)]],
+    device const uint* trellis [[buffer(1)]],
+    device const half* svh [[buffer(2)]],
+    device const int* d_uniq_blocks [[buffer(3)]],
+    device const int* d_n_uniq [[buffer(4)]],
+    device float* d_block_logits [[buffer(5)]],
+    constant Exl3HeadScreenRefineParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (int(tgid) >= d_n_uniq[0]) return;
+    uint blk = uint(d_uniq_blocks[tgid]);
+    uint tiles_k = p.K >> 4u;
+    uint tiles_n = p.N >> 4u;
+    uint tn = blk * 8u + sg_id;
+    device float* dst_blk = d_block_logits + ulong(tgid) * 128ul;
+    uint c0 = lane >> 2u;
+    float acc_lo = 0.0f;
+    float acc_hi = 0.0f;
+    #define CALL_HS_EV(B) QuantLinearTile16DualCol<Exl3TileDecoder<B>>::gemv_acc_range_f16(xh, trellis, tiles_n, tn, 0u, tiles_k, lane, acc_lo, acc_hi)
+    EXL3_DISPATCH_BX2(kBitsX2, CALL_HS_EV);
+    #undef CALL_HS_EV
+    acc_lo += simd_shuffle_xor(acc_lo, ushort(1));
+    acc_lo += simd_shuffle_xor(acc_lo, ushort(2));
+    acc_hi += simd_shuffle_xor(acc_hi, ushort(1));
+    acc_hi += simd_shuffle_xor(acc_hi, ushort(2));
+    if ((lane & 3u) == 0u) {
+        dst_blk[sg_id * 16u + c0] = acc_lo;
+        dst_blk[sg_id * 16u + c0 + 8u] = acc_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (sg_id == 0u) {
+        uint n_loc = lane * 4u;
+        float4 yv = *reinterpret_cast<device const float4*>(dst_blk + n_loc);
+        float v0 = yv.x, v1 = yv.y, v2 = yv.z, v3 = yv.w;
+        qs_fwht128_f4(v0, v1, v2, v3, lane);
+        half4 sv = *reinterpret_cast<device const half4*>(svh + blk * 128u + n_loc);
+        *reinterpret_cast<device float4*>(dst_blk + n_loc) = float4(v0 * float(sv.x), v1 * float(sv.y), v2 * float(sv.z), v3 * float(sv.w));
+    }
+}
+
+kernel void exl3_lm_head_screen_pick_argmax(
+    device const int* d_survivors [[buffer(0)]],
+    device const int* d_surv_count [[buffer(1)]],
+    device const int* d_nonfinite [[buffer(2)]],
+    device const int* d_surv_block_slot [[buffer(3)]],
+    device const float* d_block_logits [[buffer(4)]],
+    device int* d_argmax [[buffer(5)]],
+    device int* d_need_fallback [[buffer(6)]],
+    constant Exl3HeadScreenRefineParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (tid != 0u) return;
+    int sc = d_surv_count[0];
+    if (d_nonfinite[0] != 0 || sc <= 0 || uint(sc) > p.max_surv) {
+        d_need_fallback[0] = 1;
+        return;
+    }
+    if (sc == 1) {
+        d_argmax[0] = d_survivors[0];
+        d_need_fallback[0] = 0;
+        return;
+    }
+    float best_v = -FLT_MAX;
+    int best_r = -1;
+    for (int i = 0; i < sc; ++i) {
+        int r = d_survivors[i];
+        int slot = d_surv_block_slot[i];
+        float v = d_block_logits[slot * 128 + (r & 127)];
+        if (best_r < 0 || v > best_v || (v == best_v && r < best_r)) {
+            best_v = v;
+            best_r = r;
+        }
+    }
+    d_argmax[0] = best_r;
+    d_need_fallback[0] = (best_r < 0) ? 1 : 0;
+}
+
 kernel void exl3_unpack_tile_kernel(
     device const uint* trellis [[buffer(0)]],
     device half* out           [[buffer(1)]],

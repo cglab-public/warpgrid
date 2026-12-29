@@ -513,6 +513,19 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_split_qkv = nil;
     id<MTLComputePipelineState> p_gdp_rec = nil;
     id<MTLComputePipelineState> p_gdp_rec_ragged = nil;
+    id<MTLComputePipelineState> p_gdp_wy_prep = nil;
+    id<MTLComputePipelineState> p_gdp_wy_scan = nil;
+    id<MTLComputePipelineState> p_gdp_wy_out = nil;
+    id<MTLComputePipelineState> p_hs_quant_bf16 = nil;
+    id<MTLComputePipelineState> p_hs_quant_f32 = nil;
+    id<MTLComputePipelineState> p_hs_prep = nil;
+    id<MTLComputePipelineState> p_hs_pass1 = nil;
+    id<MTLComputePipelineState> p_hs_collect = nil;
+    id<MTLComputePipelineState> p_hs_refine_bf16 = nil;
+    id<MTLComputePipelineState> p_hs_exl3_unpack = nil;
+    id<MTLComputePipelineState> p_hs_exl3_uniq = nil;
+    id<MTLComputePipelineState> p_hs_exl3_eval = nil;
+    id<MTLComputePipelineState> p_hs_exl3_pick = nil;
     id<MTLComputePipelineState> p_gdp_gnorm = nil;
     id<MTLComputePipelineState> p_rmsnorm = nil;
     id<MTLComputePipelineState> p_layernorm = nil;
@@ -691,6 +704,32 @@ struct NemoChonkModel::Impl {
     id<MTLBuffer> d_mqa_part_o = nil;
     id<MTLBuffer> d_mqa_part_ml = nil;
     id<MTLBuffer> d_attn_normed = nil;
+    id<MTLBuffer> d_gdp_wy_u = nil;
+    id<MTLBuffer> d_gdp_wy_w = nil;
+    id<MTLBuffer> d_gdp_wy_k = nil;
+    id<MTLBuffer> d_gdp_wy_g = nil;
+    id<MTLBuffer> d_gdp_wy_s = nil;
+    uint32_t gdp_wy_max_chunks = 0u;
+    static constexpr uint32_t kHeadScreenMaxSurv = 512u;
+    bool hs_active = false;
+    bool hs_is_exl3 = false;
+    bool hs_ran_this_chunk = false;
+    id<MTLBuffer> hs_q4 = nil;
+    id<MTLBuffer> hs_sc = nil;
+    id<MTLBuffer> hs_err = nil;
+    id<MTLBuffer> hs_yhat = nil;
+    id<MTLBuffer> hs_xnorm = nil;
+    id<MTLBuffer> hs_lmax = nil;
+    id<MTLBuffer> hs_surv = nil;
+    id<MTLBuffer> hs_scnt = nil;
+    id<MTLBuffer> hs_nf = nil;
+    id<MTLBuffer> hs_fb = nil;
+    id<MTLBuffer> hs_uniq_blk = nil;
+    id<MTLBuffer> hs_n_uniq = nil;
+    id<MTLBuffer> hs_surv_slot = nil;
+    id<MTLBuffer> hs_blk_logits = nil;
+    uint64_t hs_calls = 0;
+    uint64_t hs_fallbacks = 0;
     id<MTLBuffer> d_idx_qin = nil;
     id<MTLBuffer> d_idx_q = nil;
     id<MTLBuffer> d_idx_k = nil;
@@ -934,6 +973,17 @@ struct NemoChonkModel::Impl {
         p_split_qkv = load_pso("nc_split_qkv");
         p_gdp_rec = load_pso("nc_gdp_recurrence");
         p_gdp_rec_ragged = load_pso("nc_gdp_recurrence_ragged_batch");
+        if ([lib newFunctionWithName:@"nc_gdp_wy_prepare"] != nil) {
+            p_gdp_wy_prep = load_pso("nc_gdp_wy_prepare");
+            p_gdp_wy_scan = load_pso("nc_gdp_wy_scan");
+            p_gdp_wy_out = load_pso("nc_gdp_wy_output");
+        }
+        p_hs_quant_bf16 = load_pso("nc_lm_head_quantize_q4_g64_from_bf16");
+        p_hs_quant_f32 = load_pso("nc_lm_head_quantize_q4_g64_from_f32");
+        p_hs_prep = load_pso("nc_lm_head_screen_prep");
+        p_hs_pass1 = load_pso("nc_lm_head_screen_q4_g64_pass1");
+        p_hs_collect = load_pso("nc_lm_head_screen_collect");
+        p_hs_refine_bf16 = load_pso("nc_lm_head_screen_refine_bf16");
         p_gdp_gnorm = load_pso("nc_gdp_gated_rmsnorm");
         p_rmsnorm = load_pso("nc_rmsnorm_bf16");
         p_layernorm = load_pso("nc_layernorm_bf16");
@@ -1574,7 +1624,7 @@ struct NemoChonkModel::Impl {
                 [enc setBuffer:y_bf offset:y_bf_off atIndex:4];
                 [enc setBuffer:y_f32 offset:y_f32_off atIndex:5];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((W.rows + 63) / 64, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((W.rows + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             return;
         }
@@ -1594,7 +1644,7 @@ struct NemoChonkModel::Impl {
             [enc setBuffer:y_bf offset:y_bf_off atIndex:2];
             [enc setBuffer:y_f32 offset:y_f32_off atIndex:3];
             [enc setBytes:&lp length:sizeof(lp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((W.rows + 63) / 64, (T + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((W.rows + 63) / 64, (T + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
 
@@ -3236,20 +3286,62 @@ struct NemoChonkModel::Impl {
             save_ckpts ? 1u : 0u, is_batch ? 1u : 0u,
             is_batch ? (uint32_t)(ssm_slot_bytes / 4u) : 0u
         };
-        [enc setComputePipelineState:p_gdp_rec];
-        [enc setBuffer:d_q_conv offset:0 atIndex:0];
-        [enc setBuffer:d_k_conv offset:0 atIndex:1];
-        [enc setBuffer:d_v_conv offset:0 atIndex:2];
-        [enc setBuffer:dec_buf offset:dec_off atIndex:3];
-        [enc setBuffer:beta_buf offset:beta_off atIndex:4];
-        [enc setBuffer:bw.A_log offset:0 atIndex:5];
-        [enc setBuffer:bw.dt_bias offset:0 atIndex:6];
-        [enc setBuffer:gdp_ssm[(size_t)g] offset:s_off atIndex:7];
-        [enc setBuffer:d_attn_out offset:0 atIndex:8];
-        [enc setBuffer:(save_ckpts ? ckpt_ssm[(size_t)g] : dummy_buf) offset:s_ck_off atIndex:9];
-        [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:10];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(cfg.gdp.n_v_heads, is_batch ? T : 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (!is_batch && !save_ckpts && T >= 32 &&
+            cfg.gdp.qk_head_dim == 128 && cfg.gdp.v_head_dim == 64 && cfg.gdp.num_householder == 3 &&
+            p_gdp_wy_prep != nil && p_gdp_wy_scan != nil && p_gdp_wy_out != nil &&
+            ((uint32_t)(T + 15) / 16u) <= gdp_wy_max_chunks) {
+            struct NcGdpWyP { uint32_t T, n_heads, n_chunks, has_lb; float lb; };
+            uint32_t n_chunks = (uint32_t)(T + 15) / 16u;
+            NcGdpWyP wp{(uint32_t)T, (uint32_t)cfg.gdp.n_v_heads, n_chunks, cfg.gdp.has_decay_lower_bound ? 1u : 0u, cfg.gdp.decay_lower_bound};
+            [enc setComputePipelineState:p_gdp_wy_prep];
+            [enc setBuffer:d_k_conv offset:0 atIndex:0];
+            [enc setBuffer:d_v_conv offset:0 atIndex:1];
+            [enc setBuffer:dec_buf offset:dec_off atIndex:2];
+            [enc setBuffer:beta_buf offset:beta_off atIndex:3];
+            [enc setBuffer:bw.A_log offset:0 atIndex:4];
+            [enc setBuffer:bw.dt_bias offset:0 atIndex:5];
+            [enc setBuffer:d_gdp_wy_u offset:0 atIndex:6];
+            [enc setBuffer:d_gdp_wy_w offset:0 atIndex:7];
+            [enc setBuffer:d_gdp_wy_k offset:0 atIndex:8];
+            [enc setBuffer:d_gdp_wy_g offset:0 atIndex:9];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(n_chunks, (uint32_t)cfg.gdp.n_v_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_gdp_wy_scan];
+            [enc setBuffer:d_gdp_wy_u offset:0 atIndex:0];
+            [enc setBuffer:d_gdp_wy_w offset:0 atIndex:1];
+            [enc setBuffer:d_gdp_wy_k offset:0 atIndex:2];
+            [enc setBuffer:d_gdp_wy_g offset:0 atIndex:3];
+            [enc setBuffer:gdp_ssm[(size_t)g] offset:s_off atIndex:4];
+            [enc setBuffer:d_gdp_wy_s offset:0 atIndex:5];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.gdp.n_v_heads, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_gdp_wy_out];
+            [enc setBuffer:d_q_conv offset:0 atIndex:0];
+            [enc setBuffer:d_gdp_wy_u offset:0 atIndex:1];
+            [enc setBuffer:d_gdp_wy_k offset:0 atIndex:2];
+            [enc setBuffer:d_gdp_wy_s offset:0 atIndex:3];
+            [enc setBuffer:d_gdp_wy_g offset:0 atIndex:4];
+            [enc setBuffer:d_attn_out offset:0 atIndex:5];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_chunks, (uint32_t)cfg.gdp.n_v_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:p_gdp_rec];
+            [enc setBuffer:d_q_conv offset:0 atIndex:0];
+            [enc setBuffer:d_k_conv offset:0 atIndex:1];
+            [enc setBuffer:d_v_conv offset:0 atIndex:2];
+            [enc setBuffer:dec_buf offset:dec_off atIndex:3];
+            [enc setBuffer:beta_buf offset:beta_off atIndex:4];
+            [enc setBuffer:bw.A_log offset:0 atIndex:5];
+            [enc setBuffer:bw.dt_bias offset:0 atIndex:6];
+            [enc setBuffer:gdp_ssm[(size_t)g] offset:s_off atIndex:7];
+            [enc setBuffer:d_attn_out offset:0 atIndex:8];
+            [enc setBuffer:(save_ckpts ? ckpt_ssm[(size_t)g] : dummy_buf) offset:s_ck_off atIndex:9];
+            [enc setBuffer:(is_batch ? d_batch_slots : dummy_buf) offset:0 atIndex:10];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(cfg.gdp.n_v_heads, is_batch ? T : 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         NcGdpGatedNormParams gnp{(uint32_t)T, (uint32_t)cfg.gdp.n_v_heads, (uint32_t)cfg.gdp.v_head_dim, cfg.norm_eps};
         [enc setComputePipelineState:p_gdp_gnorm];
@@ -3388,6 +3480,7 @@ struct NemoChonkModel::Impl {
         bool save_verify_ckpts, bool all_t_logits,
         __strong id<MTLComputeCommandEncoder>* keep_enc_out = nullptr,
         bool defer_mtp_to_ring = false) {
+        hs_ran_this_chunk = false;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         const int D = cfg.dim;
         const int R = cfg.num_residuals;
@@ -3595,13 +3688,111 @@ struct NemoChonkModel::Impl {
                 cb = [queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
-            encode_linear(enc, 1, d_norm, 0, lm_head, d_logits, 0, true);
-            if (prof_enabled) {
-                prof_flush(cb, enc, prof_lm_head_ms);
-                prof_steps += 1;
-            }
-            if (!need_full_logits) {
-                encode_argmax(enc, d_logits, d_argmax, 0, 1, cfg.vocab_size);
+            if (!need_full_logits && hs_active) {
+                hs_ran_this_chunk = true;
+                struct NcHsP { uint32_t V, K, max_surv, is_f16, row_offset; };
+                struct Exl3HsRefP { uint32_t N, K, max_surv; };
+                NcHsP hp{(uint32_t)cfg.vocab_size, (uint32_t)D, kHeadScreenMaxSurv, hs_is_exl3 ? 1u : 0u, 0u};
+                id<MTLBuffer> x_in = d_norm;
+                if (hs_is_exl3) {
+                    Exl3HadamardParams pp{1u, (uint32_t)D};
+                    [enc setComputePipelineState:p_exl3_pre_bf16];
+                    [enc setBuffer:d_norm offset:0 atIndex:0];
+                    [enc setBuffer:lm_head.exl3_suh offset:0 atIndex:1];
+                    [enc setBuffer:b_exl3_xh offset:0 atIndex:2];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)D / 128u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    x_in = b_exl3_xh;
+                }
+                [enc setComputePipelineState:p_hs_prep];
+                [enc setBuffer:x_in offset:0 atIndex:0];
+                [enc setBuffer:hs_xnorm offset:0 atIndex:1];
+                [enc setBuffer:hs_lmax offset:0 atIndex:2];
+                [enc setBuffer:hs_scnt offset:0 atIndex:3];
+                [enc setBuffer:hs_nf offset:0 atIndex:4];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_hs_pass1];
+                [enc setBuffer:x_in offset:0 atIndex:0];
+                [enc setBuffer:hs_q4 offset:0 atIndex:1];
+                [enc setBuffer:hs_sc offset:0 atIndex:2];
+                [enc setBuffer:hs_err offset:0 atIndex:3];
+                [enc setBuffer:hs_xnorm offset:0 atIndex:4];
+                [enc setBuffer:hs_yhat offset:0 atIndex:5];
+                [enc setBuffer:hs_lmax offset:0 atIndex:6];
+                [enc setBuffer:hs_nf offset:0 atIndex:7];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)cfg.vocab_size + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_hs_collect];
+                [enc setBuffer:hs_yhat offset:0 atIndex:0];
+                [enc setBuffer:hs_err offset:0 atIndex:1];
+                [enc setBuffer:hs_xnorm offset:0 atIndex:2];
+                [enc setBuffer:hs_lmax offset:0 atIndex:3];
+                [enc setBuffer:hs_nf offset:0 atIndex:4];
+                [enc setBuffer:hs_surv offset:0 atIndex:5];
+                [enc setBuffer:hs_scnt offset:0 atIndex:6];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)cfg.vocab_size + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                if (hs_is_exl3) {
+                    Exl3HsRefP rp{(uint32_t)cfg.vocab_size, (uint32_t)D, kHeadScreenMaxSurv};
+                    [enc setComputePipelineState:p_hs_exl3_uniq];
+                    [enc setBuffer:hs_surv offset:0 atIndex:0];
+                    [enc setBuffer:hs_scnt offset:0 atIndex:1];
+                    [enc setBuffer:hs_nf offset:0 atIndex:2];
+                    [enc setBuffer:hs_uniq_blk offset:0 atIndex:3];
+                    [enc setBuffer:hs_n_uniq offset:0 atIndex:4];
+                    [enc setBuffer:hs_surv_slot offset:0 atIndex:5];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    [enc setComputePipelineState:p_hs_exl3_eval];
+                    [enc setBuffer:b_exl3_xh offset:0 atIndex:0];
+                    [enc setBuffer:lm_head.exl3_trellis offset:0 atIndex:1];
+                    [enc setBuffer:lm_head.exl3_svh offset:0 atIndex:2];
+                    [enc setBuffer:hs_uniq_blk offset:0 atIndex:3];
+                    [enc setBuffer:hs_n_uniq offset:0 atIndex:4];
+                    [enc setBuffer:hs_blk_logits offset:0 atIndex:5];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(kHeadScreenMaxSurv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:p_hs_exl3_pick];
+                    [enc setBuffer:hs_surv offset:0 atIndex:0];
+                    [enc setBuffer:hs_scnt offset:0 atIndex:1];
+                    [enc setBuffer:hs_nf offset:0 atIndex:2];
+                    [enc setBuffer:hs_surv_slot offset:0 atIndex:3];
+                    [enc setBuffer:hs_blk_logits offset:0 atIndex:4];
+                    [enc setBuffer:d_argmax offset:0 atIndex:5];
+                    [enc setBuffer:hs_fb offset:0 atIndex:6];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:p_hs_refine_bf16];
+                    [enc setBuffer:d_norm offset:0 atIndex:0];
+                    [enc setBuffer:lm_head.bf16 offset:0 atIndex:1];
+                    [enc setBuffer:hs_surv offset:0 atIndex:2];
+                    [enc setBuffer:hs_scnt offset:0 atIndex:3];
+                    [enc setBuffer:hs_nf offset:0 atIndex:4];
+                    [enc setBuffer:d_argmax offset:0 atIndex:5];
+                    [enc setBuffer:hs_fb offset:0 atIndex:6];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                if (prof_enabled) {
+                    prof_flush(cb, enc, prof_lm_head_ms);
+                    prof_steps += 1;
+                }
+            } else {
+                encode_linear(enc, 1, d_norm, 0, lm_head, d_logits, 0, true);
+                if (prof_enabled) {
+                    prof_flush(cb, enc, prof_lm_head_ms);
+                    prof_steps += 1;
+                }
+                if (!need_full_logits) {
+                    encode_argmax(enc, d_logits, d_argmax, 0, 1, cfg.vocab_size);
+                }
             }
             if (defer_mtp_to_ring && T == 1) {
                 encode_mtp_tap_ring_push(enc, 1, D, d_norm, 0u);
@@ -4365,6 +4556,91 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
             impl->d_mqa_part_o = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * (size_t)cfg.head_dim * sizeof(float));
             impl->d_mqa_part_ml = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * 2u * sizeof(float));
             impl->d_attn_normed = impl->alloc_buf((size_t)Tmax * (size_t)cfg.gdp.out_dim() * 2u);
+        if (impl->p_gdp_wy_prep != nil && impl->p_gdp_wy_scan != nil && impl->p_gdp_wy_out != nil &&
+            cfg.gdp.qk_head_dim == 128 && cfg.gdp.v_head_dim == 64 && cfg.gdp.num_householder == 3) {
+            const uint32_t max_ch = (uint32_t)(Tmax + 15) / 16u;
+            impl->gdp_wy_max_chunks = max_ch;
+            impl->d_gdp_wy_u = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 64u * 2u);
+            impl->d_gdp_wy_w = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 128u * 2u);
+            impl->d_gdp_wy_k = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 128u * 2u);
+            impl->d_gdp_wy_g = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 16u * 4u);
+            impl->d_gdp_wy_s = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 64u * 128u * 2u);
+        }
+        if (head_screen && (D % 64) == 0 && (cfg.vocab_size % 128) == 0 &&
+            (impl->lm_head.is_exl3() || impl->lm_head.bf16 != nil)) {
+            const uint32_t V = (uint32_t)cfg.vocab_size;
+            const uint32_t G = (uint32_t)(D >> 6);
+            impl->hs_q4 = impl->alloc_buf((size_t)V * (size_t)G * 32u);
+            impl->hs_sc = impl->alloc_buf((size_t)V * (size_t)G * 2u);
+            impl->hs_err = impl->alloc_buf((size_t)V * 4u);
+            impl->hs_yhat = impl->alloc_buf((size_t)V * 4u);
+            impl->hs_xnorm = impl->alloc_buf(16u);
+            impl->hs_lmax = impl->alloc_buf(16u);
+            impl->hs_surv = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+            impl->hs_scnt = impl->alloc_buf(16u);
+            impl->hs_nf = impl->alloc_buf(16u);
+            impl->hs_fb = impl->alloc_buf(16u);
+            struct NcHsP { uint32_t V, K, max_surv, is_f16, row_offset; };
+            if (impl->lm_head.is_exl3()) {
+                const uint32_t bx2 = impl->lm_head.exl3_bits_x2;
+                impl->p_hs_exl3_unpack = impl->load_pso_const_u32("exl3_lm_head_unpack_post_chunk_f32", bx2);
+                impl->p_hs_exl3_uniq = impl->load_pso("exl3_lm_head_screen_unique_blocks");
+                impl->p_hs_exl3_eval = impl->load_pso_const_u32("exl3_lm_head_screen_eval_blocks", bx2);
+                impl->p_hs_exl3_pick = impl->load_pso("exl3_lm_head_screen_pick_argmax");
+                impl->hs_uniq_blk = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+                impl->hs_n_uniq = impl->alloc_buf(16u);
+                impl->hs_surv_slot = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+                impl->hs_blk_logits = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 128u * 4u);
+                const uint32_t chunk_blocks = 32u;
+                const uint32_t total_blocks = V >> 7u;
+                id<MTLBuffer> tmp_f32 = [impl->dev newBufferWithLength:(size_t)(chunk_blocks * 128u) * (size_t)D * 4u options:MTLResourceStorageModeShared];
+                struct Exl3UnpP { uint32_t block_start, num_blocks, N, K; };
+                for (uint32_t b0 = 0u; b0 < total_blocks; b0 += chunk_blocks) {
+                    uint32_t nb = std::min(chunk_blocks, total_blocks - b0);
+                    uint32_t nr = nb * 128u;
+                    Exl3UnpP up{b0, nb, V, (uint32_t)D};
+                    NcHsP qp{nr, (uint32_t)D, Impl::kHeadScreenMaxSurv, 1u, b0 * 128u};
+                    id<MTLCommandBuffer> qcb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> qenc = [qcb computeCommandEncoder];
+                    [qenc setComputePipelineState:impl->p_hs_exl3_unpack];
+                    [qenc setBuffer:impl->lm_head.exl3_trellis offset:0 atIndex:0];
+                    [qenc setBuffer:impl->lm_head.exl3_svh offset:0 atIndex:1];
+                    [qenc setBuffer:tmp_f32 offset:0 atIndex:2];
+                    [qenc setBytes:&up length:sizeof(up) atIndex:3];
+                    [qenc dispatchThreadgroups:MTLSizeMake((uint32_t)D >> 4u, nb, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [qenc setComputePipelineState:impl->p_hs_quant_f32];
+                    [qenc setBuffer:tmp_f32 offset:0 atIndex:0];
+                    [qenc setBuffer:impl->hs_q4 offset:0 atIndex:1];
+                    [qenc setBuffer:impl->hs_sc offset:0 atIndex:2];
+                    [qenc setBuffer:impl->hs_err offset:0 atIndex:3];
+                    [qenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                    [qenc dispatchThreadgroups:MTLSizeMake(nr, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [qenc endEncoding];
+                    impl->commit_and_wait(qcb);
+                }
+                impl->hs_is_exl3 = true;
+                impl->hs_active = true;
+            } else {
+                NcHsP qp{V, (uint32_t)D, Impl::kHeadScreenMaxSurv, 0u, 0u};
+                id<MTLCommandBuffer> qcb = [impl->queue commandBuffer];
+                id<MTLComputeCommandEncoder> qenc = [qcb computeCommandEncoder];
+                [qenc setComputePipelineState:impl->p_hs_quant_bf16];
+                [qenc setBuffer:impl->lm_head.bf16 offset:0 atIndex:0];
+                [qenc setBuffer:impl->hs_q4 offset:0 atIndex:1];
+                [qenc setBuffer:impl->hs_sc offset:0 atIndex:2];
+                [qenc setBuffer:impl->hs_err offset:0 atIndex:3];
+                [qenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                [qenc dispatchThreadgroups:MTLSizeMake(V, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [qenc endEncoding];
+                impl->commit_and_wait(qcb);
+                impl->hs_is_exl3 = false;
+                impl->hs_active = true;
+            }
+            fprintf(stderr, "[nemochonk-metal] Certified lossless Q4_G64 lm_head screen ready (V=%u, K=%d, %.1f MB, mode=%s)\n",
+                    V, D, (double)((size_t)V * (size_t)G * 34u) / (1024.0 * 1024.0),
+                    impl->hs_is_exl3 ? "exl3" : "bf16");
+        }
             impl->d_idx_qin = impl->alloc_buf((size_t)Tmax * (size_t)D * 2u);
             impl->d_idx_q = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.n_heads * (size_t)cfg.dsa.head_dim * 2u);
             impl->d_idx_k = impl->alloc_buf((size_t)Tmax * (size_t)cfg.dsa.head_dim * 2u);
@@ -5022,6 +5298,91 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         impl->d_mqa_part_o = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * (size_t)cfg.head_dim * sizeof(float));
         impl->d_mqa_part_ml = impl->alloc_buf(8u * (size_t)kMaxVerifyT * (size_t)cfg.n_heads * 2u * sizeof(float));
         impl->d_attn_normed = impl->alloc_buf((size_t)Tmax * (size_t)cfg.gdp.out_dim() * 2u);
+        if (impl->p_gdp_wy_prep != nil && impl->p_gdp_wy_scan != nil && impl->p_gdp_wy_out != nil &&
+            cfg.gdp.qk_head_dim == 128 && cfg.gdp.v_head_dim == 64 && cfg.gdp.num_householder == 3) {
+            const uint32_t max_ch = (uint32_t)(Tmax + 15) / 16u;
+            impl->gdp_wy_max_chunks = max_ch;
+            impl->d_gdp_wy_u = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 64u * 2u);
+            impl->d_gdp_wy_w = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 128u * 2u);
+            impl->d_gdp_wy_k = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 48u * 128u * 2u);
+            impl->d_gdp_wy_g = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 16u * 4u);
+            impl->d_gdp_wy_s = impl->alloc_buf((size_t)max_ch * (size_t)cfg.gdp.n_v_heads * 64u * 128u * 2u);
+        }
+        if (head_screen && (D % 64) == 0 && (cfg.vocab_size % 128) == 0 &&
+            (impl->lm_head.is_exl3() || impl->lm_head.bf16 != nil)) {
+            const uint32_t V = (uint32_t)cfg.vocab_size;
+            const uint32_t G = (uint32_t)(D >> 6);
+            impl->hs_q4 = impl->alloc_buf((size_t)V * (size_t)G * 32u);
+            impl->hs_sc = impl->alloc_buf((size_t)V * (size_t)G * 2u);
+            impl->hs_err = impl->alloc_buf((size_t)V * 4u);
+            impl->hs_yhat = impl->alloc_buf((size_t)V * 4u);
+            impl->hs_xnorm = impl->alloc_buf(16u);
+            impl->hs_lmax = impl->alloc_buf(16u);
+            impl->hs_surv = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+            impl->hs_scnt = impl->alloc_buf(16u);
+            impl->hs_nf = impl->alloc_buf(16u);
+            impl->hs_fb = impl->alloc_buf(16u);
+            struct NcHsP { uint32_t V, K, max_surv, is_f16, row_offset; };
+            if (impl->lm_head.is_exl3()) {
+                const uint32_t bx2 = impl->lm_head.exl3_bits_x2;
+                impl->p_hs_exl3_unpack = impl->load_pso_const_u32("exl3_lm_head_unpack_post_chunk_f32", bx2);
+                impl->p_hs_exl3_uniq = impl->load_pso("exl3_lm_head_screen_unique_blocks");
+                impl->p_hs_exl3_eval = impl->load_pso_const_u32("exl3_lm_head_screen_eval_blocks", bx2);
+                impl->p_hs_exl3_pick = impl->load_pso("exl3_lm_head_screen_pick_argmax");
+                impl->hs_uniq_blk = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+                impl->hs_n_uniq = impl->alloc_buf(16u);
+                impl->hs_surv_slot = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 4u);
+                impl->hs_blk_logits = impl->alloc_buf((size_t)Impl::kHeadScreenMaxSurv * 128u * 4u);
+                const uint32_t chunk_blocks = 32u;
+                const uint32_t total_blocks = V >> 7u;
+                id<MTLBuffer> tmp_f32 = [impl->dev newBufferWithLength:(size_t)(chunk_blocks * 128u) * (size_t)D * 4u options:MTLResourceStorageModeShared];
+                struct Exl3UnpP { uint32_t block_start, num_blocks, N, K; };
+                for (uint32_t b0 = 0u; b0 < total_blocks; b0 += chunk_blocks) {
+                    uint32_t nb = std::min(chunk_blocks, total_blocks - b0);
+                    uint32_t nr = nb * 128u;
+                    Exl3UnpP up{b0, nb, V, (uint32_t)D};
+                    NcHsP qp{nr, (uint32_t)D, Impl::kHeadScreenMaxSurv, 1u, b0 * 128u};
+                    id<MTLCommandBuffer> qcb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> qenc = [qcb computeCommandEncoder];
+                    [qenc setComputePipelineState:impl->p_hs_exl3_unpack];
+                    [qenc setBuffer:impl->lm_head.exl3_trellis offset:0 atIndex:0];
+                    [qenc setBuffer:impl->lm_head.exl3_svh offset:0 atIndex:1];
+                    [qenc setBuffer:tmp_f32 offset:0 atIndex:2];
+                    [qenc setBytes:&up length:sizeof(up) atIndex:3];
+                    [qenc dispatchThreadgroups:MTLSizeMake((uint32_t)D >> 4u, nb, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [qenc setComputePipelineState:impl->p_hs_quant_f32];
+                    [qenc setBuffer:tmp_f32 offset:0 atIndex:0];
+                    [qenc setBuffer:impl->hs_q4 offset:0 atIndex:1];
+                    [qenc setBuffer:impl->hs_sc offset:0 atIndex:2];
+                    [qenc setBuffer:impl->hs_err offset:0 atIndex:3];
+                    [qenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                    [qenc dispatchThreadgroups:MTLSizeMake(nr, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [qenc endEncoding];
+                    impl->commit_and_wait(qcb);
+                }
+                impl->hs_is_exl3 = true;
+                impl->hs_active = true;
+            } else {
+                NcHsP qp{V, (uint32_t)D, Impl::kHeadScreenMaxSurv, 0u, 0u};
+                id<MTLCommandBuffer> qcb = [impl->queue commandBuffer];
+                id<MTLComputeCommandEncoder> qenc = [qcb computeCommandEncoder];
+                [qenc setComputePipelineState:impl->p_hs_quant_bf16];
+                [qenc setBuffer:impl->lm_head.bf16 offset:0 atIndex:0];
+                [qenc setBuffer:impl->hs_q4 offset:0 atIndex:1];
+                [qenc setBuffer:impl->hs_sc offset:0 atIndex:2];
+                [qenc setBuffer:impl->hs_err offset:0 atIndex:3];
+                [qenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                [qenc dispatchThreadgroups:MTLSizeMake(V, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [qenc endEncoding];
+                impl->commit_and_wait(qcb);
+                impl->hs_is_exl3 = false;
+                impl->hs_active = true;
+            }
+            fprintf(stderr, "[nemochonk-metal] Certified lossless Q4_G64 lm_head screen ready (V=%u, K=%d, %.1f MB, mode=%s)\n",
+                    V, D, (double)((size_t)V * (size_t)G * 34u) / (1024.0 * 1024.0),
+                    impl->hs_is_exl3 ? "exl3" : "bf16");
+        }
 
         int max_idx_h = mtp.loaded ? std::max(cfg.dsa.n_heads, cfg.mtp.dsa_n_heads) : cfg.dsa.n_heads;
         int max_idx_d = mtp.loaded ? std::max(cfg.dsa.head_dim, cfg.mtp.dsa_head_dim) : cfg.dsa.head_dim;
@@ -6092,6 +6453,18 @@ int32_t NemoChonkModel::forward_and_greedy(const int32_t* h_tokens, int T, int s
             id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
             impl->encode_forward_chunk(cb, cfg, max_seq_len, spec_enabled, chunk, start_pos + offset, slot_id, is_last, false, false, false, nullptr, defer_ring);
             impl->commit_and_wait(cb);
+            if (is_last && impl->hs_ran_this_chunk) {
+                ++impl->hs_calls;
+                if (reinterpret_cast<const int32_t*>(impl->hs_fb.contents)[0] != 0) {
+                    ++impl->hs_fallbacks;
+                    id<MTLCommandBuffer> fb_cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> fb_enc = [fb_cb computeCommandEncoder];
+                    impl->encode_linear(fb_enc, 1, impl->d_norm, 0, impl->lm_head, impl->d_logits, 0, true);
+                    impl->encode_argmax(fb_enc, impl->d_logits, impl->d_argmax, 0, 1, cfg.vocab_size);
+                    [fb_enc endEncoding];
+                    impl->commit_and_wait(fb_cb);
+                }
+            }
             if (impl->df2_loaded && !is_last) {
                 commit_dspark_context(chunk, start_pos + offset, slot_id, 0);
                 impl->df2_precommitted_len[(size_t)slot_id] += chunk;

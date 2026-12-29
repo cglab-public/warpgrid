@@ -2432,7 +2432,7 @@ int main(int argc, char** argv) {
                     "  --export-expert-profile <file> Export online per-layer expert routing hit counters on shutdown\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
-                    "  --head-screen          Qwen4 CUDA certified lossless LM-head screen (keeps exact BF16 argmax parity)\n"
+                    "  --head-screen          Certified lossless LM-head screen (Qwen4 CUDA, NemoChonk Metal; keeps exact argmax parity)\n"
                     "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
                     "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
                     "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
@@ -4034,6 +4034,9 @@ int main(int argc, char** argv) {
             nmodel.eagle3_path = eagle3_path;
             nmodel.mtp_draft_vocab = mtp_draft_vocab;
             nmodel.draft_k = nc_opts.draft_k;
+#if defined(WARPGRID_METAL)
+            nmodel.head_screen = head_screen;
+#endif
             nmodel.dflash2_tree = dflash2_tree;
             nmodel.dflash2_tree_size = dflash2_tree_size;
             nmodel.mtp_tree = mtp_tree;

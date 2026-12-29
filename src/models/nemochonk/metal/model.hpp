@@ -47,6 +47,7 @@ public:
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
     bool fast_fp8 = false;
+    bool head_screen = false;
     bool draft_nvfp4 = false;
     bool spec_ngram = false;
     bool disable_vision = false;
