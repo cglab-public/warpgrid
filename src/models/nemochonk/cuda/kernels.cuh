@@ -13,7 +13,8 @@ void launch_nemochonk_embed_broadcast(
     int T,
     int dim,
     int num_residuals,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int vocab_size = 0);
 
 void launch_nemochonk_wide_residual_read_rmsnorm(
     const __nv_bfloat16* streams,
@@ -404,7 +405,8 @@ void launch_nemochonk_embed_rows(
     __nv_bfloat16* out,
     int T,
     int dim,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int vocab_size = 0);
 
 void launch_nemochonk_concat_2d_bf16(
     const __nv_bfloat16* a,

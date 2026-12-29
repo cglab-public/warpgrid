@@ -1,5 +1,6 @@
 #include "dflash2/cuda/kernels.cuh"
 #include <cmath>
+#include <stdexcept>
 
 namespace ink::dflash2_cuda {
 namespace {
@@ -359,7 +360,8 @@ __global__ void store_ring_kv_batch_kernel(
     const int t = idx / kv_dim;
     const int d = idx % kv_dim;
     const int slot = d_slot_arr[t];
-    const int pos = d_pos_arr[t] % cap;
+    if (slot < 0) return;
+    const int pos = ((d_pos_arr[t] % cap) + cap) % cap;
     const size_t dst = ((size_t)slot * (size_t)cap + (size_t)pos) * (size_t)kv_dim + (size_t)d;
     k_cache_base[dst] = k_in[idx];
     v_cache_base[dst] = v_in[idx];
@@ -742,8 +744,13 @@ __device__ __forceinline__ void df2_warp_offer(
             df2_minheap_push(hv, hi, K_eff, cv, ci);
         }
     }
-    min_v = __shfl_sync(0xFFFFFFFFu, hv[0], 0);
-    min_i = __shfl_sync(0xFFFFFFFFu, hi[0], 0);
+    __syncwarp(0xFFFFFFFFu);
+    // Only lane 0 reads the heap head; broadcast from lane 0 so other lanes never touch the
+    // heap slots written by df2_minheap_push.
+    const float hv0 = (lane == 0) ? hv[0] : 0.0f;
+    const int32_t hi0 = (lane == 0) ? hi[0] : 0;
+    min_v = __shfl_sync(0xFFFFFFFFu, hv0, 0);
+    min_i = __shfl_sync(0xFFFFFFFFu, hi0, 0);
 }
 
 __device__ __forceinline__ float df2_load_logit_val(const float* p, int idx) {
@@ -953,7 +960,13 @@ __global__ void merge_topk_f32_kernel(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int total_cand = tp_size * K;
-    if (total_cand <= 0 || total_cand > kMaxCand) return;
+    if (total_cand <= 0 || total_cand > kMaxCand) {
+        for (int k = tid; k < K; k += blockDim.x) {
+            out_vals[(size_t)m * (size_t)K + (size_t)k] = -1e30f;
+            out_ids[(size_t)m * (size_t)K + (size_t)k] = 0;
+        }
+        return;
+    }
 
     __shared__ float s_v[kMaxCand];
     __shared__ int32_t s_i[kMaxCand];
@@ -1835,6 +1848,9 @@ void launch_merge_topk_f32(
     int tp_size,
     cudaStream_t stream) {
     if (M <= 0 || K <= 0 || tp_size <= 0) return;
+    if ((long long)tp_size * (long long)K > 512LL) {
+        throw std::invalid_argument("launch_merge_topk_f32: tp_size*K exceeds 512 candidates");
+    }
     merge_topk_f32_kernel<<<M, 256, 0, stream>>>(all_packed, out_vals, out_ids, M, K, tp_size);
 }
 

@@ -1070,7 +1070,13 @@ protected:
     template <typename ReqPtr>
     void prune_cancelled_pending_locked(std::deque<ReqPtr>& pending) {
         for (auto it = pending.begin(); it != pending.end(); ) {
-            if ((*it)->cancelled.load(std::memory_order_relaxed)) {
+            bool is_cancelled = false;
+            if constexpr (requires { (*it)->check_cancelled(); }) {
+                is_cancelled = (*it)->check_cancelled();
+            } else {
+                is_cancelled = (*it)->cancelled.load(std::memory_order_relaxed);
+            }
+            if (is_cancelled) {
                 metrics_.on_dequeue();
                 (*it)->mark_done();
                 it = pending.erase(it);

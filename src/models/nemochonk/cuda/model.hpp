@@ -341,6 +341,15 @@ public:
     uint8_t* kv_pool_mtp_kv = nullptr;
     std::vector<__nv_bfloat16*> kv_pool_df2_k;
     std::vector<__nv_bfloat16*> kv_pool_df2_v;
+    bool paged_kv = false;
+    int32_t* d_block_tables = nullptr;
+    int d_block_tables_stride = 0;
+    const int32_t* slot_block_table_dev(int slot_id) const {
+        return (paged_kv && d_block_tables)
+            ? d_block_tables + (size_t)slot_id * (size_t)d_block_tables_stride
+            : nullptr;
+    }
+    void clear_slot_block_table(int slot_id) { set_slot_block_table(slot_id, nullptr, 0); }
     std::vector<NemoChonkCudaBoundarySnapshot> snapshots;
     std::vector<NgramSuffixDrafter> ngram_drafters;
     std::vector<__nv_bfloat16**> d_gdp_q_conv_ptrs;
@@ -406,6 +415,8 @@ public:
     uint8_t* d_idx_q_fp8 = nullptr;
     float* d_idx_w_scaled = nullptr;
     float* d_idx_scores = nullptr;
+    int idx_score_rows = 0;
+    size_t idx_scores_alloc_bytes = 0;
     int32_t* d_topk_indices = nullptr;
     float* d_dsa_splitk_out = nullptr;
     float* d_dsa_splitk_ml = nullptr;
@@ -519,6 +530,7 @@ public:
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
     void save_boundary_snapshot(int slot_id, int snap_id) override;
     void restore_boundary_snapshot(int slot_id, int snap_id) override;
+    bool restore_boundary_snapshot_checked(int slot_id, int snap_id);
     int dspark_swa_window() const { return df2.loaded ? df2.swa_window : 0; }
     int dspark_kv_capacity() const { return df2.loaded ? df2.max_kv_cap : 0; }
     int max_dspark_slots() const override { return (df2.loaded || mtp.loaded || spec_ngram) ? max_slots : 0; }
@@ -595,6 +607,8 @@ public:
     int vision_merge_size() const { return cfg.vision.spatial_merge_size; }
     void clear_slot_vision(int slot_id);
     void clear_slot_vision_local(int slot_id);
+    void note_graph_capture_failure(const char* what);
+    uint64_t graph_capture_failures = 0;
     void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
                              const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     void prepare_slot_vision_local(int slot_id, const std::vector<PreprocessedImage>& images,
@@ -626,7 +640,16 @@ public:
     using ModelBackend::forward_batch_decode_sampled;
     using ModelBackend::forward_verify_sampled;
     using ModelBackend::forward_batch_verify_sampled;
-    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    void draft_tokens_batch(const int32_t* anchor_toks, const int32_t* anchor_pos,
+                            const int32_t* slots, int S, int num_draft, int32_t* h_out_drafts,
+                            const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens(anchor_toks[s], anchor_pos[s], num_draft,
+                         h_out_drafts + (size_t)s * (size_t)num_draft, slots[s],
+                         sel_params ? (sel_params + s) : nullptr,
+                         h_out_q ? (h_out_q + (size_t)s * (size_t)num_draft) : nullptr);
+        }
+    }
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens) override {
@@ -727,7 +750,7 @@ private:
     void run_mtp_step(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, __nv_bfloat16* d_out_h, int32_t* d_out_tok, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr, const uint32_t* d_tree_ancestor_mask_ptr = nullptr);
     void run_mtp_topk16(int M);
     void run_mtp_kv_commit(int T, int mtp_pos, const int32_t* d_toks, const __nv_bfloat16* d_prev_h, int slot_id, const int32_t* d_mtp_pos_ptr = nullptr);
-    void execute_verify_commit_draft_local(const int32_t* h_verify_in, int T, int start_pos, int next_B, int32_t* h_verify_out, int32_t* h_next_drafts, int slot_id);
+    bool execute_verify_commit_draft_local(const int32_t* h_verify_in, int T, int start_pos, int next_B, int32_t* h_verify_out, int32_t* h_next_drafts, int slot_id);
     void execute_draft_local(const int32_t* h_prefix, int n_prefix, int anchor_pos, int num_mtp, int32_t* h_out_drafts, int slot_id);
     void execute_draft_sampled_local(int32_t anchor_tok, int anchor_pos, int num_mtp, const DFlash2SelectParams& sel_params, int32_t* h_out_drafts, DraftTokenDist* h_out_q, int slot_id);
     void execute_draft_mtp_tree_local(int32_t anchor_tok, int anchor_pos, int tree_size, const DFlash2SelectParams* sel_params, DFlash2TreeResult* h_out_tree, int slot_id);
@@ -743,7 +766,7 @@ private:
     void execute_reset_cache_local(int slot_id);
     void execute_set_slot_block_table_local(int slot_id, const int32_t* blocks, int num_blocks);
     void execute_save_boundary_snapshot_local(int slot_id, int snap_id);
-    void execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
+    bool execute_restore_boundary_snapshot_local(int slot_id, int snap_id);
     int32_t execute_forward_greedy_local(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     void execute_forward_logits_local(const int32_t* h_tokens, int T, int start_pos, std::vector<float>* h_logits, int slot_id);
 };

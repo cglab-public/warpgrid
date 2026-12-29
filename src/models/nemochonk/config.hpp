@@ -1418,7 +1418,8 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     bool disable_prefix_cache = false,
     int env_snapshots = -1,
     double env_prefix_gb = -1.0,
-    size_t df2_kv_row_bytes = 0u) {
+    size_t df2_kv_row_bytes = 0u,
+    bool unified_memory = false) {
     NemoChonkCudaPrefixCachePlan out{};
     if (disable_prefix_cache || kv_block_size <= 0 || max_seq_len <= 0 || max_slots <= 0) return out;
     if (env_snapshots == 0) return out;
@@ -1438,8 +1439,25 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     if (out.bytes_per_kv_block == 0u || out.one_snap_bytes == 0u) return out;
 
     constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
-    constexpr size_t kReserveCap = 2ull * kGiB;
-    out.reserve_bytes = std::min(kReserveCap, free_vram_bytes / 3u);
+    constexpr size_t kMinReserve = 12ull * kGiB;
+    constexpr size_t kUmaMinReserve = 6ull * kGiB;
+    if (unified_memory && free_vram_bytes <= kUmaMinReserve) return out;
+    const int blocks_per_seq_pre = (max_seq_len + kv_block_size - 1) / kv_block_size;
+    const size_t desired_blocks_pre = (size_t)std::max(blocks_per_seq_pre, max_slots * blocks_per_seq_pre);
+    size_t reserve_target = std::min(std::max(kMinReserve, free_vram_bytes / 8u), free_vram_bytes / 3u);
+    if (unified_memory) {
+        reserve_target = std::max(reserve_target, kUmaMinReserve);
+    }
+    {
+        const size_t need = desired_blocks_pre * out.bytes_per_kv_block + out.one_snap_bytes;
+        const size_t usable_if_kept = (free_vram_bytes > reserve_target) ? (free_vram_bytes - reserve_target) : 0u;
+        if ((usable_if_kept * 3u) / 4u < need) {
+            reserve_target = unified_memory
+                ? kUmaMinReserve
+                : std::min<size_t>((size_t)(2ull * kGiB), free_vram_bytes / 3u);
+        }
+    }
+    out.reserve_bytes = reserve_target;
     const size_t usable_bytes = (free_vram_bytes > out.reserve_bytes) ? (free_vram_bytes - out.reserve_bytes) : 0u;
     const size_t prefix_budget_bytes = (usable_bytes * 3u) / 4u;
 
@@ -1475,7 +1493,8 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     const size_t rem_for_pool_bytes = (prefix_budget_bytes > snap_total_bytes)
         ? (prefix_budget_bytes - snap_total_bytes)
         : max_pool_by_usable;
-    size_t cap_bytes = std::min(std::max((size_t)(4ull * kGiB), min_pool_bytes), rem_for_pool_bytes);
+    const size_t desired_pool_bytes = (size_t)desired_blocks * out.bytes_per_kv_block;
+    size_t cap_bytes = std::min(std::max((size_t)(4ull * kGiB), desired_pool_bytes), rem_for_pool_bytes);
     if (env_prefix_gb > 0.0 && std::isfinite(env_prefix_gb)) {
         const double req_bytes_d = std::max(0.25, env_prefix_gb) * (double)kGiB;
         const size_t req_bytes = (req_bytes_d >= (double)max_pool_by_usable)

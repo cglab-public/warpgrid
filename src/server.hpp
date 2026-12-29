@@ -24,6 +24,27 @@
 
 namespace ink {
 
+inline constexpr int kMinSharedActivePrefixTokens = 2048;
+inline constexpr int64_t kMaxSharedPrefixDeferMs = 30000;
+
+inline bool should_defer_for_active_prefill(
+    bool prefix_cache_enabled,
+    bool draining,
+    bool active_prefill_done,
+    bool active_cancelled,
+    int lcp,
+    int cache_hit,
+    int active_pos,
+    int64_t elapsed_ms,
+    int64_t max_defer_ms = kMaxSharedPrefixDeferMs) {
+    if (!prefix_cache_enabled || draining) return false;
+    if (active_prefill_done || active_cancelled) return false;
+    if (lcp < kMinSharedActivePrefixTokens || lcp <= cache_hit) return false;
+    if (active_pos >= lcp) return false;
+    if (max_defer_ms > 0 && elapsed_ms >= max_defer_ms) return false;
+    return true;
+}
+
 template <typename M>
 inline bool try_forward_and_sample_tail_compat(M& model, const int32_t* toks, int len, int pos,
                                                float temp, float top_p, int top_k, float min_p,
@@ -141,6 +162,8 @@ class OpenAIServer : public HttpServerBase {
         bool in_place_hit = false;
         int shared_checkpoint_pos = 0;
         int system_checkpoint_pos = 0;
+        bool shared_defer_started = false;
+        std::chrono::steady_clock::time_point shared_defer_since{};
         bool prefill_initialized = false;
         bool prefill_done = false;
         bool can_commit_ds = false;
@@ -426,6 +449,153 @@ class OpenAIServer : public HttpServerBase {
             return false;
         };
 
+#if !defined(WARPGRID_ROCM) && !defined(WARPGRID_METAL)
+        {
+            const char* skip_wu = std::getenv("WARPGRID_SKIP_WARMUP");
+            bool do_warmup = !(skip_wu && skip_wu[0] == '1' && skip_wu[1] == 0);
+            if constexpr (requires {
+                    model_.forward_and_greedy((const int32_t*)nullptr, 1, 0, 0);
+                    model_.commit_dspark_context(1, 0, 0);
+                    model_.draft_tokens(0, 0, 1, (int32_t*)nullptr, 0);
+                    model_.forward_batch_decode_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                       (const int32_t*)nullptr, 2, (int32_t*)nullptr);
+                    model_.forward_verify_greedy((const int32_t*)nullptr, 2, 1, (int32_t*)nullptr);
+                    model_.forward_batch_verify_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                       (const int32_t*)nullptr, 1, 2, (int32_t*)nullptr);
+                    model_.reset_cache(0);
+                    model_.supports_dspark_tree();
+                    model_.has_dspark_confidence();
+                    model_.max_dspark_slots();
+                    model_.max_batch_tokens;
+                    model_.max_seq_len;
+                    model_.draft_k;
+                    model_.dflash2_dir;
+                }) {
+            if (do_warmup && max_slots > 0 && model_.max_seq_len > 1) {
+                try {
+                    int max_wu_t = std::min({kMaxDraftTokens,
+                                             model_.draft_k > 0 ? (model_.draft_k + 1) : 1,
+                                             model_.max_batch_tokens, std::max(0, model_.max_seq_len - 1)});
+                    int wu_b = std::min({kMaxDraftTokens, model_.draft_k, model_.max_batch_tokens,
+                                         std::max(0, model_.max_seq_len - 1)});
+                    if (max_wu_t >= 1) {
+                        std::vector<int32_t> w_toks((size_t)std::max(kMaxDraftTokens, 32), 1);
+                        std::vector<int32_t> w_out((size_t)std::max(kMaxDraftTokens, 32), 0);
+                        std::vector<int32_t> w_drafts((size_t)std::max(kMaxDraftTokens, 32), 0);
+                        bool wu_blocks_ok = true;
+                        for (int ws = 0; ws < max_slots; ++ws) {
+                            if (!ensure_blocks(ws, max_wu_t + 2)) { wu_blocks_ok = false; break; }
+                        }
+                        if (wu_blocks_ok) {
+                            auto t_wu0 = std::chrono::steady_clock::now();
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                for (int rep = 0; rep < 2; ++rep) {
+                                    model_.forward_and_greedy(w_toks.data(), 1, 0, ws);
+                                }
+                                model_.commit_dspark_context(1, 0, ws);
+                            }
+                            if (wu_b >= 1) {
+                                for (int ws = 0; ws < max_slots; ++ws) {
+                                    for (int wb = 1; wb <= wu_b; ++wb) {
+                                        for (int rep = 0; rep < 2; ++rep) {
+                                            model_.draft_tokens(w_toks[0], 1, wb, w_drafts.data(), ws);
+                                        }
+                                    }
+                                }
+                                if constexpr (requires(ModelT& m, const DFlash2SelectParams& sp, int32_t* d,
+                                                       DraftTokenDist* q, int s) {
+                                        m.draft_mtp_sampled_tokens(0, 0, 1, sp, d, q, s);
+                                        m.supports_mtp_sampled_draft();
+                                    }) {
+                                    if (model_.supports_mtp_sampled_draft()) {
+                                        DFlash2SelectParams wsp{};
+                                        wsp.inv_temp = 1.0f;
+                                        wsp.top_p = 1.0f;
+                                        std::vector<int32_t> wsd((size_t)std::max(kMaxDraftTokens, 32), 0);
+                                        std::vector<DraftTokenDist> wsq((size_t)std::max(kMaxDraftTokens, 32));
+                                        for (int ws = 0; ws < max_slots; ++ws) {
+                                            for (int wb = 1; wb <= wu_b; ++wb) {
+                                                for (int rep = 0; rep < 2; ++rep) {
+                                                    model_.draft_mtp_sampled_tokens(w_toks[0], 1, wb, wsp,
+                                                                                    wsd.data(), wsq.data(), ws);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            std::mt19937 w_rng(112358u);
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                for (int wt = 2; wt <= max_wu_t; ++wt) {
+                                    for (int rep = 0; rep < 2; ++rep) {
+                                        if constexpr (requires {
+                                                model_.forward_batch_verify_greedy((const int32_t*)nullptr, (const int32_t*)nullptr,
+                                                                                   (const int32_t*)nullptr, 1, 2, (int32_t*)nullptr); }) {
+                                            int32_t w_slot = ws;
+                                            int32_t w_pos = 1;
+                                            model_.forward_batch_verify_greedy(w_toks.data(), &w_slot, &w_pos, 1, wt, w_out.data());
+                                        } else {
+                                            model_.forward_verify_greedy(w_toks.data(), wt, 1, w_out.data());
+                                        }
+                                    }
+                                    if constexpr (requires(ModelT& m, const int32_t* t, int n, int p, float temp,
+                                                           float top_p, std::mt19937& rng, int slot) {
+                                            m.forward_verify_sampled(t, n, p, temp, top_p, rng, nullptr, 0,
+                                                                     nullptr, 0.0f, nullptr, slot);
+                                        }) {
+                                        for (int rep = 0; rep < 2; ++rep) {
+                                            (void)model_.forward_verify_sampled(
+                                                w_toks.data(), wt, 1, 0.0f, 1.0f, w_rng, nullptr, 0,
+                                                nullptr, 0.0f, nullptr, ws);
+                                        }
+                                    }
+                                }
+                            }
+                            int w_batch_cap = std::min({max_slots, model_.max_batch_tokens, 8});
+                            for (int wbatch = 2; wbatch <= w_batch_cap; ++wbatch) {
+                                std::vector<int32_t> b_toks((size_t)wbatch, 1), b_slots((size_t)wbatch, 0),
+                                                           b_pos((size_t)wbatch, 0), b_out((size_t)wbatch, 0);
+                                for (int i = 0; i < wbatch; ++i) b_slots[(size_t)i] = i;
+                                for (int rep = 0; rep < 2; ++rep) {
+                                    model_.forward_batch_decode_greedy(b_toks.data(), b_slots.data(), b_pos.data(), wbatch, b_out.data());
+                                }
+                            }
+                            if constexpr (requires(ModelT& m, const int32_t* t, std::vector<float>& l, int s, int p) {
+                                    m.forward_logits(t, 1, p, l, s);
+                                }) {
+                                for (int ws = 0; ws < max_slots; ++ws) {
+                                    std::vector<float> w_logits;
+                                    for (int rep = 0; rep < 2; ++rep) {
+                                        model_.forward_logits(w_toks.data(), 1, 0, w_logits, ws);
+                                    }
+                                }
+                            }
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                model_.reset_cache(ws);
+                                release_slot(ws, false);
+                            }
+                            double wu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wu0).count();
+                            fprintf(stderr, "[server] warmed up & captured decode/spec CUDA graphs (slots=%d, T=1..%d, draft B=%d, batch B=2..%d) in %.1f ms\n",
+                                    max_slots, max_wu_t, wu_b, w_batch_cap, wu_ms);
+                        } else {
+                            for (int ws = 0; ws < max_slots; ++ws) {
+                                if (!slot_blocks[ws].empty()) release_slot(ws, false);
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    fprintf(stderr, "[server] startup warmup skipped: %s\n", e.what());
+                    for (int ws = 0; ws < max_slots; ++ws) {
+                        try {
+                            if (!slot_blocks[ws].empty()) release_slot(ws, false);
+                        } catch (...) {}
+                    }
+                }
+            }
+            }
+        }
+#endif
+
         VcapCostTracker vcap_cost_tracker;
         int long_prompt_waits = 0;
 
@@ -487,6 +657,9 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (active.empty() && pending_.empty() && !pending_reap_.empty()) continue;
                 prune_cancelled_pending_locked(pending_);
+                const bool pc_enabled = (model_.num_snapshots > 0 && model_.num_kv_blocks > 0);
+                const bool is_draining = draining_.load(std::memory_order_acquire);
+                const auto admit_now = std::chrono::steady_clock::now();
                 while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
@@ -527,6 +700,45 @@ class OpenAIServer : public HttpServerBase {
                             hit = std::max(0, best_s_hit);
                         } else {
                             hit = prefix_cache.peek_prefix_hit(cview);
+                            bool deferred = false;
+                            const int64_t defer_elapsed_ms = pending_[i]->shared_defer_started
+                                ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      admit_now - pending_[i]->shared_defer_since).count()
+                                : 0;
+                            for (auto& ar : active) {
+                                int lcp = compute_lcp_aligned(cview, ar->cache_keys);
+                                if (should_defer_for_active_prefill(
+                                        pc_enabled,
+                                        is_draining,
+                                        ar->prefill_done,
+                                        ar->cancelled.load(std::memory_order_relaxed),
+                                        lcp,
+                                        hit,
+                                        ar->pos,
+                                        defer_elapsed_ms)) {
+                                    if (ar->prefill_initialized) {
+                                        if (lcp < (int)ar->prompt_ids.size()) {
+                                            auto it = std::lower_bound(
+                                                ar->cp_positions.begin() + (ptrdiff_t)ar->cp_idx,
+                                                ar->cp_positions.end(), lcp);
+                                            if (it == ar->cp_positions.end() || *it != lcp) {
+                                                ar->cp_positions.insert(it, lcp);
+                                            }
+                                        }
+                                    } else if (lcp > ar->shared_checkpoint_pos) {
+                                        ar->shared_checkpoint_pos = lcp;
+                                    }
+                                    deferred = true;
+                                    break;
+                                }
+                            }
+                            if (deferred) {
+                                if (!pending_[i]->shared_defer_started) {
+                                    pending_[i]->shared_defer_started = true;
+                                    pending_[i]->shared_defer_since = admit_now;
+                                }
+                                continue;
+                            }
                         }
                         int rem = (int)pending_[i]->prompt_ids.size() - hit;
                         if (rem < best_rem) {
@@ -536,6 +748,7 @@ class OpenAIServer : public HttpServerBase {
                             best_slot = chosen_slot;
                         }
                     }
+                    if (best_rem == std::numeric_limits<int>::max()) break;
 
                     auto req = pending_[best_idx];
                     const auto& req_cview = req->cache_keys;
@@ -671,7 +884,9 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     bool restore_ok = true;
-                    if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
+                    if constexpr (requires { model_.restore_boundary_snapshot_checked(r->slot_id, hsid); }) {
+                        restore_ok = model_.restore_boundary_snapshot_checked(r->slot_id, hsid);
+                    } else if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
                         restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
                     } else {
                         model_.restore_boundary_snapshot(r->slot_id, hsid);

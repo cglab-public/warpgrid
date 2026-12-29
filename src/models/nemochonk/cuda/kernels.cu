@@ -51,9 +51,11 @@ __global__ void nemochonk_embed_broadcast_kernel(
     const __nv_bfloat16* __restrict__ tok_emb,
     __nv_bfloat16* __restrict__ streams,
     int dim,
-    int num_residuals) {
+    int num_residuals,
+    int vocab_size) {
     int t = blockIdx.x;
     int tid = tok_ids[t];
+    if (vocab_size > 0 && (tid < 0 || tid >= vocab_size)) tid = 0;
     const __nv_bfloat16* src = tok_emb + (int64_t)tid * dim;
     __nv_bfloat16* dst_base = streams + (int64_t)t * num_residuals * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -2148,9 +2150,11 @@ __global__ void nemochonk_embed_rows_kernel(
     const int32_t* __restrict__ tok_ids,
     const __nv_bfloat16* __restrict__ tok_emb,
     __nv_bfloat16* __restrict__ out,
-    int dim) {
+    int dim,
+    int vocab_size) {
     int t = blockIdx.x;
     int tid = tok_ids[t];
+    if (vocab_size > 0 && (tid < 0 || tid >= vocab_size)) tid = 0;
     const __nv_bfloat16* src = tok_emb + (int64_t)tid * dim;
     __nv_bfloat16* dst = out + (int64_t)t * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -2194,8 +2198,9 @@ void launch_nemochonk_embed_broadcast(
     int T,
     int dim,
     int num_residuals,
-    cudaStream_t stream) {
-    nemochonk_embed_broadcast_kernel<<<T, 256, 0, stream>>>(tok_ids, tok_emb, streams, dim, num_residuals);
+    cudaStream_t stream,
+    int vocab_size) {
+    nemochonk_embed_broadcast_kernel<<<T, 256, 0, stream>>>(tok_ids, tok_emb, streams, dim, num_residuals, vocab_size);
 }
 
 void launch_nemochonk_wide_residual_read_rmsnorm(
@@ -2849,8 +2854,9 @@ void launch_nemochonk_embed_rows(
     __nv_bfloat16* out,
     int T,
     int dim,
-    cudaStream_t stream) {
-    nemochonk_embed_rows_kernel<<<T, 256, 0, stream>>>(tok_ids, tok_emb, out, dim);
+    cudaStream_t stream,
+    int vocab_size) {
+    nemochonk_embed_rows_kernel<<<T, 256, 0, stream>>>(tok_ids, tok_emb, out, dim, vocab_size);
 }
 
 void launch_nemochonk_concat_2d_bf16(

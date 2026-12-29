@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -505,7 +506,7 @@ static void test_dsa_indexer_and_sparse_mqa() {
     float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
-    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
     ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_kv_cache, T, 0, nullptr, head_dim, 0.0f, 0);
     ink::launch_nemochonk_sparse_mqa_attn(d_q, d_kv_cache, d_topk, d_out, T, n_heads, head_dim, topk, 1.0f / 16.0f, 0);
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -699,7 +700,7 @@ static void test_dsa_indexer_topk_exceeds_seq() {
     float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
     ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
     ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
-    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<int32_t> got_topk(T * topk);
@@ -715,6 +716,68 @@ static void test_dsa_indexer_topk_exceeds_seq() {
     cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
     cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_iw_sc); cudaFree(d_scores); cudaFree(d_topk);
     printf("[PASS] test_dsa_indexer_topk_exceeds_seq\n");
+    ++g_pass;
+}
+
+static void test_dsa_indexer_tiled_score_rows() {
+    // T > score_rows exercises the tiled score/select path (prefill T up to max_chunk).
+    const int T = 600, idx_heads = 4, idx_dim = 128, topk = 16, max_seq = 1024, rows = 256;
+    std::mt19937 rng(654);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<__nv_bfloat16> h_iq(T * idx_heads * idx_dim), h_ik(T * idx_dim), h_iw(T * idx_heads);
+    std::vector<__nv_bfloat16> h_knw(idx_dim, f32_to_bf16(1.0f)), h_knb(idx_dim, f32_to_bf16(0.0f));
+    for (auto& x : h_iq) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iw) x = f32_to_bf16(1.0f);
+    __nv_bfloat16 *d_iq, *d_ik, *d_iw, *d_knw, *d_knb;
+    uint8_t *d_iq_fp8, *d_ik_cache;
+    float *d_iw_sc, *d_scores;
+    int32_t *d_topk_ref, *d_topk_tiled;
+    CHECK_CUDA(cudaMalloc(&d_iq, h_iq.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_ik, h_ik.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iw, h_iw.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_knw, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_knb, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq_fp8, (size_t)T * idx_heads * idx_dim));
+    CHECK_CUDA(cudaMalloc(&d_ik_cache, (size_t)max_seq * ink::kNemoChonkIndexerRowBytes));
+    CHECK_CUDA(cudaMalloc(&d_iw_sc, (size_t)T * idx_heads * 4));
+    CHECK_CUDA(cudaMalloc(&d_scores, (size_t)std::max(T, rows) * max_seq * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_ref, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_tiled, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knw, h_knw.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knb, h_knb.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_ik_cache, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_ref, T, 0, nullptr,
+                                             idx_heads, idx_dim, topk, max_seq, 0, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemset(d_scores, 0xFF, (size_t)rows * max_seq * 4));
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_tiled, T, 0, nullptr,
+                                             idx_heads, idx_dim, topk, max_seq, rows, 0);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<int32_t> ref(T * topk), tiled(T * topk);
+    CHECK_CUDA(cudaMemcpy(ref.data(), d_topk_ref, ref.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(tiled.data(), d_topk_tiled, tiled.size() * 4, cudaMemcpyDeviceToHost));
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        std::vector<int32_t> ra(ref.begin() + (size_t)t * topk, ref.begin() + (size_t)(t + 1) * topk);
+        std::vector<int32_t> rb(tiled.begin() + (size_t)t * topk, tiled.begin() + (size_t)(t + 1) * topk);
+        std::sort(ra.begin(), ra.end());
+        std::sort(rb.begin(), rb.end());
+        if (ra != rb) { ok = false; fprintf(stderr, "FAIL tiled topk row %d\n", t); break; }
+        for (int i = 0; i < topk; ++i) {
+            if (rb[(size_t)i] < -1 || rb[(size_t)i] >= t + 1) { ok = false; fprintf(stderr, "FAIL tiled idx row %d: %d\n", t, rb[(size_t)i]); break; }
+        }
+    }
+    cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_knw); cudaFree(d_knb);
+    cudaFree(d_iq_fp8); cudaFree(d_ik_cache); cudaFree(d_iw_sc); cudaFree(d_scores);
+    cudaFree(d_topk_ref); cudaFree(d_topk_tiled);
+    if (!ok) { ++g_fail; return; }
+    printf("[PASS] test_dsa_indexer_tiled_score_rows\n");
     ++g_pass;
 }
 
@@ -1905,10 +1968,10 @@ static void test_dsa_tree_indexer_masking() {
 
     ink::launch_nemochonk_indexer_score_topk(
         d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_fast,
-        T, base_pos, nullptr, idx_heads, idx_dim, topk_fast, max_seq, 0, nullptr, nullptr, d_amask);
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_fast, max_seq, 0, 0, nullptr, nullptr, d_amask);
     ink::launch_nemochonk_indexer_score_topk(
         d_iq_fp8, d_iw_sc, d_ik_cache, d_scores, d_topk_long,
-        T, base_pos, nullptr, idx_heads, idx_dim, topk_long, max_seq, 0, nullptr, nullptr, d_amask);
+        T, base_pos, nullptr, idx_heads, idx_dim, topk_long, max_seq, 0, 0, nullptr, nullptr, d_amask);
     CHECK_CUDA(cudaDeviceSynchronize());
 
     std::vector<int32_t> got_fast(T * topk_fast), got_long(T * topk_long);
@@ -2387,12 +2450,239 @@ static void test_nemochonk_cuda_prefix_cache_snapshot_roundtrip() {
     cudaFree(d_pool_idx); cudaFree(d_pool_kv);
 }
 
+static void test_nemochonk_paged_kv_block_tables() {
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    const int max_seq = 128;
+    const int n_blocks = max_seq / ink::kNemoChonkKvBlockSize;
+    const int idx_heads = 4, idx_dim = 128, head_dim = 256, topk = 8;
+    const int T = 72;  // crosses the 64-token block boundary
+
+    std::vector<__nv_bfloat16> h_q((size_t)T * 4 * head_dim), h_k((size_t)T * head_dim), h_v((size_t)T * head_dim);
+    std::vector<__nv_bfloat16> h_iq((size_t)T * idx_heads * idx_dim), h_ik((size_t)T * idx_dim), h_iw((size_t)T * idx_heads);
+    std::vector<__nv_bfloat16> h_knw((size_t)idx_dim), h_knb((size_t)idx_dim);
+    for (auto& x : h_q) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_k) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_v) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iq) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_ik) x = f32_to_bf16(dist(rng));
+    for (auto& x : h_iw) x = f32_to_bf16(0.5f + dist(rng));
+    for (auto& x : h_knw) x = f32_to_bf16(1.0f);
+    for (auto& x : h_knb) x = f32_to_bf16(0.0f);
+
+    std::vector<int32_t> h_bt = {1, 0};  // permuted physical blocks
+    const size_t idx_bytes = (size_t)n_blocks * ink::kNemoChonkKvBlockSize * ink::kNemoChonkIndexerRowBytes;
+    const size_t kv_bytes = (size_t)n_blocks * ink::kNemoChonkKvBlockSize * ink::kNemoChonkKvRowBytes;
+
+    __nv_bfloat16 *d_q, *d_k, *d_v, *d_iq, *d_ik, *d_iw, *d_knw, *d_knb;
+    uint8_t *d_iq_fp8, *d_lin_idx, *d_lin_kv, *d_pg_idx, *d_pg_kv;
+    float *d_iw_sc, *d_scores;
+    int32_t *d_topk_lin, *d_topk_pg, *d_bt;
+    __nv_bfloat16 *d_out_lin, *d_out_pg;
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_k, h_k.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq, h_iq.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_ik, h_ik.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_iw, h_iw.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_knw, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_knb, idx_dim * 2));
+    CHECK_CUDA(cudaMalloc(&d_iq_fp8, (size_t)T * idx_heads * idx_dim));
+    CHECK_CUDA(cudaMalloc(&d_iw_sc, (size_t)T * idx_heads * 4));
+    CHECK_CUDA(cudaMalloc(&d_scores, (size_t)T * max_seq * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_lin, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMalloc(&d_topk_pg, (size_t)T * topk * 4));
+    CHECK_CUDA(cudaMalloc(&d_bt, h_bt.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_lin_idx, idx_bytes));
+    CHECK_CUDA(cudaMalloc(&d_lin_kv, kv_bytes));
+    CHECK_CUDA(cudaMalloc(&d_pg_idx, idx_bytes));
+    CHECK_CUDA(cudaMalloc(&d_pg_kv, kv_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out_lin, h_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_out_pg, h_q.size() * 2));
+    CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knw, h_knw.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_knb, h_knb.data(), idx_dim * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * 4, cudaMemcpyHostToDevice));
+
+    float w_sc = 1.0f / std::sqrt((float)idx_dim * (float)idx_heads);
+    CHECK_CUDA(cudaMemset(d_lin_idx, 0, idx_bytes));
+    CHECK_CUDA(cudaMemset(d_lin_kv, 0, kv_bytes));
+    CHECK_CUDA(cudaMemset(d_pg_idx, 0, idx_bytes));
+    CHECK_CUDA(cudaMemset(d_pg_kv, 0, kv_bytes));
+    // Linear contiguous path.
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_lin_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr, idx_heads, idx_dim, topk, max_seq, 0, 0);
+    ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_lin_kv, T, 0, nullptr, head_dim, 0.0f, 0);
+    // Paged path through a permuted block table.
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, idx_dim, w_sc, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, idx_dim, 1e-6f, 1e-10f, 0,
+                                                     nullptr, nullptr, d_bt, n_blocks, n_blocks);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr, idx_heads, idx_dim,
+                                             topk, max_seq, 0, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
+    ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, nullptr, head_dim, 0.0f, 0,
+                                             nullptr, nullptr, d_bt, n_blocks, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    // Top-k output order is nondeterministic (atomic writes); sort both index arrays before the
+    // attention calls so the two paths sum in the same order and can be compared bit for bit.
+    {
+        std::vector<int32_t> t_lin((size_t)T * topk), t_pg((size_t)T * topk);
+        CHECK_CUDA(cudaMemcpy(t_lin.data(), d_topk_lin, t_lin.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(t_pg.data(), d_topk_pg, t_pg.size() * 4, cudaMemcpyDeviceToHost));
+        for (int ti = 0; ti < T; ++ti) {
+            std::sort(t_lin.begin() + (size_t)ti * topk, t_lin.begin() + (size_t)(ti + 1) * topk);
+            std::sort(t_pg.begin() + (size_t)ti * topk, t_pg.begin() + (size_t)(ti + 1) * topk);
+        }
+        CHECK_CUDA(cudaMemcpy(d_topk_lin, t_lin.data(), t_lin.size() * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_topk_pg, t_pg.data(), t_pg.size() * 4, cudaMemcpyHostToDevice));
+    }
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk_lin, d_out_lin, T, 4, head_dim, topk, 1.0f / 16.0f, 0);
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk_pg, d_out_pg, T, 4, head_dim, topk, 1.0f / 16.0f, 0,
+                                          nullptr, nullptr, nullptr, nullptr, 0, d_bt, n_blocks, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> h_lin_idx(idx_bytes), h_pg_idx(idx_bytes);
+    std::vector<uint8_t> h_lin_kv(kv_bytes), h_pg_kv(kv_bytes);
+    std::vector<__nv_bfloat16> h_out_lin(h_q.size()), h_out_pg(h_q.size());
+    std::vector<int32_t> h_topk_lin((size_t)T * topk), h_topk_pg((size_t)T * topk);
+    CHECK_CUDA(cudaMemcpy(h_lin_idx.data(), d_lin_idx, idx_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_pg_idx.data(), d_pg_idx, idx_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_lin_kv.data(), d_lin_kv, kv_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_pg_kv.data(), d_pg_kv, kv_bytes, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_out_lin.data(), d_out_lin, h_q.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_out_pg.data(), d_out_pg, h_q.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_topk_lin.data(), d_topk_lin, h_topk_lin.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_topk_pg.data(), d_topk_pg, h_topk_pg.size() * 4, cudaMemcpyDeviceToHost));
+
+    const size_t row_idx = (size_t)ink::kNemoChonkIndexerRowBytes;
+    const size_t row_kv = (size_t)ink::kNemoChonkKvRowBytes;
+    bool idx_ok = true, kv_ok = true;
+    for (int j = 0; j < T; ++j) {
+        const size_t phys = (size_t)h_bt[(size_t)(j / ink::kNemoChonkKvBlockSize)] * ink::kNemoChonkKvBlockSize +
+                            (size_t)(j % ink::kNemoChonkKvBlockSize);
+        if (std::memcmp(h_lin_idx.data() + (size_t)j * row_idx,
+                        h_pg_idx.data() + phys * row_idx, row_idx) != 0) idx_ok = false;
+        if (std::memcmp(h_lin_kv.data() + (size_t)j * row_kv,
+                        h_pg_kv.data() + phys * row_kv, row_kv) != 0) kv_ok = false;
+    }
+    bool out_ok = true;
+    for (size_t i = 0; i < h_out_lin.size(); ++i) {
+        if (std::memcmp(&h_out_lin[i], &h_out_pg[i], sizeof(__nv_bfloat16)) != 0) { out_ok = false; break; }
+    }
+    auto sorted_idx = [&](std::vector<int32_t> v) {
+        for (int ti = 0; ti < T; ++ti) {
+            std::sort(v.begin() + (size_t)ti * topk, v.begin() + (size_t)(ti + 1) * topk);
+        }
+        return v;
+    };
+    bool topk_ok = (sorted_idx(h_topk_lin) == sorted_idx(h_topk_pg));
+
+    // 8-head prefill attention path with the same block table.
+    const float attn_scale = 1.0f / 16.0f;
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk_lin, d_out_lin, 1, 8, head_dim, topk, attn_scale, 0);
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk_pg, d_out_pg, 1, 8, head_dim, topk, attn_scale, 0,
+                                          nullptr, nullptr, nullptr, nullptr, 0, d_bt, n_blocks, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> h8_lin((size_t)8 * head_dim), h8_pg((size_t)8 * head_dim);
+    CHECK_CUDA(cudaMemcpy(h8_lin.data(), d_out_lin, h8_lin.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h8_pg.data(), d_out_pg, h8_pg.size() * 2, cudaMemcpyDeviceToHost));
+    bool prefill_ok = (std::memcmp(h8_lin.data(), h8_pg.data(), h8_lin.size() * 2) == 0);
+
+    // Per-slot table path: flat block tables indexed by d_slots with a non-unit stride.
+    std::vector<int32_t> h_bt_flat = {0, 0, 1, 0};  // slot 0 placeholder, slot 1 = {1, 0}
+    int32_t* d_bt_flat = nullptr;
+    int32_t* d_slots_one = nullptr;
+    int32_t* d_tpos = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_bt_flat, h_bt_flat.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_slots_one, (size_t)T * 4));
+    CHECK_CUDA(cudaMalloc(&d_tpos, (size_t)T * 4));
+    std::vector<int32_t> h_tpos((size_t)T);
+    for (int ti = 0; ti < T; ++ti) h_tpos[(size_t)ti] = ti;
+    std::vector<int32_t> h_slots((size_t)T, 1);
+    CHECK_CUDA(cudaMemcpy(d_bt_flat, h_bt_flat.data(), h_bt_flat.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_slots_one, h_slots.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_tpos, h_tpos.data(), (size_t)T * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemset(d_pg_kv, 0, kv_bytes));
+    ink::launch_nemochonk_kv_fp8_cache_write(d_k, d_v, d_pg_kv, T, 0, d_tpos, head_dim, 0.0f, 0,
+                                             nullptr, d_slots_one, d_bt_flat, 2, n_blocks);
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk_pg, d_out_pg, T, 4, head_dim, topk, attn_scale, 0,
+                                          nullptr, d_slots_one, nullptr, nullptr, 0, d_bt_flat, 2, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(h_out_pg.data(), d_out_pg, h_q.size() * 2, cudaMemcpyDeviceToHost));
+    bool slot_stride_ok = (std::memcmp(h_out_lin.data(), h_out_pg.data(), h_out_lin.size() * 2) == 0);
+    cudaFree(d_bt_flat);
+    cudaFree(d_slots_one);
+    cudaFree(d_tpos);
+
+    // Scalar indexer score kernel path: rebuild indexer rows at the 64-wide layout
+    // (head_dim != 128 selects the scalar score kernel) for both caches.
+    CHECK_CUDA(cudaMemset(d_lin_idx, 0, idx_bytes));
+    CHECK_CUDA(cudaMemset(d_pg_idx, 0, idx_bytes));
+    const float w_sc64 = 1.0f / std::sqrt(64.0f * (float)idx_heads);
+    ink::launch_nemochonk_indexer_q_quant_scale(d_iq, d_iw, d_iq_fp8, d_iw_sc, T, idx_heads, 64, w_sc64, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_lin_idx, T, 0, nullptr, 64, 1e-6f, 1e-10f, 0);
+    ink::launch_nemochonk_indexer_k_norm_cache_write(d_ik, d_knw, d_knb, d_pg_idx, T, 0, nullptr, 64, 1e-6f, 1e-10f, 0,
+                                                     nullptr, nullptr, d_bt, n_blocks, n_blocks);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_lin_idx, d_scores, d_topk_lin, T, 0, nullptr,
+                                             idx_heads, 64, topk, max_seq, 0, 0);
+    ink::launch_nemochonk_indexer_score_topk(d_iq_fp8, d_iw_sc, d_pg_idx, d_scores, d_topk_pg, T, 0, nullptr,
+                                             idx_heads, 64, topk, max_seq, 0, 0, nullptr, nullptr, nullptr, d_bt, n_blocks, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaMemcpy(h_topk_lin.data(), d_topk_lin, h_topk_lin.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_topk_pg.data(), d_topk_pg, h_topk_pg.size() * 4, cudaMemcpyDeviceToHost));
+    bool scalar_ok = (sorted_idx(h_topk_lin) == sorted_idx(h_topk_pg));
+
+    // Split-K attention path (T < 8, topk >= 256, 8 heads).
+    std::vector<int32_t> h_topk256(256);
+    for (int i = 0; i < 256; ++i) h_topk256[(size_t)i] = i % T;
+    int32_t* d_topk256 = nullptr;
+    float* d_sk_out = nullptr;
+    float* d_sk_ml = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_topk256, 256 * 4));
+    CHECK_CUDA(cudaMalloc(&d_sk_out, (size_t)1 * 8 * 8 * 256 * 4));
+    CHECK_CUDA(cudaMalloc(&d_sk_ml, (size_t)1 * 8 * 8 * 2 * 4));
+    CHECK_CUDA(cudaMemcpy(d_topk256, h_topk256.data(), 256 * 4, cudaMemcpyHostToDevice));
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_lin_kv, d_topk256, d_out_lin, 1, 8, head_dim, 256, attn_scale, 0,
+                                          nullptr, nullptr, d_sk_out, d_sk_ml, 4);
+    ink::launch_nemochonk_sparse_mqa_attn(d_q, d_pg_kv, d_topk256, d_out_pg, 1, 8, head_dim, 256, attn_scale, 0,
+                                          nullptr, nullptr, d_sk_out, d_sk_ml, 4, d_bt, n_blocks, n_blocks);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> h_sk_lin((size_t)8 * head_dim), h_sk_pg((size_t)8 * head_dim);
+    CHECK_CUDA(cudaMemcpy(h_sk_lin.data(), d_out_lin, h_sk_lin.size() * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_sk_pg.data(), d_out_pg, h_sk_pg.size() * 2, cudaMemcpyDeviceToHost));
+    bool splitk_ok = (std::memcmp(h_sk_lin.data(), h_sk_pg.data(), h_sk_lin.size() * 2) == 0);
+    cudaFree(d_topk256);
+    cudaFree(d_sk_out);
+    cudaFree(d_sk_ml);
+
+    if (!idx_ok || !kv_ok || !out_ok || !topk_ok || !prefill_ok || !slot_stride_ok ||
+        !scalar_ok || !splitk_ok) {
+        fprintf(stderr, "[FAIL] test_nemochonk_paged_kv_block_tables idx=%d kv=%d out=%d topk=%d prefill=%d stride=%d scalar=%d splitk=%d\n",
+                (int)idx_ok, (int)kv_ok, (int)out_ok, (int)topk_ok, (int)prefill_ok, (int)slot_stride_ok,
+                (int)scalar_ok, (int)splitk_ok);
+        ++g_fail;
+    } else {
+        printf("[PASS] test_nemochonk_paged_kv_block_tables\n");
+        ++g_pass;
+    }
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw);
+    cudaFree(d_knw); cudaFree(d_knb); cudaFree(d_iq_fp8); cudaFree(d_iw_sc); cudaFree(d_scores);
+    cudaFree(d_topk_lin); cudaFree(d_topk_pg); cudaFree(d_bt); cudaFree(d_lin_idx); cudaFree(d_lin_kv);
+    cudaFree(d_pg_idx); cudaFree(d_pg_kv); cudaFree(d_out_lin); cudaFree(d_out_pg);
+}
+
 int main() {
     test_wide_residual();
     test_gdp_kernels();
     test_mxfp4_moe_and_router();
     test_dsa_indexer_and_sparse_mqa();
     test_dsa_indexer_topk_exceeds_seq();
+    test_dsa_indexer_tiled_score_rows();
     test_mxfp8_online_linear();
     test_gdp_checkpoint_rollback();
     test_mxfp8_lm_head_f32_and_batch_gdp_dsa();
@@ -2406,6 +2696,7 @@ int main() {
     test_mtp_greedy_accept_setup_and_gdp_rollback();
     test_mtp_tree_select_and_sampled_draft_kernels();
     test_nemochonk_cuda_prefix_cache_snapshot_roundtrip();
+    test_nemochonk_paged_kv_block_tables();
     printf("NemoChonk CUDA kernel tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
