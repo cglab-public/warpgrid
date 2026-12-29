@@ -564,6 +564,7 @@ struct NemoChonkModel::Impl {
     id<MTLComputePipelineState> p_df2_topk_split = nil;
     id<MTLComputePipelineState> p_df2_topk_merge = nil;
     id<MTLComputePipelineState> p_df2_select_path = nil;
+    id<MTLComputePipelineState> p_df2_select_tree = nil;
     id<MTLComputePipelineState> p_pack_qkvg = nil;
     id<MTLComputePipelineState> p_nvfp4_linear = nil;
     id<MTLComputePipelineState> p_q4_linear = nil;
@@ -1024,6 +1025,7 @@ struct NemoChonkModel::Impl {
         p_df2_topk_split = load_pso("nc_df2_topk_split");
         p_df2_topk_merge = load_pso("nc_df2_topk_merge");
         p_df2_select_path = load_pso("nc_df2_select_path");
+        p_df2_select_tree = load_pso("nc_df2_select_tree");
         p_pack_qkvg = load_pso("nc_pack_qkvg");
         p_nvfp4_linear = load_pso("nc_nvfp4_linear_tiled");
         p_q4_linear = load_pso("nc_q4_linear_f32");

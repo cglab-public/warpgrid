@@ -3762,6 +3762,7 @@ int main(int argc, char** argv) {
             ink::run_openai_server<ink::OpenAIServer<ink::Qwen4Model>>(
                 qmodel, tok, scfg, [&](ink::OpenAIServer<ink::Qwen4Model>& server) {
                     server.set_expert_pool_client(q4_expert_pool_guard.client.get());
+                    server.set_gumbo_tree(gumbo_tree);
                 });
             qmodel.shutdown_tp_workers();
             return 0;
@@ -4591,6 +4592,7 @@ int main(int argc, char** argv) {
                     if (mgmodel.pp_comm) {
                         server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
                     }
+                    server.set_gumbo_tree(gumbo_tree);
                 });
             mgmodel.shutdown_tp_workers();
             return 0;

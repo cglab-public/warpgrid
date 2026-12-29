@@ -19027,6 +19027,8 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_gumbo_spec.inc"
 #include "test_nemochonk_prefill_plan.inc"
 #include "test_pap_ace.inc"
+#include "treestack.hpp"
+#include "test_treestack_and_gumbo.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48259,6 +48261,11 @@ int main(int argc, char** argv) {
     run_test("pap_ace_top_k_dist_and_cross_entropy", pap_ace_tests::test_pap_ace_top_k_dist_and_cross_entropy);
     run_test("pap_ace_tracker_lifecycle_and_gating", pap_ace_tests::test_pap_ace_tracker_lifecycle_and_gating);
     run_test("pap_ace_openai_server_early_stops_and_saves_tokens", pap_ace_tests::test_pap_ace_openai_server_early_stops_and_saves_tokens);
+    run_test("treestack_ershov_last_bound_all_topologies", treestack_gumbo_tests::test_treestack_ershov_last_bound_all_topologies);
+    run_test("treestack_recurrent_state_bit_exact_vs_naive_snapshot", treestack_gumbo_tests::test_treestack_recurrent_state_bit_exact_vs_naive_snapshot);
+    run_test("treestack_qwen4_memory_budget_16_nodes", treestack_gumbo_tests::test_treestack_qwen4_memory_budget_16_nodes);
+    run_test("treestack_invalid_trees_rejected", treestack_gumbo_tests::test_treestack_invalid_trees_rejected);
+    run_test("gumbo_metal_rocm_host_tree_selection_and_verify_parity", treestack_gumbo_tests::test_gumbo_metal_rocm_host_tree_selection_and_verify_parity);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

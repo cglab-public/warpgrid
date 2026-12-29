@@ -8145,6 +8145,262 @@ kernel void qwen4_gated_delta_rule_snaps_kernel(
     }
 }
 
+struct Q4TreeStackStep {
+    int node_id;
+    int restore_slot;
+    int save_slot;
+};
+
+kernel void qwen4_causal_conv1d_silu_tree_kernel(
+    device const bfloat* x         [[buffer(0)]],
+    device const bfloat* conv_w    [[buffer(1)]],
+    device const bfloat* conv_state[[buffer(2)]],
+    device bfloat* out             [[buffer(3)]],
+    device const int* parent       [[buffer(4)]],
+    constant Q4CausalConvParams& p [[buffer(5)]],
+    uint c                         [[thread_position_in_grid]])
+{
+    if (c >= p.C) return;
+    float w0 = float(conv_w[long(c) * long(p.K) + 0L]);
+    float w1 = float(conv_w[long(c) * long(p.K) + 1L]);
+    float w2 = float(conv_w[long(c) * long(p.K) + 2L]);
+    float w3 = float(conv_w[long(c) * long(p.K) + 3L]);
+    float cs0 = float(conv_state[0L * long(p.C) + long(c)]);
+    float cs1 = float(conv_state[1L * long(p.C) + long(c)]);
+    float cs2 = float(conv_state[2L * long(p.C) + long(c)]);
+
+    for (uint t = 0u; t < p.T; ++t) {
+        int p1 = parent[t];
+        int p2 = (p1 >= 0) ? parent[p1] : -1;
+        int p3 = (p2 >= 0) ? parent[p2] : -1;
+        float s0, s1, s2;
+        if (p1 < 0) {
+            s0 = cs0;
+            s1 = cs1;
+            s2 = cs2;
+        } else if (p2 < 0) {
+            s0 = cs1;
+            s1 = cs2;
+            s2 = float(x[long(p1) * long(p.C) + long(c)]);
+        } else if (p3 < 0) {
+            s0 = cs2;
+            s1 = float(x[long(p2) * long(p.C) + long(c)]);
+            s2 = float(x[long(p1) * long(p.C) + long(c)]);
+        } else {
+            s0 = float(x[long(p3) * long(p.C) + long(c)]);
+            s1 = float(x[long(p2) * long(p.C) + long(c)]);
+            s2 = float(x[long(p1) * long(p.C) + long(c)]);
+        }
+        long off = long(t) * long(p.C) + long(c);
+        float cur = float(x[off]);
+        float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        out[off] = bfloat(q4_silu(acc));
+    }
+}
+
+kernel void qwen4_causal_conv1d_silu_tree_commit_kernel(
+    device const bfloat* x         [[buffer(0)]],
+    device bfloat* conv_state      [[buffer(1)]],
+    device const int* path_nodes   [[buffer(2)]],
+    constant Q4CausalConvParams& p [[buffer(3)]],
+    uint c                         [[thread_position_in_grid]])
+{
+    if (c >= p.C) return;
+    float s0 = float(conv_state[0L * long(p.C) + long(c)]);
+    float s1 = float(conv_state[1L * long(p.C) + long(c)]);
+    float s2 = float(conv_state[2L * long(p.C) + long(c)]);
+    for (uint i = 0u; i < p.T; ++i) {
+        int node = path_nodes[i];
+        float cur = float(x[long(node) * long(p.C) + long(c)]);
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+    conv_state[0L * long(p.C) + long(c)] = bfloat(s0);
+    conv_state[1L * long(p.C) + long(c)] = bfloat(s1);
+    conv_state[2L * long(p.C) + long(c)] = bfloat(s2);
+}
+
+kernel void qwen4_gated_delta_rule_treestack_kernel(
+    device const bfloat* qkv_conv         [[buffer(0)]],
+    device const bfloat* a_in             [[buffer(1)]],
+    device const bfloat* b_in             [[buffer(2)]],
+    device const bfloat* A_log            [[buffer(3)]],
+    device const bfloat* dt_bias          [[buffer(4)]],
+    device const float* state             [[buffer(5)]],
+    device bfloat* out                    [[buffer(6)]],
+    device float* aux_stack               [[buffer(7)]],
+    device const Q4TreeStackStep* steps   [[buffer(8)]],
+    constant Q4DeltaRuleParams& p         [[buffer(9)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint tid                              [[thread_index_in_threadgroup]])
+{
+    uint hv = tgid.x;
+    uint col_blk = tgid.y;
+    uint hk = hv / (p.num_v_heads / p.num_k_heads);
+    uint sub = tid >> 5;
+    uint col_local = tid & 31u;
+    uint j = col_blk * 32u + col_local;
+    uint i_base = sub * 32u;
+
+    uint key_dim = p.num_k_heads * p.head_dim;
+    uint val_dim = p.num_v_heads * p.head_dim;
+    uint qkv_stride = key_dim * 2u + val_dim;
+
+    long head_elems = long(p.head_dim) * long(p.head_dim);
+    long ssm_elems = long(p.num_v_heads) * head_elems;
+    device const float* S_head = state + long(hv) * head_elems;
+    float s_reg[32];
+    for (uint r = 0u; r < 32u; ++r) {
+        s_reg[r] = S_head[(i_base + r) * 128u + j];
+    }
+
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_red[4][32];
+    threadgroup float smem[32];
+
+    float neg_exp_A = -exp(float(A_log[hv]));
+    float dt_b = float(dt_bias[hv]);
+    float q_scale = rsqrt(float(p.head_dim));
+
+    for (uint s = 0u; s < p.T; ++s) {
+        Q4TreeStackStep st = steps[s];
+        if (st.restore_slot >= 0) {
+            device const float* S_aux = aux_stack + long(st.restore_slot) * ssm_elems + long(hv) * head_elems;
+            for (uint r = 0u; r < 32u; ++r) {
+                s_reg[r] = S_aux[(i_base + r) * 128u + j];
+            }
+        }
+
+        uint t = uint(st.node_id);
+        device const bfloat* row = qkv_conv + long(t) * long(qkv_stride);
+        float q_val = float(row[hk * 128u + tid]);
+        float k_val = float(row[key_dim + hk * 128u + tid]);
+        float v_val = float(row[2u * key_dim + hv * 128u + j]);
+
+        float q_ss = q4_tg_reduce_sum(q_val * q_val, tid, 128u, smem);
+        s_q[tid] = q_val * rsqrt(q_ss + 1e-6f) * q_scale;
+        float k_ss = q4_tg_reduce_sum(k_val * k_val, tid, 128u, smem);
+        s_k[tid] = k_val * rsqrt(k_ss + 1e-6f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float a_val = float(a_in[long(t) * long(p.num_v_heads) + long(hv)]);
+        float b_val = float(b_in[long(t) * long(p.num_v_heads) + long(hv)]);
+        float beta = q4_sigmoid(b_val);
+        float decay = exp(neg_exp_A * q4_softplus(a_val + dt_b));
+
+        float kv_mem = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s_ij = s_reg[r] * decay;
+            s_reg[r] = s_ij;
+            kv_mem = fma(s_ij, s_k[i_base + r], kv_mem);
+        }
+        s_red[sub][col_local] = kv_mem;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kv_mem = (s_red[0][col_local] + s_red[1][col_local]) + (s_red[2][col_local] + s_red[3][col_local]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float delta = (v_val - kv_mem) * beta;
+        float o_j = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s_ij = fma(s_k[i_base + r], delta, s_reg[r]);
+            s_reg[r] = s_ij;
+            o_j = fma(s_ij, s_q[i_base + r], o_j);
+        }
+        if (st.save_slot >= 0) {
+            device float* S_aux = aux_stack + long(st.save_slot) * ssm_elems + long(hv) * head_elems;
+            for (uint r = 0u; r < 32u; ++r) {
+                S_aux[(i_base + r) * 128u + j] = s_reg[r];
+            }
+        }
+        s_red[sub][col_local] = o_j;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sub == 0u) {
+            float o_tot = (s_red[0][col_local] + s_red[1][col_local]) + (s_red[2][col_local] + s_red[3][col_local]);
+            out[long(t) * long(val_dim) + long(hv) * 128L + long(j)] = bfloat(o_tot);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void qwen4_gated_delta_rule_treestack_commit_kernel(
+    device const bfloat* qkv_conv  [[buffer(0)]],
+    device const bfloat* a_in      [[buffer(1)]],
+    device const bfloat* b_in      [[buffer(2)]],
+    device const bfloat* A_log     [[buffer(3)]],
+    device const bfloat* dt_bias   [[buffer(4)]],
+    device float* state            [[buffer(5)]],
+    device const int* path_nodes   [[buffer(6)]],
+    constant Q4DeltaRuleParams& p  [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]])
+{
+    uint hv = tgid.x;
+    uint col_blk = tgid.y;
+    uint hk = hv / (p.num_v_heads / p.num_k_heads);
+    uint sub = tid >> 5;
+    uint col_local = tid & 31u;
+    uint j = col_blk * 32u + col_local;
+    uint i_base = sub * 32u;
+
+    uint key_dim = p.num_k_heads * p.head_dim;
+    uint val_dim = p.num_v_heads * p.head_dim;
+    uint qkv_stride = key_dim * 2u + val_dim;
+
+    long head_elems = long(p.head_dim) * long(p.head_dim);
+    device float* S_head = state + long(hv) * head_elems;
+    float s_reg[32];
+    for (uint r = 0u; r < 32u; ++r) {
+        s_reg[r] = S_head[(i_base + r) * 128u + j];
+    }
+
+    threadgroup float s_k[128];
+    threadgroup float s_red[4][32];
+    threadgroup float smem[32];
+
+    float neg_exp_A = -exp(float(A_log[hv]));
+    float dt_b = float(dt_bias[hv]);
+
+    for (uint step = 0u; step < p.T; ++step) {
+        uint t = uint(path_nodes[step]);
+        device const bfloat* row = qkv_conv + long(t) * long(qkv_stride);
+        float k_val = float(row[key_dim + hk * 128u + tid]);
+        float v_val = float(row[2u * key_dim + hv * 128u + j]);
+
+        float k_ss = q4_tg_reduce_sum(k_val * k_val, tid, 128u, smem);
+        s_k[tid] = k_val * rsqrt(k_ss + 1e-6f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float a_val = float(a_in[long(t) * long(p.num_v_heads) + long(hv)]);
+        float b_val = float(b_in[long(t) * long(p.num_v_heads) + long(hv)]);
+        float beta = q4_sigmoid(b_val);
+        float decay = exp(neg_exp_A * q4_softplus(a_val + dt_b));
+
+        float kv_mem = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s_ij = s_reg[r] * decay;
+            s_reg[r] = s_ij;
+            kv_mem = fma(s_ij, s_k[i_base + r], kv_mem);
+        }
+        s_red[sub][col_local] = kv_mem;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kv_mem = (s_red[0][col_local] + s_red[1][col_local]) + (s_red[2][col_local] + s_red[3][col_local]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float delta = (v_val - kv_mem) * beta;
+        for (uint r = 0u; r < 32u; ++r) {
+            s_reg[r] = fma(s_k[i_base + r], delta, s_reg[r]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint r = 0u; r < 32u; ++r) {
+        S_head[(i_base + r) * 128u + j] = s_reg[r];
+    }
+}
+
 kernel void qwen4_qsa_k_compress_snaps_kernel(
     device const bfloat* idx_qk   [[buffer(0)]],
     device const bfloat* k_norm_w [[buffer(1)]],

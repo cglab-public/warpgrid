@@ -5759,6 +5759,51 @@ __device__ void nemochonk_dev_select_wor_from_topk(
         out_q->pre_conf = probs[0];
     }
 
+    if (sel && sel->use_gumbo != 0) {
+        double gsc[16];
+        int gidx[16];
+        for (int i = 0; i < kept; ++i) {
+            const double lp = (probs[i] > 0.0f) ? log(static_cast<double>(probs[i])) : -1e30;
+            gsc[i] = lp + ink::gumbo_gumbel_noise(seed, ids[i]);
+            gidx[i] = i;
+        }
+        for (int i = 1; i < kept; ++i) {
+            const double kv = gsc[i];
+            const int ki = gidx[i];
+            int j = i - 1;
+            while (j >= 0 && (gsc[j] < kv || (gsc[j] == kv && ids[gidx[j]] > ids[ki]))) {
+                gsc[j + 1] = gsc[j];
+                gidx[j + 1] = gidx[j];
+                --j;
+            }
+            gsc[j + 1] = kv;
+            gidx[j + 1] = ki;
+        }
+        for (int r = 0; r < want_n; ++r) {
+            if (r < kept) {
+                out_toks[r] = ids[gidx[r]];
+            } else {
+                int32_t fallback = top_ids[order[0]];
+                for (int i = 0; i < k_cap; ++i) {
+                    const int32_t cand = top_ids[order[i]];
+                    bool dup = false;
+                    for (int prev = 0; prev < r; ++prev) {
+                        if (out_toks[prev] == cand) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        fallback = cand;
+                        break;
+                    }
+                }
+                out_toks[r] = fallback;
+            }
+        }
+        return;
+    }
+
     bool used[16];
     for (int i = 0; i < 16; ++i) used[i] = false;
     uint64_t rng_st = seed;
@@ -5834,7 +5879,11 @@ __global__ void nemochonk_mtp_tree_select_step0_kernel(
 
     int32_t cands[2] = {0, 0};
     DraftTokenDist q0{};
-    const uint64_t seed0 = d_sel ? d_sel->keyed_seed : 0ULL;
+    const bool use_gumbo = (d_sel && d_sel->use_gumbo != 0 && d_sel->inv_temp > 0.0f);
+    const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
+    d_tree->use_gumbo = use_gumbo ? 1u : 0u;
+    d_tree->gumbo_seed = base_seed;
+    const uint64_t seed0 = use_gumbo ? ink::gumbo_node_seed(base_seed, 0) : base_seed;
     const int want = (sz >= 3) ? 2 : 1;
     nemochonk_dev_select_wor_from_topk(d_top_vals, d_top_ids, top_k_in, want, d_sel, seed0, cands, &q0);
 
@@ -5865,14 +5914,16 @@ __global__ void nemochonk_mtp_tree_select_step1_kernel(
     int top_k_in) {
     if (threadIdx.x != 0) return;
     const int sz = (tree_size < 4) ? 4 : ((tree_size > 8) ? 8 : tree_size);
+    const bool use_gumbo = (d_sel && d_sel->use_gumbo != 0 && d_sel->inv_temp > 0.0f);
     const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
 
     int32_t c1_kids[2] = {0, 0};
     DraftTokenDist q_c1{};
     const int want_c1 = (sz >= 7) ? 2 : 1;
+    const uint64_t seed_c1 = use_gumbo ? ink::gumbo_node_seed(base_seed, 1) : (base_seed + 1ULL * 0x9E3779B97F4A7C15ULL);
     nemochonk_dev_select_wor_from_topk(
         d_top_vals, d_top_ids, top_k_in, want_c1, d_sel,
-        base_seed + 1ULL * 0x9E3779B97F4A7C15ULL, c1_kids, &q_c1);
+        seed_c1, c1_kids, &q_c1);
 
     d_tree->token_id[3] = c1_kids[0];
     d_tree->parent[3] = 1;
@@ -5881,12 +5932,13 @@ __global__ void nemochonk_mtp_tree_select_step1_kernel(
     d_tree->q_dist[3] = q_c1;
     d_step2_tok[0] = c1_kids[0];
 
+    const uint64_t seed_c2 = use_gumbo ? ink::gumbo_node_seed(base_seed, 2) : (base_seed + 2ULL * 0x9E3779B97F4A7C15ULL);
     if (sz == 5 || sz == 6) {
         int32_t c2_kid = 0;
         DraftTokenDist q_c2{};
         nemochonk_dev_select_wor_from_topk(
             d_top_vals + top_k_in, d_top_ids + top_k_in, top_k_in, 1, d_sel,
-            base_seed + 2ULL * 0x9E3779B97F4A7C15ULL, &c2_kid, &q_c2);
+            seed_c2, &c2_kid, &q_c2);
         d_tree->token_id[4] = c2_kid;
         d_tree->parent[4] = 2;
         d_tree->depth[4] = 2;
@@ -5903,7 +5955,7 @@ __global__ void nemochonk_mtp_tree_select_step1_kernel(
         DraftTokenDist q_c2{};
         nemochonk_dev_select_wor_from_topk(
             d_top_vals + top_k_in, d_top_ids + top_k_in, top_k_in, 1, d_sel,
-            base_seed + 2ULL * 0x9E3779B97F4A7C15ULL, &c2_kid, &q_c2);
+            seed_c2, &c2_kid, &q_c2);
         d_tree->token_id[5] = c2_kid;
         d_tree->parent[5] = 2;
         d_tree->depth[5] = 2;
@@ -5921,13 +5973,15 @@ __global__ void nemochonk_mtp_tree_select_step2_kernel(
     int top_k_in) {
     if (threadIdx.x != 0) return;
     if (tree_size < 6) return;
+    const bool use_gumbo = (d_sel && d_sel->use_gumbo != 0 && d_sel->inv_temp > 0.0f);
     const uint64_t base_seed = d_sel ? d_sel->keyed_seed : 0ULL;
     const int want = (tree_size >= 8) ? 2 : 1;
     int32_t kids[2] = {0, 0};
     DraftTokenDist q{};
+    const uint64_t seed_c3 = use_gumbo ? ink::gumbo_node_seed(base_seed, 3) : (base_seed + 3ULL * 0x9E3779B97F4A7C15ULL);
     nemochonk_dev_select_wor_from_topk(
         d_top_vals, d_top_ids, top_k_in, want, d_sel,
-        base_seed + 3ULL * 0x9E3779B97F4A7C15ULL, kids, &q);
+        seed_c3, kids, &q);
 
     const int idx0 = (tree_size == 6) ? 5 : 6;
     d_tree->token_id[idx0] = kids[0];

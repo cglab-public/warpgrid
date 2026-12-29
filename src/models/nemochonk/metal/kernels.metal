@@ -4571,6 +4571,263 @@ struct NcDf2DraftTokenDist {
     float pre_conf;
 };
 
+struct NcDf2TreeResult {
+    int num_nodes;
+    int token_id[16];
+    int parent[16];
+    int depth[16];
+    uint ancestor_mask[16];
+    float node_score[16];
+    NcDf2DraftTokenDist q_dist[16];
+    ulong gumbo_seed;
+    uchar use_gumbo;
+};
+
+struct NcDf2SelectTreeParams {
+    int anchor_tok;
+    uint nd;
+    uint cand_k;
+    uint tree_size;
+    float inv_temp;
+    float top_p;
+    int top_k;
+    float min_p;
+    float softcap;
+    uint use_gumbo;
+    ulong gumbo_seed;
+};
+
+static inline ulong nc_gumbo_splitmix64(ulong x) {
+    ulong z = x + 0x9E3779B97F4A7C15UL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+    return z ^ (z >> 31);
+}
+
+static inline ulong nc_gumbo_node_seed(ulong round_seed, int node_idx) {
+    ulong mixed = round_seed ^ (ulong(uint(node_idx) + 1u) * 0xD6E8FEB86659FD93UL);
+    return nc_gumbo_splitmix64(mixed);
+}
+
+static inline float nc_gumbo_gumbel_noise(ulong node_seed, int token_id) {
+    ulong h = node_seed ^ (ulong(uint(token_id)) * 0x9E3779B97F4A7C15UL);
+    ulong r = nc_gumbo_splitmix64(h);
+    float u = (float(r >> 41) + 0.5f) * (1.0f / 8388608.0f);
+    u = clamp(u, 1e-7f, 1.0f - 1e-7f);
+    return -log(-log(u));
+}
+
+kernel void nc_df2_select_tree(
+    device const float* top_vals [[buffer(0)]],
+    device const int* top_ids [[buffer(1)]],
+    device NcDf2TreeResult* out_tree [[buffer(2)]],
+    constant NcDf2SelectTreeParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (tid != 0u) return;
+    const int cap_nodes = clamp(int(p.tree_size), 1, 16);
+    const int cand_k = clamp(int(p.cand_k), 1, 64);
+    const int nd = int(p.nd);
+    const bool use_gumbo = (p.use_gumbo != 0u && p.inv_temp > 0.0f);
+    const float inv_cap = (p.softcap > 0.0f) ? (1.0f / p.softcap) : 0.0f;
+
+    out_tree->num_nodes = 1;
+    out_tree->token_id[0] = p.anchor_tok;
+    out_tree->parent[0] = -1;
+    out_tree->depth[0] = 0;
+    out_tree->ancestor_mask[0] = 1u;
+    out_tree->node_score[0] = 1.0f;
+    out_tree->q_dist[0].count = 0;
+    out_tree->q_dist[0].pre_conf = 1.0f;
+    out_tree->use_gumbo = use_gumbo ? 1u : 0u;
+    out_tree->gumbo_seed = p.gumbo_seed;
+
+    struct Cand {
+        float priority;
+        float prob;
+        int tok;
+        int parent;
+        int depth;
+        NcDf2DraftTokenDist q_dist;
+        uchar used;
+    };
+    Cand pq[64];
+    int pq_len = 0;
+
+    int expand_queue_node[16];
+    float expand_queue_cum[16];
+    int expand_queue_pos[16];
+    int eq_head = 0;
+    int eq_tail = 0;
+    expand_queue_node[eq_tail] = 0;
+    expand_queue_cum[eq_tail] = 1.0f;
+    expand_queue_pos[eq_tail] = 0;
+    ++eq_tail;
+
+    while (true) {
+        while (eq_head < eq_tail) {
+            const int expand_node = expand_queue_node[eq_head];
+            const float expand_cum_p = expand_queue_cum[eq_head];
+            const int pos = expand_queue_pos[eq_head];
+            ++eq_head;
+            if (pos >= nd) continue;
+            const int want = min(4, cap_nodes - out_tree->num_nodes);
+            if (want <= 0) continue;
+
+            float scs[64];
+            int cids[64];
+            const long base_k = long(pos) * long(cand_k);
+            for (int i = 0; i < cand_k; ++i) {
+                float raw = top_vals[base_k + i];
+                scs[i] = (p.softcap > 0.0f) ? (tanh(raw * inv_cap) * p.softcap) : raw;
+                cids[i] = top_ids[base_k + i];
+            }
+            for (int i = 1; i < cand_k; ++i) {
+                float kv = scs[i];
+                int ki = cids[i];
+                int j = i - 1;
+                while (j >= 0 && (scs[j] < kv || (scs[j] == kv && cids[j] > ki))) {
+                    scs[j + 1] = scs[j];
+                    cids[j + 1] = cids[j];
+                    --j;
+                }
+                scs[j + 1] = kv;
+                cids[j + 1] = ki;
+            }
+            int uniq = 0;
+            for (int i = 0; i < cand_k; ++i) {
+                bool dup = false;
+                for (int u = 0; u < uniq; ++u) {
+                    if (cids[u] == cids[i]) { dup = true; break; }
+                }
+                if (!dup) {
+                    scs[uniq] = scs[i];
+                    cids[uniq] = cids[i];
+                    ++uniq;
+                }
+            }
+            int keep = min(uniq, 16);
+            if (p.inv_temp > 0.0f && p.top_k > 0 && p.top_k < keep) keep = p.top_k;
+            const float scale = (p.inv_temp > 0.0f) ? p.inv_temp : 1.0f;
+            float probs[16];
+            float sum_w = 0.0f;
+            const float max_s = scs[0];
+            for (int i = 0; i < keep; ++i) {
+                probs[i] = exp((scs[i] - max_s) * scale);
+                sum_w += probs[i];
+            }
+            if (p.inv_temp > 0.0f && p.min_p > 0.0f && keep > 1 && sum_w > 0.0f) {
+                float thresh = min(1.0f, p.min_p) * probs[0];
+                int cut = 1;
+                for (int i = 1; i < keep; ++i) {
+                    if (probs[i] >= thresh) cut = i + 1;
+                    else break;
+                }
+                keep = cut;
+                sum_w = 0.0f;
+                for (int i = 0; i < keep; ++i) sum_w += probs[i];
+            }
+            if (p.inv_temp > 0.0f && p.top_p > 0.0f && p.top_p < 1.0f && sum_w > 0.0f) {
+                float cum = 0.0f;
+                int cut = keep;
+                for (int i = 0; i < keep; ++i) {
+                    cum += probs[i] / sum_w;
+                    if (cum >= p.top_p) { cut = i + 1; break; }
+                }
+                keep = max(1, cut);
+                sum_w = 0.0f;
+                for (int i = 0; i < keep; ++i) sum_w += probs[i];
+            }
+            if (sum_w > 0.0f) {
+                float inv_w = 1.0f / sum_w;
+                for (int i = 0; i < keep; ++i) probs[i] *= inv_w;
+            } else {
+                probs[0] = 1.0f;
+                keep = 1;
+            }
+
+            NcDf2DraftTokenDist qd;
+            qd.count = keep;
+            for (int i = 0; i < keep; ++i) {
+                qd.ids[i] = cids[i];
+                qd.probs[i] = probs[i];
+            }
+            qd.pre_conf = probs[0];
+
+            float gsc[16];
+            int gidx[16];
+            const ulong nseed = nc_gumbo_node_seed(p.gumbo_seed, expand_node);
+            for (int i = 0; i < keep; ++i) {
+                float lp = (probs[i] > 0.0f) ? log(probs[i]) : -1e30f;
+                gsc[i] = use_gumbo ? (lp + nc_gumbo_gumbel_noise(nseed, cids[i])) : lp;
+                gidx[i] = i;
+            }
+            for (int i = 1; i < keep; ++i) {
+                float kv = gsc[i];
+                int ki = gidx[i];
+                int j = i - 1;
+                while (j >= 0 && (gsc[j] < kv || (gsc[j] == kv && cids[gidx[j]] > cids[ki]))) {
+                    gsc[j + 1] = gsc[j];
+                    gidx[j + 1] = gidx[j];
+                    --j;
+                }
+                gsc[j + 1] = kv;
+                gidx[j + 1] = ki;
+            }
+            const int got = min(want, keep);
+            float w[4];
+            float wsum = 0.0f;
+            float top_g = gsc[0];
+            for (int c = 0; c < got; ++c) {
+                w[c] = exp(gsc[c] - top_g);
+                wsum += w[c];
+            }
+            float inv_wsum = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+            for (int c = 0; c < got && pq_len < 64; ++c) {
+                float slot_p = w[c] * inv_wsum;
+                Cand tc;
+                tc.prob = slot_p;
+                tc.priority = expand_cum_p * slot_p;
+                tc.tok = cids[gidx[c]];
+                tc.parent = expand_node;
+                tc.depth = pos + 1;
+                tc.q_dist = qd;
+                tc.used = 0u;
+                pq[pq_len++] = tc;
+            }
+        }
+
+        if (out_tree->num_nodes >= cap_nodes) break;
+        int best_idx = -1;
+        for (int i = 0; i < pq_len; ++i) {
+            if (pq[i].used != 0u) continue;
+            if (best_idx < 0 ||
+                pq[i].priority > pq[best_idx].priority ||
+                (pq[i].priority == pq[best_idx].priority && pq[i].depth < pq[best_idx].depth) ||
+                (pq[i].priority == pq[best_idx].priority && pq[i].depth == pq[best_idx].depth &&
+                 pq[i].tok < pq[best_idx].tok)) {
+                best_idx = i;
+            }
+        }
+        if (best_idx < 0) break;
+        pq[best_idx].used = 1u;
+        const Cand chosen = pq[best_idx];
+        const int idx = out_tree->num_nodes++;
+        out_tree->token_id[idx] = chosen.tok;
+        out_tree->parent[idx] = chosen.parent;
+        out_tree->depth[idx] = chosen.depth;
+        out_tree->ancestor_mask[idx] = out_tree->ancestor_mask[chosen.parent] | (1u << idx);
+        out_tree->node_score[idx] = chosen.priority;
+        out_tree->q_dist[idx] = chosen.q_dist;
+        if (chosen.depth < nd && out_tree->num_nodes < cap_nodes && eq_tail < 16) {
+            expand_queue_node[eq_tail] = idx;
+            expand_queue_cum[eq_tail] = chosen.priority;
+            expand_queue_pos[eq_tail] = chosen.depth;
+            ++eq_tail;
+        }
+    }
+}
+
 kernel void nc_df2_select_path(
     device const float* top_vals [[buffer(0)]],
     device const int* top_ids [[buffer(1)]],

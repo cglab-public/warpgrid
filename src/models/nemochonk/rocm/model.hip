@@ -5053,6 +5053,11 @@ SpecTreeVerifyResult NemoChonkModel::forward_verify_tree_sampled(
     execute_verify_tree_logits_local(tree.token_id, tree.parent, tree.ancestor_mask, Tv, start_pos, logits_ptr, slot_id);
     DFlash2TreeResult clamped = tree;
     clamped.num_nodes = Tv;
+    if (clamped.use_gumbo != 0 && temperature > 0.0f) {
+        return speculative_verify_tree_gumbo(
+            clamped, logits_ptr, cfg.vocab_size, temperature, top_p, clamped.gumbo_seed, rng,
+            0.0f, think_tracker, top_k, min_p, dry_tracker);
+    }
     return speculative_verify_tree_sampled(
         clamped, logits_ptr, cfg.vocab_size, temperature, top_p, rng,
         0.0f, think_tracker, top_k, min_p, dry_tracker);

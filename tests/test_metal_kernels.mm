@@ -17,6 +17,7 @@
 #include "../src/safetensors.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "../src/sampling.hpp"
+#include "../src/treestack.hpp"
 #include "../src/exl3_format.hpp"
 #include "../src/fitq_format.hpp"
 #include "../src/fitq2_format.hpp"
@@ -19797,6 +19798,368 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
             int32_t got_arg = *(const int32_t*)barg.contents;
             EXPECT_TRUE(got_fb == 0);
             EXPECT_TRUE(got_arg == best_ref);
+        });
+        run_test("qwen4_treestack_deltanet_and_conv1d_metal_bit_exact_parity", []() {
+            id<MTLComputePipelineState> p_conv_tree = g_ctx.pso("qwen4_causal_conv1d_silu_tree_kernel");
+            id<MTLComputePipelineState> p_conv_commit = g_ctx.pso("qwen4_causal_conv1d_silu_tree_commit_kernel");
+            id<MTLComputePipelineState> p_dn_tree = g_ctx.pso("qwen4_gated_delta_rule_treestack_kernel");
+            id<MTLComputePipelineState> p_dn_commit = g_ctx.pso("qwen4_gated_delta_rule_treestack_commit_kernel");
+            EXPECT_TRUE(p_conv_tree != nil && p_conv_commit != nil && p_dn_tree != nil && p_dn_commit != nil);
+
+            constexpr uint32_t N = 16;
+            constexpr uint32_t num_k = 2;
+            constexpr uint32_t num_v = 4;
+            constexpr uint32_t hd = 128;
+            constexpr uint32_t key_dim = num_k * hd;
+            constexpr uint32_t val_dim = num_v * hd;
+            constexpr uint32_t C = key_dim * 2u + val_dim;
+
+            const int32_t parent[N] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+            const auto sched = ink::treestack_build_schedule(parent, static_cast<int>(N));
+            EXPECT_TRUE(sched.valid);
+            EXPECT_TRUE(sched.max_stack_depth <= 4);
+
+            std::mt19937 rng(1336u);
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+            std::vector<uint16_t> h_x(N * C), h_cw(C * 4u), h_cstate(3u * C);
+            for (auto& v : h_x) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_cw) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_cstate) v = f32_to_bf16(dist(rng));
+
+            std::vector<uint16_t> h_a(N * num_v), h_b(N * num_v), h_alog(num_v), h_dt(num_v);
+            for (auto& v : h_a) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_b) v = f32_to_bf16(dist(rng));
+            for (auto& v : h_alog) v = f32_to_bf16(-1.5f + dist(rng));
+            for (auto& v : h_dt) v = f32_to_bf16(0.1f + dist(rng));
+
+            std::vector<float> h_state(size_t(num_v) * hd * hd);
+            for (auto& v : h_state) v = dist(rng) * 0.2f;
+
+            std::vector<uint16_t> ref_conv_out(N * C);
+            std::vector<std::vector<uint16_t>> ref_conv_snaps(N, std::vector<uint16_t>(3u * C));
+            for (uint32_t u = 0; u < N; ++u) {
+                const uint16_t* prev_cs = (parent[u] < 0) ? h_cstate.data() : ref_conv_snaps[parent[u]].data();
+                for (uint32_t c = 0; c < C; ++c) {
+                    float w0 = bf16_to_f32(h_cw[c * 4u + 0u]);
+                    float w1 = bf16_to_f32(h_cw[c * 4u + 1u]);
+                    float w2 = bf16_to_f32(h_cw[c * 4u + 2u]);
+                    float w3 = bf16_to_f32(h_cw[c * 4u + 3u]);
+                    float s0 = bf16_to_f32(prev_cs[0u * C + c]);
+                    float s1 = bf16_to_f32(prev_cs[1u * C + c]);
+                    float s2 = bf16_to_f32(prev_cs[2u * C + c]);
+                    float cur = bf16_to_f32(h_x[u * C + c]);
+                    float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+                    float silu = acc / (1.0f + std::exp(-acc));
+                    ref_conv_out[u * C + c] = f32_to_bf16(silu);
+                    ref_conv_snaps[u][0u * C + c] = f32_to_bf16(s1);
+                    ref_conv_snaps[u][1u * C + c] = f32_to_bf16(s2);
+                    ref_conv_snaps[u][2u * C + c] = f32_to_bf16(cur);
+                }
+            }
+
+            std::vector<uint16_t> ref_dn_out(N * val_dim);
+            std::vector<std::vector<float>> ref_dn_snaps(N, std::vector<float>(size_t(num_v) * hd * hd));
+            for (uint32_t u = 0; u < N; ++u) {
+                const float* prev_S = (parent[u] < 0) ? h_state.data() : ref_dn_snaps[parent[u]].data();
+                float* cur_S = ref_dn_snaps[u].data();
+                for (uint32_t hv = 0; hv < num_v; ++hv) {
+                    const uint32_t hk = hv / (num_v / num_k);
+                    float q[hd], k[hd], v[hd];
+                    float q_ss = 0.0f, k_ss = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        q[d] = bf16_to_f32(ref_conv_out[u * C + hk * hd + d]);
+                        k[d] = bf16_to_f32(ref_conv_out[u * C + key_dim + hk * hd + d]);
+                        v[d] = bf16_to_f32(ref_conv_out[u * C + 2u * key_dim + hv * hd + d]);
+                        q_ss += q[d] * q[d];
+                        k_ss += k[d] * k[d];
+                    }
+                    const float q_inv = (1.0f / std::sqrt(q_ss + 1e-6f)) * (1.0f / std::sqrt(static_cast<float>(hd)));
+                    const float k_inv = 1.0f / std::sqrt(k_ss + 1e-6f);
+                    for (uint32_t d = 0; d < hd; ++d) { q[d] *= q_inv; k[d] *= k_inv; }
+                    const float neg_exp_A = -std::exp(bf16_to_f32(h_alog[hv]));
+                    const float a_val = bf16_to_f32(h_a[u * num_v + hv]) + bf16_to_f32(h_dt[hv]);
+                    const float sp = (a_val > 20.0f) ? a_val : std::log(1.0f + std::exp(a_val));
+                    const float decay = std::exp(neg_exp_A * sp);
+                    const float b_val = bf16_to_f32(h_b[u * num_v + hv]);
+                    const float beta = 1.0f / (1.0f + std::exp(-b_val));
+                    const float* S_in = prev_S + size_t(hv) * hd * hd;
+                    float* S_out = cur_S + size_t(hv) * hd * hd;
+                    for (uint32_t j = 0; j < hd; ++j) {
+                        float kv_mem = 0.0f;
+                        for (uint32_t i = 0; i < hd; ++i) {
+                            float sij = S_in[i * hd + j] * decay;
+                            S_out[i * hd + j] = sij;
+                            kv_mem = std::fma(sij, k[i], kv_mem);
+                        }
+                        float delta = (v[j] - kv_mem) * beta;
+                        float oj = 0.0f;
+                        for (uint32_t i = 0; i < hd; ++i) {
+                            float sij = std::fma(k[i], delta, S_out[i * hd + j]);
+                            S_out[i * hd + j] = sij;
+                            oj = std::fma(sij, q[i], oj);
+                        }
+                        ref_dn_out[u * val_dim + hv * hd + j] = f32_to_bf16(oj);
+                    }
+                }
+            }
+
+            const uint32_t aux_slots = static_cast<uint32_t>(std::max(1, sched.max_stack_depth));
+            EXPECT_TRUE(aux_slots <= 4u);
+
+            auto bx = g_ctx.buf(h_x.size() * 2u, h_x.data());
+            auto bcw = g_ctx.buf(h_cw.size() * 2u, h_cw.data());
+            auto bcstate = g_ctx.buf(h_cstate.size() * 2u, h_cstate.data());
+            auto bcout = g_ctx.buf(N * C * 2u);
+            auto bpar = g_ctx.buf(N * sizeof(int32_t), parent);
+
+            auto ba = g_ctx.buf(h_a.size() * 2u, h_a.data());
+            auto bb = g_ctx.buf(h_b.size() * 2u, h_b.data());
+            auto balog = g_ctx.buf(h_alog.size() * 2u, h_alog.data());
+            auto bdt = g_ctx.buf(h_dt.size() * 2u, h_dt.data());
+            auto bstate = g_ctx.buf(h_state.size() * sizeof(float), h_state.data());
+            auto bdout = g_ctx.buf(N * val_dim * 2u);
+            auto baux = g_ctx.buf(size_t(aux_slots) * num_v * hd * hd * sizeof(float));
+            auto bsteps = g_ctx.buf(N * sizeof(ink::TreeStackStep), sched.steps);
+
+            const int32_t commit_path[5] = {0, 1, 3, 7, 15};
+            auto bcpath = g_ctx.buf(5 * sizeof(int32_t), commit_path);
+
+            struct ConvP { uint32_t T, C, K; };
+            struct DnP { uint32_t T, num_k_heads, num_v_heads, head_dim; };
+            ConvP cp{N, C, 4u};
+            ConvP cp_commit{5u, C, 4u};
+            DnP dp{N, num_k, num_v, hd};
+            DnP dp_commit{5u, num_k, num_v, hd};
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            [enc setComputePipelineState:p_conv_tree];
+            [enc setBuffer:bx offset:0 atIndex:0];
+            [enc setBuffer:bcw offset:0 atIndex:1];
+            [enc setBuffer:bcstate offset:0 atIndex:2];
+            [enc setBuffer:bcout offset:0 atIndex:3];
+            [enc setBuffer:bpar offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:p_dn_tree];
+            [enc setBuffer:bcout offset:0 atIndex:0];
+            [enc setBuffer:ba offset:0 atIndex:1];
+            [enc setBuffer:bb offset:0 atIndex:2];
+            [enc setBuffer:balog offset:0 atIndex:3];
+            [enc setBuffer:bdt offset:0 atIndex:4];
+            [enc setBuffer:bstate offset:0 atIndex:5];
+            [enc setBuffer:bdout offset:0 atIndex:6];
+            [enc setBuffer:baux offset:0 atIndex:7];
+            [enc setBuffer:bsteps offset:0 atIndex:8];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(num_v, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_dn_commit];
+            [enc setBuffer:bcout offset:0 atIndex:0];
+            [enc setBuffer:ba offset:0 atIndex:1];
+            [enc setBuffer:bb offset:0 atIndex:2];
+            [enc setBuffer:balog offset:0 atIndex:3];
+            [enc setBuffer:bdt offset:0 atIndex:4];
+            [enc setBuffer:bstate offset:0 atIndex:5];
+            [enc setBuffer:bcpath offset:0 atIndex:6];
+            [enc setBytes:&dp_commit length:sizeof(dp_commit) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(num_v, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:p_conv_commit];
+            [enc setBuffer:bx offset:0 atIndex:0];
+            [enc setBuffer:bcstate offset:0 atIndex:1];
+            [enc setBuffer:bcpath offset:0 atIndex:2];
+            [enc setBytes:&cp_commit length:sizeof(cp_commit) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            const uint16_t* got_cout = static_cast<const uint16_t*>(bcout.contents);
+            float max_conv_diff = 0.0f;
+            for (size_t i = 0; i < ref_conv_out.size(); ++i) {
+                max_conv_diff = std::max(max_conv_diff, std::fabs(bf16_to_f32(got_cout[i]) - bf16_to_f32(ref_conv_out[i])));
+            }
+            EXPECT_TRUE(max_conv_diff < 1e-2f);
+
+            const uint16_t* got_dout = static_cast<const uint16_t*>(bdout.contents);
+            float max_dn_diff = 0.0f;
+            for (size_t i = 0; i < ref_dn_out.size(); ++i) {
+                max_dn_diff = std::max(max_dn_diff, std::fabs(bf16_to_f32(got_dout[i]) - bf16_to_f32(ref_dn_out[i])));
+            }
+            EXPECT_TRUE(max_dn_diff < 1e-2f);
+
+            const float* got_state = static_cast<const float*>(bstate.contents);
+            float max_state_diff = 0.0f;
+            for (size_t i = 0; i < h_state.size(); ++i) {
+                max_state_diff = std::max(max_state_diff, std::fabs(got_state[i] - ref_dn_snaps[15][i]));
+            }
+            EXPECT_TRUE(max_state_diff < 1e-4f);
+
+            const uint16_t* got_cstate = static_cast<const uint16_t*>(bcstate.contents);
+            EXPECT_TRUE(std::memcmp(got_cstate, ref_conv_snaps[15].data(), h_cstate.size() * 2u) == 0);
+
+            id<MTLComputePipelineState> p_dn_snaps = g_ctx.pso("qwen4_gated_delta_rule_snaps_kernel");
+            EXPECT_TRUE(p_dn_snaps != nil);
+            std::vector<uint16_t> path_qkv(5u * C), path_a(5u * num_v), path_b(5u * num_v);
+            for (int i = 0; i < 5; ++i) {
+                const int u = commit_path[i];
+                std::memcpy(path_qkv.data() + size_t(i) * C, got_cout + size_t(u) * C, C * 2u);
+                std::memcpy(path_a.data() + size_t(i) * num_v, h_a.data() + size_t(u) * num_v, num_v * 2u);
+                std::memcpy(path_b.data() + size_t(i) * num_v, h_b.data() + size_t(u) * num_v, num_v * 2u);
+            }
+            auto b_pqkv = g_ctx.buf(path_qkv.size() * 2u, path_qkv.data());
+            auto b_pa = g_ctx.buf(path_a.size() * 2u, path_a.data());
+            auto b_pb = g_ctx.buf(path_b.size() * 2u, path_b.data());
+            auto b_pstate = g_ctx.buf(h_state.size() * sizeof(float), h_state.data());
+            auto b_pout = g_ctx.buf(5u * val_dim * 2u);
+            auto b_psnaps = g_ctx.buf(5u * size_t(num_v) * hd * hd * sizeof(float));
+            id<MTLCommandBuffer> cb2 = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            [enc2 setComputePipelineState:p_dn_snaps];
+            [enc2 setBuffer:b_pqkv offset:0 atIndex:0];
+            [enc2 setBuffer:b_pa offset:0 atIndex:1];
+            [enc2 setBuffer:b_pb offset:0 atIndex:2];
+            [enc2 setBuffer:balog offset:0 atIndex:3];
+            [enc2 setBuffer:bdt offset:0 atIndex:4];
+            [enc2 setBuffer:b_pstate offset:0 atIndex:5];
+            [enc2 setBuffer:b_pout offset:0 atIndex:6];
+            [enc2 setBuffer:b_psnaps offset:0 atIndex:7];
+            [enc2 setBytes:&dp_commit length:sizeof(dp_commit) atIndex:8];
+            [enc2 dispatchThreadgroups:MTLSizeMake(num_v, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc2 endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb2));
+
+            EXPECT_TRUE(std::memcmp(bstate.contents, b_pstate.contents, h_state.size() * sizeof(float)) == 0);
+            const uint16_t* got_pout = static_cast<const uint16_t*>(b_pout.contents);
+            for (int i = 0; i < 5; ++i) {
+                const int u = commit_path[i];
+                EXPECT_TRUE(std::memcmp(got_dout + size_t(u) * val_dim, got_pout + size_t(i) * val_dim, val_dim * 2u) == 0);
+            }
+        });
+        run_test("nemochonk_metal_gumbo_select_tree_parity", []() {
+            id<MTLComputePipelineState> p_tree = g_ctx.pso("nc_df2_select_tree");
+            EXPECT_TRUE(p_tree != nil);
+
+            constexpr uint32_t nd = 3;
+            constexpr uint32_t cand_k = 8;
+            constexpr uint32_t tree_size = 8;
+            std::vector<float> top_vals(nd * cand_k);
+            std::vector<int32_t> top_ids(nd * cand_k);
+            for (uint32_t d = 0; d < nd; ++d) {
+                for (uint32_t k = 0; k < cand_k; ++k) {
+                    top_ids[d * cand_k + k] = static_cast<int32_t>((d * 5u + k) % 16u);
+                    top_vals[d * cand_k + k] = 3.2f - 0.3f * static_cast<float>(k);
+                }
+            }
+
+            struct NcDf2SelectTreeParams {
+                int32_t anchor_tok;
+                uint32_t nd;
+                uint32_t cand_k;
+                uint32_t tree_size;
+                float inv_temp;
+                float top_p;
+                int32_t top_k;
+                float min_p;
+                float softcap;
+                uint32_t use_gumbo;
+                uint64_t gumbo_seed;
+            };
+            NcDf2SelectTreeParams p{};
+            p.anchor_tok = 9;
+            p.nd = nd;
+            p.cand_k = cand_k;
+            p.tree_size = tree_size;
+            p.inv_temp = 1.0f;
+            p.top_p = 1.0f;
+            p.top_k = 0;
+            p.min_p = 0.0f;
+            p.softcap = 0.0f;
+            p.use_gumbo = 1u;
+            p.gumbo_seed = 0x1336BEEF98765432ULL;
+
+            auto bvals = g_ctx.buf(top_vals.size() * sizeof(float), top_vals.data());
+            auto bids = g_ctx.buf(top_ids.size() * sizeof(int32_t), top_ids.data());
+            auto btree = g_ctx.buf(sizeof(ink::DFlash2TreeResult));
+            std::memset(btree.contents, 0, sizeof(ink::DFlash2TreeResult));
+
+            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_tree];
+            [enc setBuffer:bvals offset:0 atIndex:0];
+            [enc setBuffer:bids offset:0 atIndex:1];
+            [enc setBuffer:btree offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb));
+
+            ink::DFlash2TreeResult gpu_tree{};
+            std::memcpy(&gpu_tree, btree.contents, sizeof(gpu_tree));
+            EXPECT_TRUE(gpu_tree.num_nodes == static_cast<int32_t>(tree_size));
+            EXPECT_TRUE(gpu_tree.use_gumbo == 1u);
+            EXPECT_TRUE(gpu_tree.gumbo_seed == p.gumbo_seed);
+            EXPECT_TRUE(gpu_tree.token_id[0] == 9);
+            EXPECT_TRUE(gpu_tree.parent[0] == -1);
+            EXPECT_TRUE(gpu_tree.ancestor_mask[0] == 1u);
+
+            ink::DFlash2SelectParams sp{};
+            sp.inv_temp = 1.0f;
+            sp.top_p = 1.0f;
+            sp.keyed_seed = p.gumbo_seed;
+            sp.use_gumbo = 1;
+            ink::DFlash2TreeResult host_tree{};
+            const int hn = ink::treestack_select_tree_gumbo_host(
+                9, top_vals.data(), top_ids.data(), static_cast<int>(nd), static_cast<int>(cand_k),
+                static_cast<int>(tree_size), &sp, &host_tree);
+            EXPECT_TRUE(hn == gpu_tree.num_nodes);
+            for (int i = 0; i < hn; ++i) {
+                EXPECT_TRUE(gpu_tree.parent[i] == host_tree.parent[i]);
+                EXPECT_TRUE(gpu_tree.depth[i] == host_tree.depth[i]);
+                EXPECT_TRUE(gpu_tree.ancestor_mask[i] == host_tree.ancestor_mask[i]);
+                EXPECT_TRUE(gpu_tree.token_id[i] == host_tree.token_id[i]);
+                EXPECT_TRUE(std::isfinite(gpu_tree.node_score[i]));
+            }
+
+            NcDf2SelectTreeParams pg = p;
+            pg.inv_temp = 0.0f;
+            pg.top_k = 1;
+            pg.top_p = 0.5f;
+            pg.min_p = 0.5f;
+            pg.use_gumbo = 0u;
+            std::memset(btree.contents, 0, sizeof(ink::DFlash2TreeResult));
+            id<MTLCommandBuffer> cb_g = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc_g = [cb_g computeCommandEncoder];
+            [enc_g setComputePipelineState:p_tree];
+            [enc_g setBuffer:bvals offset:0 atIndex:0];
+            [enc_g setBuffer:bids offset:0 atIndex:1];
+            [enc_g setBuffer:btree offset:0 atIndex:2];
+            [enc_g setBytes:&pg length:sizeof(pg) atIndex:3];
+            [enc_g dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc_g endEncoding];
+            EXPECT_TRUE(g_ctx.run_cb(cb_g));
+            ink::DFlash2TreeResult greedy_gpu{};
+            std::memcpy(&greedy_gpu, btree.contents, sizeof(greedy_gpu));
+            ink::DFlash2SelectParams sp_g{};
+            sp_g.inv_temp = 0.0f;
+            sp_g.top_k = 1;
+            sp_g.top_p = 0.5f;
+            sp_g.min_p = 0.5f;
+            sp_g.use_gumbo = 0;
+            ink::DFlash2TreeResult greedy_host{};
+            const int hng = ink::treestack_select_tree_gumbo_host(
+                9, top_vals.data(), top_ids.data(), static_cast<int>(nd), static_cast<int>(cand_k),
+                static_cast<int>(tree_size), &sp_g, &greedy_host);
+            EXPECT_TRUE(greedy_gpu.num_nodes == hng);
+            EXPECT_TRUE(greedy_gpu.num_nodes == static_cast<int32_t>(tree_size));
+            for (int i = 0; i < hng; ++i) {
+                EXPECT_TRUE(greedy_gpu.token_id[i] == greedy_host.token_id[i]);
+                EXPECT_TRUE(std::isfinite(greedy_gpu.node_score[i]));
+            }
         });
         dory2_metal_test::run_all();
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

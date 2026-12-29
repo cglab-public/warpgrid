@@ -1,4 +1,5 @@
 #pragma once
+#include "treestack.hpp"
 #include "cold_moe_cache.hpp"
 #include "expert_offload.hpp"
 #include "prefix_cache.hpp"
@@ -936,6 +937,24 @@ inline Qwen4VerifySnapshotPlan plan_qwen4_verify_snapshots(const Qwen4VerifySnap
     plan.ple_conv_snap_bytes = kQwen4VerifyMaxTokens * in.ple_conv_state_bytes;
     plan.per_slot_bytes = n_lin * (plan.conv_snap_bytes + plan.ssm_snap_bytes) +
                           n_full * plan.qsa_tail_snap_bytes + plan.ple_conv_snap_bytes;
+    plan.total_bytes = (size_t)in.slots * plan.per_slot_bytes;
+    return plan;
+}
+
+inline Qwen4VerifySnapshotPlan plan_qwen4_treestack_verify_snapshots(
+    const Qwen4VerifySnapshotPlanInput& in, int tree_size) {
+    Qwen4VerifySnapshotPlan plan;
+    plan.dflash2_enabled = in.dflash2_requested && in.dflash2_pipelines_ready && !in.cold_moe_active;
+    plan.allocate = (plan.dflash2_enabled || in.spec_ngram) && in.slots > 0 && tree_size > 0;
+    if (!plan.allocate) return plan;
+    const size_t n_lin = (size_t)std::max(0, in.num_linear_layers);
+    const size_t n_full = (size_t)std::max(0, in.num_full_layers);
+    const size_t aux_slots = (size_t)std::max(1, treestack_max_aux_slots(tree_size));
+    plan.conv_snap_bytes = 0;
+    plan.ssm_snap_bytes = aux_slots * in.lin_ssm_state_bytes;
+    plan.qsa_tail_snap_bytes = (size_t)tree_size * in.idx_k_tail_bytes;
+    plan.ple_conv_snap_bytes = 0;
+    plan.per_slot_bytes = n_lin * plan.ssm_snap_bytes + n_full * plan.qsa_tail_snap_bytes;
     plan.total_bytes = (size_t)in.slots * plan.per_slot_bytes;
     return plan;
 }

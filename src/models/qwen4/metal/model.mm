@@ -597,6 +597,10 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_dilated_conv1d_silu_add_snaps = nil;
     id<MTLComputePipelineState> pso_causal_conv1d_silu_snaps = nil;
     id<MTLComputePipelineState> pso_gated_delta_rule_snaps = nil;
+    id<MTLComputePipelineState> pso_causal_conv1d_silu_tree = nil;
+    id<MTLComputePipelineState> pso_causal_conv1d_silu_tree_commit = nil;
+    id<MTLComputePipelineState> pso_gated_delta_rule_treestack = nil;
+    id<MTLComputePipelineState> pso_gated_delta_rule_treestack_commit = nil;
     id<MTLComputePipelineState> pso_qsa_k_compress_snaps = nil;
     id<MTLComputePipelineState> pso_argmax_batch = nil;
     id<MTLComputePipelineState> pso_argmax_batch_stage1 = nil;
@@ -1473,6 +1477,10 @@ struct Qwen4Model::Impl {
         pso_dilated_conv1d_silu_add_snaps = make_pso("qwen4_dilated_conv1d_silu_add_snaps_kernel");
         pso_causal_conv1d_silu_snaps = make_pso("qwen4_causal_conv1d_silu_snaps_kernel");
         pso_gated_delta_rule_snaps = make_pso("qwen4_gated_delta_rule_snaps_kernel");
+        pso_causal_conv1d_silu_tree = make_pso("qwen4_causal_conv1d_silu_tree_kernel", true);
+        pso_causal_conv1d_silu_tree_commit = make_pso("qwen4_causal_conv1d_silu_tree_commit_kernel", true);
+        pso_gated_delta_rule_treestack = make_pso("qwen4_gated_delta_rule_treestack_kernel", true);
+        pso_gated_delta_rule_treestack_commit = make_pso("qwen4_gated_delta_rule_treestack_commit_kernel", true);
         pso_qsa_k_compress_snaps = make_pso("qwen4_qsa_k_compress_snaps_kernel");
         pso_argmax_batch = make_pso("qwen4_argmax_batch_kernel");
         pso_argmax_batch_stage1 = make_pso("qwen4_argmax_batch_stage1_kernel");
