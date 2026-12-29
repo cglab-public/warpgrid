@@ -2546,6 +2546,24 @@ class OpenAIServer : public HttpServerBase {
             });
     }
 
+    void handle_detokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        handle_detokenize_with_tokenizer(fd, tok_, req, cors);
+    }
+
+    void handle_props(socket_t fd, const std::string& cors) override {
+        char temp_buf[32], top_p_buf[32];
+        std::snprintf(temp_buf, sizeof(temp_buf), "%.2f", default_temp_);
+        std::snprintf(top_p_buf, sizeof(top_p_buf), "%.2f", default_top_p_);
+        std::string out = "{\"default_generation_settings\":{\"temperature\":" +
+                          std::string(temp_buf) + ",\"top_p\":" +
+                          std::string(top_p_buf) + ",\"top_k\":" +
+                          std::to_string(default_top_k_) + "},\"total_slots\":" +
+                          std::to_string(model_.max_slots) + ",\"model_path\":" +
+                          json::escape_str(served_name_) + ",\"n_ctx\":" +
+                          std::to_string(model_.max_seq_len) + "}";
+        send_json(fd, 200, out, cors);
+    }
+
     void handle_anthropic_count_tokens(socket_t fd, const json::Value& req, const std::string& cors) override {
         handle_anthropic_count_tokens_with_tokenizer(
             fd, req, cors,
@@ -3831,6 +3849,20 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        bool echo = req.contains("echo") && req["echo"].as_bool(false);
+        std::string suffix;
+        if (req.contains("suffix") && req["suffix"].is_string()) {
+            suffix = req["suffix"].as_str();
+        }
+        bool include_usage = false;
+        if (stream) {
+            std::string usage_err;
+            if (!parse_stream_include_usage(req, include_usage, usage_err)) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json(usage_err, "invalid_request_error", "stream_options"));
+                return;
+            }
+        }
         std::string req_err, req_param;
         int default_loops = 0;
         int max_loops = 0;
@@ -3891,6 +3923,13 @@ class OpenAIServer : public HttpServerBase {
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped;
         if (stream && !send_sse_headers(fd)) return;
+        if (echo && stream) {
+            std::string echo_chunk = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                                     json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                                     json::escape_str(sanitize_utf8_for_json(req["prompt"].as_str())) +
+                                     ",\"finish_reason\":null}]}\n\n";
+            if (!send_all(fd, echo_chunk)) return;
+        }
         if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st)) return;
 
         std::string full_text;
@@ -4052,14 +4091,33 @@ class OpenAIServer : public HttpServerBase {
         }
         record_telemetry(false, finish_reason);
         if (stream) {
+            if (!suffix.empty()) {
+                std::string sfx_chunk = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                                        json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                                        json::escape_str(sanitize_utf8_for_json(suffix)) +
+                                        ",\"finish_reason\":null}]}\n\n";
+                send_all(fd, sfx_chunk);
+            }
             std::string tail = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
                                json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" +
-                               json::escape_str(finish_reason) + "}]}\n\ndata: [DONE]\n\n";
+                               json::escape_str(finish_reason) + "}]}\n\n";
+            if (include_usage) {
+                tail += "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                        json::escape_str(served_name_) + ",\"choices\":[],\"usage\":{\"prompt_tokens\":" +
+                        std::to_string(prompt_len) + ",\"completion_tokens\":" +
+                        std::to_string(completion_tokens) + ",\"total_tokens\":" +
+                        std::to_string(prompt_len + completion_tokens) + "}}\n\n";
+            }
+            tail += "data: [DONE]\n\n";
             send_all(fd, tail);
         } else {
+            std::string final_text;
+            if (echo) final_text = req["prompt"].as_str();
+            final_text += full_text;
+            if (!suffix.empty()) final_text += suffix;
             std::string out = "{\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
                               json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
-                              json::escape_str(sanitize_utf8_for_json(full_text)) + ",\"finish_reason\":" +
+                              json::escape_str(sanitize_utf8_for_json(final_text)) + ",\"finish_reason\":" +
                               json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":" +
                               std::to_string(prompt_len) + ",\"completion_tokens\":" +
                               std::to_string(completion_tokens) + ",\"total_tokens\":" +

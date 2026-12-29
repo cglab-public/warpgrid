@@ -703,5 +703,6 @@ e2e-hardening:
 	python3 scripts/e2e_hardening_suite.py --base-url "$(or $(URL),http://127.0.0.1:8000)" $(if $(MODEL),--model "$(MODEL)",) $(if $(SKIP_VISION),--skip-vision,) $(if $(JSON_OUT),--json-out "$(JSON_OUT)",)
 
 tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_anthropic_api.inc
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_detokenize_props_completions.inc
 
 .PHONY: bench-test bench-render bench-check ci-check test-host-filter bench-pr e2e-hardening test-spec16-host test-spec16-host-asan test-spec21-host test-spec21-host-asan test-spec23-host test-spec23-host-asan test-spec16-cuda test-spec17-cpu-miss test-spec18a test-spec18b-kv-fp8 test-spec19 test-spec20b test-ultralight-dash test-ultralight-dash-asan clean-ultralight-dash

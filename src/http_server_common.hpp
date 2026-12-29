@@ -1443,6 +1443,33 @@ protected:
                               cors);
                 }
             }
+        } else if (method == "POST" && (path == "/detokenize" || path == "/v1/detokenize")) {
+            if (is_draining()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "server_draining"),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_detokenize(fd, req, cors);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400,
+                              format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                              cors);
+                }
+            }
+        } else if (method == "GET" && path == "/props") {
+            if (is_draining()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "server_draining"),
+                          cors);
+            } else {
+                handle_props(fd, cors);
+            }
         } else {
             send_json(fd, 404,
                       format_openai_error_json("not found", "invalid_request_error", "not_found"),
@@ -1586,6 +1613,63 @@ protected:
         send_json(fd, 200, out, cors);
     }
 
+    void handle_detokenize_with_tokenizer(
+        socket_t fd,
+        const Tokenizer& tok,
+        const json::Value& req,
+        const std::string& cors) {
+        if (!req.is_object()) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_openai_error_json("Request body must be a JSON object",
+                                               "invalid_request_error", "invalid_request"),
+                      cors);
+            return;
+        }
+        if (!req.contains("tokens") || !req["tokens"].is_array()) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_openai_error_json("'tokens' must be an array of integers",
+                                               "invalid_request_error", "tokens"),
+                      cors);
+            return;
+        }
+        const auto& arr = req["tokens"].arr;
+        if (arr.size() > 65536) {
+            metrics_.on_request_error();
+            send_json(fd, 400,
+                      format_openai_error_json("'tokens' array exceeds maximum length of 65536",
+                                               "invalid_request_error", "tokens"),
+                      cors);
+            return;
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(arr.size());
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (!arr[i].is_number()) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'tokens' must contain only non-negative integers",
+                                                   "invalid_request_error", "tokens"),
+                          cors);
+                return;
+            }
+            int64_t v = arr[i].as_i64(0);
+            if (v < 0) {
+                metrics_.on_request_error();
+                send_json(fd, 400,
+                          format_openai_error_json("'tokens' must contain only non-negative integers",
+                                                   "invalid_request_error", "tokens"),
+                          cors);
+                return;
+            }
+            ids.push_back(static_cast<int32_t>(v));
+        }
+        std::string decoded = tok.decode(ids, false);
+        std::string out = "{\"content\":" + json::escape_str(sanitize_utf8_for_json(decoded)) + "}";
+        send_json(fd, 200, out, cors);
+    }
+
     void handle_anthropic_count_tokens_with_tokenizer(
         socket_t fd,
         const json::Value& req,
@@ -1627,6 +1711,19 @@ protected:
         send_json(fd, 501,
                   format_openai_error_json("tokenize endpoint not supported",
                                            "server_error", "not_implemented"),
+                  cors);
+    }
+    virtual void handle_detokenize(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 404,
+                  format_openai_error_json("detokenize endpoint not supported",
+                                           "invalid_request_error", "not_found"),
+                  cors);
+    }
+    virtual void handle_props(socket_t fd, const std::string& cors) {
+        send_json(fd, 404,
+                  format_openai_error_json("props endpoint not supported",
+                                           "invalid_request_error", "not_found"),
                   cors);
     }
     virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {

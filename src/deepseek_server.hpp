@@ -2494,6 +2494,22 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             });
     }
 
+    void handle_detokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        handle_detokenize_with_tokenizer(fd, tok_, req, cors);
+    }
+
+    void handle_props(socket_t fd, const std::string& cors) override {
+        char temp_buf[32];
+        std::snprintf(temp_buf, sizeof(temp_buf), "%.2f", default_temp_);
+        std::string out = "{\"default_generation_settings\":{\"temperature\":" +
+                          std::string(temp_buf) + ",\"top_k\":" +
+                          std::to_string(default_top_k_) + "},\"total_slots\":" +
+                          std::to_string(model_.max_slots) + ",\"model_path\":" +
+                          json::escape_str(served_name_) + ",\"n_ctx\":" +
+                          std::to_string(model_.max_seq_len) + "}";
+        send_json(fd, 200, out, cors);
+    }
+
     void handle_anthropic_count_tokens(socket_t fd, const json::Value& req, const std::string& cors) override {
         handle_anthropic_count_tokens_with_tokenizer(
             fd, req, cors,
@@ -3181,6 +3197,255 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
             }
             send_json(fd, 200, json::dump(resp));
+        }
+    }
+
+    void handle_completion(socket_t fd, const json::Value& req) override {
+        if (!req.is_object() || !req.contains("prompt") || !req["prompt"].is_string()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json("'prompt' must be a string", "invalid_request_error", "prompt"));
+            return;
+        }
+        std::vector<std::string> stop_seqs;
+        std::string stop_err;
+        if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json(stop_err, "invalid_request_error", "stop"));
+            return;
+        }
+        bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        bool echo = req.contains("echo") && req["echo"].as_bool(false);
+        std::string suffix;
+        if (req.contains("suffix") && req["suffix"].is_string()) {
+            suffix = req["suffix"].as_str();
+        }
+        bool include_usage = false;
+        if (stream) {
+            std::string usage_err;
+            if (!parse_stream_include_usage(req, include_usage, usage_err)) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json(usage_err, "invalid_request_error", "stream_options"));
+                return;
+            }
+        }
+        auto st = std::make_shared<RequestState>();
+        st->client_fd.store(fd, std::memory_order_relaxed);
+        struct ClientFdGuard {
+            std::shared_ptr<RequestState> req;
+            ~ClientFdGuard() {
+                if (req) req->client_fd.store(kInvalidSocket, std::memory_order_relaxed);
+            }
+        } client_fd_guard{st};
+        st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
+        auto sp = parse_sampling_params(req, default_temp_, 1.0f, 0, default_top_k_);
+        st->temperature = sp.temperature;
+        st->top_p = sp.top_p;
+        st->top_k = sp.top_k;
+        st->seed = sp.seed;
+        st->rng.seed(st->seed);
+        st->penalty_tracker.frequency_penalty = sp.frequency_penalty;
+        st->penalty_tracker.presence_penalty = sp.presence_penalty;
+        st->penalty_tracker.repetition_penalty = sp.repetition_penalty;
+        st->penalty_tracker.logit_bias = sp.logit_bias;
+        st->t_start = std::chrono::steady_clock::now();
+        st->start_unix_ns = now_unix_ns();
+        st->prompt_ids = tok_.encode(req["prompt"].as_str(), true);
+        if (st->prompt_ids.empty()) st->prompt_ids.push_back(std::max(0, tok_.bos_id));
+        int prompt_len = static_cast<int>(st->prompt_ids.size());
+        int clamped = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
+        if (clamped <= 0) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
+            return;
+        }
+        st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+        st->max_tokens = clamped;
+        if (stream && !send_sse_headers(fd)) return;
+        if (echo && stream) {
+            std::string echo_chunk = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                                     json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                                     json::escape_str(sanitize_utf8_for_json(req["prompt"].as_str())) +
+                                     ",\"finish_reason\":null}]}\n\n";
+            if (!send_all(fd, echo_chunk)) return;
+        }
+        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st)) return;
+
+        std::string full_text;
+        std::string pending_utf8;
+        int completion_tokens = 0;
+        double ttft_ms = 0.0;
+        bool got_first_tok = false;
+        std::string finish_reason = "length";
+        bool client_ok = true;
+        bool stop_triggered = false;
+        StopSequenceMatcher stop_matcher(std::move(stop_seqs));
+        const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
+        auto last_write = std::chrono::steady_clock::now();
+
+        auto send_text_chunk = [&](const std::string& text) -> bool {
+            if (!stream || text.empty()) return true;
+            last_write = std::chrono::steady_clock::now();
+            std::string chunk = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                                json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                                json::escape_str(sanitize_utf8_for_json(text)) + ",\"finish_reason\":null}]}\n\n";
+            return send_all(fd, chunk);
+        };
+        auto push_utf8_text = [&](const std::string& piece) -> bool {
+            if (piece.empty()) return true;
+            pending_utf8 += piece;
+            std::string ready = extract_complete_utf8_prefix(pending_utf8);
+            if (ready.empty()) return true;
+            full_text += ready;
+            return send_text_chunk(ready);
+        };
+        auto flush_utf8_text = [&]() -> bool {
+            if (pending_utf8.empty()) return true;
+            full_text += pending_utf8;
+            bool ok = send_text_chunk(pending_utf8);
+            pending_utf8.clear();
+            return ok;
+        };
+
+        const int cmpl_poll_ms = (ka_ms > 0) ? std::min(ka_ms, kClientDisconnectPollMs) : kClientDisconnectPollMs;
+        while (client_ok && !stop_triggered) {
+            std::deque<int32_t> batch;
+            bool is_done = false;
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                st->cv.wait_for(lk, std::chrono::milliseconds(cmpl_poll_ms), [&]() {
+                    return !st->tokens.empty() || st->finished;
+                });
+                batch.swap(st->tokens);
+                is_done = st->finished;
+            }
+            if (batch.empty() && !is_done && is_socket_write_broken(fd)) {
+                client_ok = false;
+                break;
+            }
+            for (int32_t tid : batch) {
+                if (!stream && is_socket_write_broken(fd)) {
+                    client_ok = false;
+                    break;
+                }
+                if (!got_first_tok) {
+                    got_first_tok = true;
+                    ttft_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - st->t_start).count();
+                }
+                if (tok_.is_stop_token(tid)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                ++completion_tokens;
+                std::string piece = tok_.decode_token(tid, false);
+                auto sr = stop_matcher.push(piece);
+                if (!sr.emit.empty()) {
+                    if (!push_utf8_text(sr.emit)) {
+                        client_ok = false;
+                        break;
+                    }
+                }
+                if (sr.matched) {
+                    stop_triggered = true;
+                    finish_reason = "stop";
+                    if (!flush_utf8_text()) client_ok = false;
+                    break;
+                }
+            }
+            if (is_done) break;
+            if (client_ok && stream && ka_ms > 0) {
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_write).count() >= ka_ms) {
+                    if (is_socket_write_broken(fd) || !send_all(fd, kSseKeepaliveFrame)) {
+                        client_ok = false;
+                    } else {
+                        last_write = now;
+                    }
+                }
+            }
+        }
+
+        RequestErrorInfo worker_err = st->read_error();
+        auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
+            RequestTelemetryInput tin;
+            tin.req_id = st->req_id;
+            tin.slot_id = st->slot_id;
+            tin.prompt_tokens = prompt_len;
+            tin.cached_tokens = st->cached_tokens;
+            tin.completion_tokens = completion_tokens;
+            tin.ttft_ms = ttft_ms;
+            tin.temperature = st->temperature;
+            tin.t_start = st->t_start;
+            tin.start_unix_ns = st->start_unix_ns;
+            tin.cancelled = cancelled;
+            tin.finish_reason = fin_reason;
+            tin.error = worker_err.message;
+            record_request_telemetry(tin);
+        };
+
+        if (!client_ok || st->client_disconnected.load(std::memory_order_relaxed)) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            st->wait_until_finished(stop_worker_);
+            record_telemetry(true, "cancelled");
+            return;
+        }
+        if (!worker_err.message.empty()) {
+            record_telemetry(false, "error");
+            send_client_error(fd, stream, worker_err);
+            return;
+        }
+        if (stop_triggered) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            st->wait_until_finished(stop_worker_);
+        } else {
+            if (stop_matcher.active()) {
+                std::string tail = stop_matcher.flush();
+                if (!tail.empty() && !push_utf8_text(tail)) {
+                    record_telemetry(true, "cancelled");
+                    return;
+                }
+            }
+            if (!flush_utf8_text()) {
+                record_telemetry(true, "cancelled");
+                return;
+            }
+        }
+        record_telemetry(false, finish_reason);
+        if (stream) {
+            if (!suffix.empty()) {
+                std::string sfx_chunk = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                                        json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                                        json::escape_str(sanitize_utf8_for_json(suffix)) +
+                                        ",\"finish_reason\":null}]}\n\n";
+                send_all(fd, sfx_chunk);
+            }
+            std::string tail = "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                               json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" +
+                               json::escape_str(finish_reason) + "}]}\n\n";
+            if (include_usage) {
+                tail += "data: {\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                        json::escape_str(served_name_) + ",\"choices\":[],\"usage\":{\"prompt_tokens\":" +
+                        std::to_string(prompt_len) + ",\"completion_tokens\":" +
+                        std::to_string(completion_tokens) + ",\"total_tokens\":" +
+                        std::to_string(prompt_len + completion_tokens) + "}}\n\n";
+            }
+            tail += "data: [DONE]\n\n";
+            send_all(fd, tail);
+        } else {
+            std::string final_text;
+            if (echo) final_text = req["prompt"].as_str();
+            final_text += full_text;
+            if (!suffix.empty()) final_text += suffix;
+            std::string out = "{\"id\":\"cmpl-warpgrid\",\"object\":\"text_completion\",\"model\":" +
+                              json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"text\":" +
+                              json::escape_str(sanitize_utf8_for_json(final_text)) + ",\"finish_reason\":" +
+                              json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":" +
+                              std::to_string(prompt_len) + ",\"completion_tokens\":" +
+                              std::to_string(completion_tokens) + ",\"total_tokens\":" +
+                              std::to_string(prompt_len + completion_tokens) + "}}";
+            send_json(fd, 200, out);
         }
     }
 
