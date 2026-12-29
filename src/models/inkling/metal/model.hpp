@@ -34,6 +34,7 @@ public:
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = false;
     bool kv_int4 = false;
+    bool kv_int2 = false;
     bool low_mem = false;
     bool spec_ngram = false;
     bool disable_vision = false;

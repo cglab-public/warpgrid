@@ -35,6 +35,7 @@ public:
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
     bool kv_int4 = false;
+    bool kv_int2 = false;
     double kv_budget_gb = 0.0;
     double hicache_ram_gb = -1.0;
 

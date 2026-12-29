@@ -118,6 +118,7 @@ struct GenericRunOptions {
     bool cpu_pin = true;
     bool prewarm_mmap = false;
     bool kv_int4 = false;
+    bool kv_int2 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
     bool profile_mode = false;
@@ -1655,6 +1656,7 @@ int main(int argc, char** argv) {
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
     bool kv_int4 = false;
+    bool kv_int2 = false;
     bool kv_q8 = false;
     bool low_mem = false;
     bool disable_vision = false;
@@ -2324,6 +2326,7 @@ int main(int argc, char** argv) {
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
         else if (a == "--kv-int4") { kv_int4 = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvInt4); }
+        else if (a == "--kv-int2") { kv_int2 = true; }
         else if (a == "--kv-q8") { kv_q8 = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvQ8); }
         else if (a == "--low-mem") { low_mem = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::LowMem); }
         else if (a == "--no-vision") { disable_vision = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DisableVision); }
@@ -4643,10 +4646,26 @@ int main(int argc, char** argv) {
         model.moe_nvfp4 = moe_nvfp4;
         model.local_kv_fp8 = local_kv_fp8;
         model.kv_int4 = kv_int4;
-#if defined(WARPGRID_ROCM)
+        model.kv_int2 = kv_int2;
+#if defined(WARPGRID_METAL)
+        if (model.kv_int2 && model.kv_int4) {
+            fprintf(stderr, "[warpgrid] Note: --kv-int2 overrides --kv-int4 for global KV cache\n");
+            model.kv_int4 = false;
+        }
+#elif defined(WARPGRID_ROCM)
+        if (kv_int2) {
+            fprintf(stderr, "[warpgrid] Note: --kv-int2 is not yet supported on ROCm; falling back to FP8 KV\n");
+            model.kv_int2 = false;
+        }
         if (kv_int4) {
             fprintf(stderr, "[warpgrid] Note: --kv-int4 is not yet supported on ROCm; falling back to FP8 KV\n");
             model.kv_int4 = false;
+        }
+#else
+        if (kv_int2) {
+            fprintf(stderr, "[warpgrid] Note: --kv-int2 is currently Metal-only; falling back to %s KV\n",
+                    model.kv_int4 ? "SealKV-INT4" : "FP8");
+            model.kv_int2 = false;
         }
 #endif
 #if !defined(WARPGRID_ROCM)

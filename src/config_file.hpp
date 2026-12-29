@@ -141,6 +141,8 @@ inline const std::unordered_map<std::string, ConfigKeyKind>& config_key_schema()
         {"self-spec", ConfigKeyKind::Bool},
         {"draft-nvfp4", ConfigKeyKind::Bool},
         {"fast-fp8", ConfigKeyKind::Bool},
+        {"kv-int4", ConfigKeyKind::Bool},
+        {"kv-int2", ConfigKeyKind::Bool},
         {"prune-caches", ConfigKeyKind::Bool},
         {"head-screen", ConfigKeyKind::Bool},
         {"head-screen-offload", ConfigKeyKind::Bool},

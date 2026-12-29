@@ -9,6 +9,7 @@
 #include "dflash2/config.hpp"
 #include "edit_copy_drafter.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "pinforge_kv.hpp"
 #include "telemetry.hpp"
 #include "prefix_cache.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -73,6 +74,18 @@ struct AttnSplitKParams {
 struct AttnPrepKVInt4SealParams {
     uint32_t start_pos; uint32_t first_sb_tok; uint32_t num_sb;
     uint32_t n_kv_heads; uint32_t head_dim; float qk_clip; float eps;
+};
+struct PinForgeEncodeParams {
+    uint32_t start_pos; uint32_t T; uint32_t n_kv_heads; uint32_t head_dim;
+    float qk_clip; float eps; uint32_t slot_id; uint32_t apply_norms;
+};
+struct PinForgeQPrepParams {
+    uint32_t T; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim;
+    uint32_t slot_id; float inv_sqrt_d;
+};
+struct PinForgeSplitKParams {
+    uint32_t start_pos; uint32_t T; uint32_t n_heads; uint32_t n_kv_heads;
+    uint32_t head_dim; uint32_t rel_extent; uint32_t num_splits; uint32_t has_rel_gate_sink;
 };
 struct AttnBatchSplitKParams {
     uint32_t T; uint32_t cache_cap; uint32_t is_local; uint32_t window_size;
@@ -261,6 +274,12 @@ struct MetalVisitCache {
     id<MTLBuffer> v_mu_int4 = nil;
     id<MTLBuffer> k_mu_scale = nil;
     id<MTLBuffer> v_mu_scale = nil;
+    id<MTLBuffer> k_cache_int2 = nil;
+    id<MTLBuffer> v_cache_int2 = nil;
+    id<MTLBuffer> k_scale_int2 = nil;
+    id<MTLBuffer> v_scale_int2 = nil;
+    id<MTLBuffer> k_mu_int2 = nil;
+    id<MTLBuffer> k_mu_int2_prefill_snap = nil;
     id<MTLBuffer> k_conv_state = nil;
     id<MTLBuffer> v_conv_state = nil;
     id<MTLBuffer> attn_conv_state = nil;
@@ -339,6 +358,14 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_attention_int4_bms_verify_shared_splitk = nil;
     id<MTLComputePipelineState> pso_attention_int4_bms_verify_mpp_splitk = nil;
     bool kv_int4 = false;
+    id<MTLComputePipelineState> pso_pinforge_compute_mu_k = nil;
+    id<MTLComputePipelineState> pso_pinforge_encode_kv = nil;
+    id<MTLComputePipelineState> pso_pinforge_q_prep = nil;
+    id<MTLComputePipelineState> pso_pinforge_decode_attn_nolu_splitk = nil;
+    id<MTLComputePipelineState> pso_pinforge_decode_attn_splitk_reduce = nil;
+    id<MTLBuffer> b_pinforge_q_rot = nil;
+    id<MTLBuffer> b_pinforge_q_bias = nil;
+    bool kv_int2 = false;
     id<MTLComputePipelineState> pso_attention_fp8_reduce = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill4 = nil;
     id<MTLComputePipelineState> pso_attention_fp8_prefill32 = nil;
@@ -2315,13 +2342,14 @@ struct Inkling2Model::Impl {
 
             bool use_fused_attn_t1 = (direct_t1_split && !save_conv_snaps && cfg.head_dim == 128 && cfg.d_rel == 16 &&
                                       lw.rel_proj_t != nil && pso_attention_t1_fused != nil && pso_attention_fp8_t1_fused != nil &&
-                                      (start_pos + 1) < 512 && !(kv_int4 && !vc.is_local));
+                                      (start_pos + 1) < 512 && !((kv_int4 || kv_int2) && !vc.is_local));
             bool use_fused_qr_transpose = (!use_fused_attn_t1 && !batched_seq && n_seq == 1 && t_seq >= 64 &&
                                            cfg.head_dim == 128 && pso_attn_prep_qr_transpose_half != nil &&
                                            (size_t)t_seq * q_dim * 2 <= b_moe_w2_out.length &&
                                            (vc.is_local ? (pso_attention_local_prefill64_bk64 != nil)
-                                                        : (kv_int4 ? (pso_attention_int4_bms_prefill64_bk64 != nil)
-                                                                   : (pso_attention_fp8_prefill64_bk64 != nil))));
+                                                        : (kv_int2 ? false
+                                                                   : (kv_int4 ? (pso_attention_int4_bms_prefill64_bk64 != nil)
+                                                                              : (pso_attention_fp8_prefill64_bk64 != nil)))));
 
             for (int b = 0; b < n_seq; ++b) {
                 int s_id = batched_seq ? batch_slots[b] : slot_id;
@@ -2374,6 +2402,36 @@ struct Inkling2Model::Impl {
                         [enc setBuffer:vc.k_cache offset:kv_slot_off atIndex:2];
                         [enc setBuffer:vc.v_cache offset:kv_slot_off atIndex:3];
                         [enc setBytes:&kvp length:sizeof(kvp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else if (kv_int2) {
+                        size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
+                        PinForgeEncodeParams pfp{
+                            (uint32_t)pos_b, (uint32_t)t_seq, (uint32_t)cfg.num_key_value_heads,
+                            (uint32_t)cfg.head_dim, cfg.qk_l2_clip_threshold, cfg.rms_norm_eps,
+                            (uint32_t)s_id, 1u
+                        };
+                        if (pos_b == 0) {
+                            PinForgeEncodeParams mu_pfp = pfp;
+                            mu_pfp.T = std::min((uint32_t)t_seq, ink::kPinForgeBlockTokens);
+                            [enc setComputePipelineState:pso_pinforge_compute_mu_k];
+                            [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
+                            [enc setBuffer:vc.k_mu_int2 offset:0 atIndex:1];
+                            [enc setBytes:&mu_pfp length:sizeof(mu_pfp) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            sync_b();
+                        }
+                        [enc setComputePipelineState:pso_pinforge_encode_kv];
+                        [enc setBuffer:b_K_conv offset:tok_kv_off atIndex:0];
+                        [enc setBuffer:b_V_conv offset:tok_kv_off atIndex:1];
+                        [enc setBuffer:vc.k_mu_int2 offset:0 atIndex:2];
+                        [enc setBuffer:vc.k_cache_int2 offset:0 atIndex:3];
+                        [enc setBuffer:vc.v_cache_int2 offset:0 atIndex:4];
+                        [enc setBuffer:vc.k_scale_int2 offset:0 atIndex:5];
+                        [enc setBuffer:vc.v_scale_int2 offset:0 atIndex:6];
+                        [enc setBytes:&pfp length:sizeof(pfp) atIndex:7];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:8];
                         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, (uint32_t)t_seq, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     } else if (kv_int4) {
@@ -2508,7 +2566,7 @@ struct Inkling2Model::Impl {
             }
 
             bool did_batched_mpp_attn = false;
-            if (!use_fused_attn_t1 && n_seq >= 1 && n_seq <= (t_seq == 1 ? 64 : 8) &&
+            if (!use_fused_attn_t1 && !(kv_int2 && !vc.is_local) && n_seq >= 1 && n_seq <= (t_seq == 1 ? 64 : 8) &&
                 ((t_seq == 1 && n_seq >= 2) || (kv_int4 && !vc.is_local ? (t_seq >= 1 && t_seq <= 8) : (t_seq >= 2 && t_seq <= 8))) &&
                 cfg.head_dim == 128 && (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
                 (t_seq * (cfg.num_attention_heads / cfg.num_key_value_heads)) <= 32 &&
@@ -2757,6 +2815,63 @@ struct Inkling2Model::Impl {
                         [enc setBytes:&ap length:sizeof(ap) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, 1)
                             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                } else if (kv_int2) {
+                    size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
+                    PinForgeQPrepParams qpp{
+                        (uint32_t)t_seq, (uint32_t)cfg.num_attention_heads, (uint32_t)cfg.num_key_value_heads,
+                        (uint32_t)cfg.head_dim, (uint32_t)s_id, 1.0f / std::sqrt((float)cfg.head_dim)
+                    };
+                    [enc setComputePipelineState:pso_pinforge_q_prep];
+                    [enc setBuffer:q_buf offset:q_base_off + tok_q_off atIndex:0];
+                    [enc setBuffer:vc.k_mu_int2 offset:0 atIndex:1];
+                    [enc setBuffer:b_pinforge_q_rot offset:0 atIndex:2];
+                    [enc setBuffer:b_pinforge_q_bias offset:0 atIndex:3];
+                    [enc setBytes:&qpp length:sizeof(qpp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)t_seq, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    sync_b();
+
+                    for (int q0 = 0; q0 < t_seq; q0 += 8) {
+                        int qt = std::min(8, t_seq - q0);
+                        uint32_t k_end = (uint32_t)(pos_b + q0 + qt);
+                        uint32_t num_splits = std::min(64u, std::max(k_end >= 512u ? 8u : 1u, k_end / 256u));
+                        PinForgeSplitKParams psp{
+                            (uint32_t)(pos_b + q0), (uint32_t)qt, (uint32_t)cfg.num_attention_heads,
+                            (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
+                            (uint32_t)cfg.rel_extent, num_splits, 1u
+                        };
+                        size_t q_sub_off = (size_t)q0 * q_dim * 2;
+                        size_t qb_sub_off = (size_t)q0 * (size_t)cfg.num_attention_heads * sizeof(float);
+                        size_t rel_sub_off = tok_rel_off + (size_t)q0 * (size_t)cfg.num_attention_heads * (size_t)cfg.rel_extent * 2;
+                        size_t sink_sub_off = tok_sink_off + (size_t)q0 * (size_t)cfg.num_attention_heads * 2;
+
+                        [enc setComputePipelineState:pso_pinforge_decode_attn_nolu_splitk];
+                        [enc setBuffer:b_pinforge_q_rot offset:q_sub_off atIndex:0];
+                        [enc setBuffer:b_pinforge_q_bias offset:qb_sub_off atIndex:1];
+                        [enc setBuffer:vc.k_cache_int2 offset:0 atIndex:2];
+                        [enc setBuffer:vc.v_cache_int2 offset:0 atIndex:3];
+                        [enc setBuffer:vc.k_scale_int2 offset:0 atIndex:4];
+                        [enc setBuffer:vc.v_scale_int2 offset:0 atIndex:5];
+                        [enc setBuffer:b_rel_logits offset:rel_sub_off atIndex:6];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:7];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:8];
+                        [enc setBytes:&psp length:sizeof(psp) atIndex:9];
+                        [enc setBuffer:b_block_tables offset:bt_off atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_key_value_heads, num_splits, (uint32_t)qt)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        sync_b();
+
+                        [enc setComputePipelineState:pso_pinforge_decode_attn_splitk_reduce];
+                        [enc setBuffer:b_attn_split_ml offset:0 atIndex:0];
+                        [enc setBuffer:b_attn_split_acc offset:0 atIndex:1];
+                        [enc setBuffer:gate_buf offset:gate_base_off + tok_q_off + q_sub_off atIndex:2];
+                        [enc setBuffer:sink_buf offset:sink_base_off + sink_sub_off atIndex:3];
+                        [enc setBuffer:b_attn_raw offset:tok_q_off + q_sub_off atIndex:4];
+                        [enc setBytes:&psp length:sizeof(psp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)cfg.num_attention_heads, (uint32_t)qt, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        if (q0 + 8 < t_seq) sync_b();
                     }
                 } else if (kv_int4) {
                     size_t bt_off = (size_t)s_id * (size_t)max_blocks_per_seq * sizeof(int32_t);
@@ -5249,7 +5364,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             pin.no_hybrid_flag = no_hybrid_moe;
             pin.vram_budget_gb = vram_budget_gb;
             pin.ssd_cache_enabled = !ssd_cache_dir.empty();
+            if (kv_int2 && cfg.head_dim != 128) {
+                fprintf(stderr, "[warpgrid-metal] Note: --kv-int2 requires head_dim=128 (got %d); falling back to FP8 global KV\n",
+                        cfg.head_dim);
+                kv_int2 = false;
+            }
+            if (kv_int2) kv_int4 = false;
             pin.kv_int4 = kv_int4;
+            pin.kv_int2 = kv_int2;
 
             int orig_slots = max_slots;
             int orig_seq = max_seq_len;
@@ -5388,6 +5510,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_attention_int4_bms_verify_shared_splitk = impl_->make_pso("attention_int4_bms_verify_shared_splitk_kernel");
         impl_->pso_attention_int4_bms_verify_mpp_splitk = impl_->make_pso_optional("attention_int4_bms_verify_mpp_splitk_kernel");
         impl_->kv_int4 = kv_int4;
+        impl_->kv_int2 = kv_int2;
+        impl_->pso_pinforge_compute_mu_k = impl_->make_pso("pinforge_compute_mu_k_kernel");
+        impl_->pso_pinforge_encode_kv = impl_->make_pso("pinforge_encode_kv_kernel");
+        impl_->pso_pinforge_q_prep = impl_->make_pso("pinforge_q_prep_kernel");
+        impl_->pso_pinforge_decode_attn_nolu_splitk = impl_->make_pso("pinforge_decode_attn_nolu_splitk_kernel");
+        impl_->pso_pinforge_decode_attn_splitk_reduce = impl_->make_pso("pinforge_decode_attn_splitk_reduce_kernel");
         impl_->pso_attention_fp8_reduce = impl_->make_pso("attention_fp8_reduce_kernel");
         impl_->pso_attention_fp8_prefill4 = impl_->make_pso("attention_fp8_prefill4_kernel");
         impl_->pso_attention_fp8_prefill32 = impl_->make_pso_optional("attention_fp8_prefill32_kernel");
@@ -5792,6 +5920,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 vc.k_cache = impl_->alloc_shared(kv_sz);
                 vc.v_cache = impl_->alloc_shared(kv_sz);
                 kv_bytes_total += 2 * kv_sz;
+            } else if (kv_int2) {
+                size_t total_pos = (size_t)num_kv_blocks * 64;
+                size_t kv_i2_sz = total_pos * (kv_dim / 4);
+                size_t sc_i2_sz = total_pos * (size_t)cfg.num_key_value_heads * sizeof(uint16_t);
+                size_t mu_i2_sz = (size_t)max_slots * (size_t)kv_dim * sizeof(uint16_t);
+                vc.k_cache_int2 = impl_->alloc_shared(kv_i2_sz);
+                vc.v_cache_int2 = impl_->alloc_shared(kv_i2_sz);
+                vc.k_scale_int2 = impl_->alloc_shared(sc_i2_sz);
+                vc.v_scale_int2 = impl_->alloc_shared(sc_i2_sz);
+                vc.k_mu_int2 = impl_->alloc_shared(mu_i2_sz);
+                kv_bytes_total += 2 * (kv_i2_sz + sc_i2_sz) + mu_i2_sz;
             } else if (kv_int4) {
                 size_t total_pos = (size_t)num_kv_blocks * 64;
                 size_t total_sb = (size_t)num_kv_blocks * 4;
@@ -5836,6 +5975,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                     vc.local_k_prefill_snap = impl_->alloc_shared(kv_sz);
                     vc.local_v_prefill_snap = impl_->alloc_shared(kv_sz);
                     kv_bytes_total += 2 * kv_sz;
+                } else if (kv_int2) {
+                    size_t mu_snap_sz = (size_t)num_snapshots * (size_t)kv_dim * sizeof(uint16_t);
+                    vc.k_mu_int2_prefill_snap = impl_->alloc_shared(mu_snap_sz);
+                    kv_bytes_total += mu_snap_sz;
                 }
                 vc.k_conv_prefill_snap = impl_->alloc_shared((size_t)num_snapshots * 3 * kv_dim * 2);
                 vc.v_conv_prefill_snap = impl_->alloc_shared((size_t)num_snapshots * 3 * kv_dim * 2);
@@ -5873,6 +6016,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         size_t attn_split_slots = std::max((size_t)8 * 64, (size_t)std::min(8, max_slots) * 8 * 32);
         impl_->b_attn_split_ml = impl_->alloc_shared(attn_split_slots * cfg.num_attention_heads * 2 * sizeof(float));
         impl_->b_attn_split_acc = impl_->alloc_shared(attn_split_slots * cfg.num_attention_heads * cfg.head_dim * sizeof(float));
+        if (kv_int2) {
+            impl_->b_pinforge_q_rot = impl_->alloc_shared((size_t)T * q_dim * 2);
+            impl_->b_pinforge_q_bias = impl_->alloc_shared((size_t)T * cfg.num_attention_heads * sizeof(float));
+        }
         impl_->b_attn_proj = impl_->alloc_shared((size_t)T * D * 2);
         impl_->b_attn_out = impl_->alloc_shared((size_t)T * D * 2);
         impl_->b_mlp_raw = impl_->alloc_shared((size_t)T * D * 2);
@@ -6000,7 +6147,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         fprintf(stderr, "[warpgrid-metal] Loaded Inkling-2-Mini on %s in %.2f s (KV: %.2f GiB%s, %d slots x max_seq=%d)\n",
                 impl_->device.name.UTF8String, sec,
                 kv_bytes_total / (1024.0 * 1024.0 * 1024.0),
-                kv_int4 ? " INT4+BMS" : "", max_slots, max_seq_len);
+                kv_int2 ? " PinForge-INT2" : (kv_int4 ? " INT4+BMS" : ""), max_slots, max_seq_len);
 
         if (!dflash2_dir.empty()) {
             if (draft_k <= 0) draft_k = 7;
@@ -6025,7 +6172,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (eff_hicache_ram_gb > 0.0) {
             fprintf(stderr, "[warpgrid-metal] HiCache Tier-2 Host RAM bypassed on Apple Silicon UMA (zero-copy unified memory); Tier-3 NVMe SSD (--ssd-cache) remains active\n");
         }
-        if (hicache_should_use_tier3_ssd(ssd_cache_dir, num_snapshots > 0, tp_size)) {
+        if (hicache_should_use_tier3_ssd(ssd_cache_dir, num_snapshots > 0, tp_size) && !kv_int2) {
             const uint64_t ssd_fp = (impl_->cold_freq_fingerprint != 0u)
                 ? impl_->cold_freq_fingerprint
                 : compute_model_fingerprint(model_dir);
@@ -6072,7 +6219,7 @@ uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) 
     mix_file(model_dir + "/model.safetensors.index.json");
     mix_file(model_dir + "/tokenizer.json");
 
-    mix(static_cast<uint64_t>(kv_int4 ? 2u : 0u));
+    mix(static_cast<uint64_t>(kv_int2 ? 4u : (kv_int4 ? 2u : 0u)));
     uint64_t dense_fp8_only = (impl_->gpu_low_mem || (!impl_->layers.empty() && impl_->layers[0].w_qrgs == nil)) ? 1u : 0u;
     mix(dense_fp8_only);
     mix(static_cast<uint64_t>(dense_nvfp4 ? 1 : 0));
@@ -6136,7 +6283,7 @@ bool Inkling2Model::export_prefix_to_ssd(
     int slot_id, const std::vector<int64_t>& tokens,
     int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
 {
-    if (!ssd_cache.enabled() || num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
+    if (!ssd_cache.enabled() || kv_int2 || num_blocks <= 0 || num_blocks > max_blocks_per_seq ||
         snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
     for (int b = 0; b < num_blocks; ++b) {
@@ -6443,6 +6590,10 @@ void Inkling2Model::reset_cache(int slot_id) {
         memset(static_cast<uint8_t*>(vc.v_conv_state.contents) + (size_t)slot_id * 3 * kv_dim * 2, 0, (size_t)3 * kv_dim * 2);
         memset(static_cast<uint8_t*>(vc.attn_conv_state.contents) + (size_t)slot_id * 3 * D * 2, 0, (size_t)3 * D * 2);
         memset(static_cast<uint8_t*>(vc.mlp_conv_state.contents) + (size_t)slot_id * 3 * D * 2, 0, (size_t)3 * D * 2);
+        if (!vc.is_local && vc.k_mu_int2 != nil) {
+            memset(static_cast<uint8_t*>(vc.k_mu_int2.contents) + (size_t)slot_id * (size_t)kv_dim * sizeof(uint16_t),
+                   0, (size_t)kv_dim * sizeof(uint16_t));
+        }
     }
     if (slot_id >= 0 && slot_id < (int)impl_->edit_copy_drafters.size()) {
         impl_->edit_copy_drafters[(size_t)slot_id].reset();
@@ -6462,6 +6613,10 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
                    static_cast<uint8_t*>(vc.k_cache.contents) + src_off, one_kv);
             memcpy(static_cast<uint8_t*>(vc.local_v_prefill_snap.contents) + dst_off,
                    static_cast<uint8_t*>(vc.v_cache.contents) + src_off, one_kv);
+        } else if (vc.k_mu_int2 != nil && vc.k_mu_int2_prefill_snap != nil) {
+            size_t mu_sz = (size_t)kv_dim * sizeof(uint16_t);
+            memcpy(static_cast<uint8_t*>(vc.k_mu_int2_prefill_snap.contents) + (size_t)snap_id * mu_sz,
+                   static_cast<uint8_t*>(vc.k_mu_int2.contents) + (size_t)slot_id * mu_sz, mu_sz);
         }
         size_t k_sz = (size_t)3 * kv_dim * 2;
         size_t d_sz = (size_t)3 * D * 2;
@@ -6502,6 +6657,10 @@ void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
                    static_cast<uint8_t*>(vc.local_k_prefill_snap.contents) + src_off, one_kv);
             memcpy(static_cast<uint8_t*>(vc.v_cache.contents) + dst_off,
                    static_cast<uint8_t*>(vc.local_v_prefill_snap.contents) + src_off, one_kv);
+        } else if (vc.k_mu_int2 != nil && vc.k_mu_int2_prefill_snap != nil) {
+            size_t mu_sz = (size_t)kv_dim * sizeof(uint16_t);
+            memcpy(static_cast<uint8_t*>(vc.k_mu_int2.contents) + (size_t)slot_id * mu_sz,
+                   static_cast<uint8_t*>(vc.k_mu_int2_prefill_snap.contents) + (size_t)snap_id * mu_sz, mu_sz);
         }
         size_t k_sz = (size_t)3 * kv_dim * 2;
         size_t d_sz = (size_t)3 * D * 2;
@@ -7288,7 +7447,7 @@ void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.unified_memory = true;
     p.low_mem = impl_->gpu_low_mem;
     p.hybrid_moe = impl_->cold_pool_slots > 0;
-    p.kv_format = kv_int4 ? "INT4+BMS" : "FP8";
+    p.kv_format = kv_int2 ? "PinForge-INT2" : (kv_int4 ? "INT4+BMS" : "FP8");
     p.prefix_snapshots = num_snapshots;
     p.ssd_cache_enabled = ssd_cache.enabled();
     p.ssd_cache_dirs = ssd_cache.enabled() ? static_cast<int>(ssd_cache.dirs().size()) : 0;

@@ -19008,6 +19008,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_glm_loop.inc"
 #include "test_dory2.inc"
 #include "test_muse_glimmer_kvqsa.inc"
+#include "test_pinforge_kv.inc"
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
@@ -48272,6 +48273,12 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
     run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
     run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
+    run_test("pinforge_kv_algebraic_nolu_identity", pinforge_kv_tests::test_algebraic_nolu_identity);
+    run_test("pinforge_kv_fwht128_orthogonality_and_inner_product", pinforge_kv_tests::test_fwht128_orthogonality_and_inner_product);
+    run_test("pinforge_kv_pack_decode_nolu_and_dc_gain", pinforge_kv_tests::test_pack_decode_nolu_and_dc_gain);
+    run_test("pinforge_kv_memory_budget_and_smallbox", pinforge_kv_tests::test_kv_memory_budget_and_smallbox);
+    run_test("pinforge_kv_config_file_kv_int2_flag", pinforge_kv_tests::test_config_file_kv_int2_flag);
+    run_test("pinforge_kv_host_niah_retrieval_100pct", pinforge_kv_tests::test_host_niah_retrieval_100pct);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

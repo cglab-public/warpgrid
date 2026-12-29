@@ -14399,3 +14399,452 @@ kernel void attention_int4_bms_prefill4_kernel(
     }
 #endif
 }
+
+struct PinForgeEncodeParams {
+    uint start_pos;
+    uint T;
+    uint n_kv_heads;
+    uint head_dim;
+    float qk_clip;
+    float eps;
+    uint slot_id;
+    uint apply_norms;
+};
+
+struct PinForgeQPrepParams {
+    uint T;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint slot_id;
+    float inv_sqrt_d;
+};
+
+struct PinForgeSplitKParams {
+    uint start_pos;
+    uint T;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint rel_extent;
+    uint num_splits;
+    uint has_rel_gate_sink;
+};
+
+constant float kPinForgeLog2E = 1.4426950408889634f;
+constant float kPinForgeInvSqrt128M = 0.08838834764831845f;
+constant float kPinForgeAlpha1M = 0.9815988f;
+constant float kPinForgeAlpha2M = 0.5288188f;
+
+inline float pinforge_sign_m(uint d, uint round) {
+    uint h = (d + round * 131u) * 0x9E3779B1u;
+    h ^= h >> 15;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    return (h & 1u) ? 1.0f : -1.0f;
+}
+
+inline float4 pinforge_sign4_m(uint lane, uint round) {
+    uint base = lane * 4u;
+    return float4(pinforge_sign_m(base + 0u, round),
+                  pinforge_sign_m(base + 1u, round),
+                  pinforge_sign_m(base + 2u, round),
+                  pinforge_sign_m(base + 3u, round));
+}
+
+inline void pinforge_fwht128_simd(thread float4& v, uint lane) {
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    #pragma unroll
+    for (uint s = 0u; s < 5u; ++s) {
+        uint mask = 1u << s;
+        float4 other = simd_shuffle_xor(v, ushort(mask));
+        v = ((lane & mask) == 0u) ? (v + other) : (other - v);
+    }
+    v *= kPinForgeInvSqrt128M;
+}
+
+inline void pinforge_rotate128_simd(thread float4& v, uint lane) {
+    v *= pinforge_sign4_m(lane, 0u);
+    pinforge_fwht128_simd(v, lane);
+    v *= pinforge_sign4_m(lane, 1u);
+    pinforge_fwht128_simd(v, lane);
+}
+
+inline void pinforge_unrotate128_simd(thread float4& v, uint lane) {
+    pinforge_fwht128_simd(v, lane);
+    v *= pinforge_sign4_m(lane, 1u);
+    pinforge_fwht128_simd(v, lane);
+    v *= pinforge_sign4_m(lane, 0u);
+}
+
+inline uchar pinforge_quantize4_simd(float4 y, float inv_sigma, thread float& out_scale) {
+    float4 yn = y * inv_sigma;
+    uint b1 = 0u;
+    uint b2 = 0u;
+    float num = 0.0f;
+    float den = 0.0f;
+    float vals[4] = {y.x, y.y, y.z, y.w};
+    float nvals[4] = {yn.x, yn.y, yn.z, yn.w};
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        float vn = nvals[j];
+        uint idx = (vn >= 0.0f) ? ((vn >= 0.9815988f) ? 3u : 2u)
+                                : ((vn >= -0.9815988f) ? 1u : 0u);
+        if (idx >= 2u) b1 |= (1u << j);
+        if ((idx & 1u) != 0u) b2 |= (1u << j);
+        float c = ((idx >= 2u) ? kPinForgeAlpha1M : -kPinForgeAlpha1M) +
+                  (((idx & 1u) != 0u) ? kPinForgeAlpha2M : -kPinForgeAlpha2M);
+        num = fma(vals[j], c, num);
+        den = fma(c, c, den);
+    }
+    float total_num = simd_sum(num);
+    float total_den = simd_sum(den);
+    out_scale = (total_den > 1e-12f) ? (total_num / total_den) : 0.0f;
+    return uchar(b1 | (b2 << 4));
+}
+
+inline float4 pinforge_decode4_nolu(uchar pk) {
+    float4 b1 = float4((pk & 1u) ? kPinForgeAlpha1M : -kPinForgeAlpha1M,
+                       (pk & 2u) ? kPinForgeAlpha1M : -kPinForgeAlpha1M,
+                       (pk & 4u) ? kPinForgeAlpha1M : -kPinForgeAlpha1M,
+                       (pk & 8u) ? kPinForgeAlpha1M : -kPinForgeAlpha1M);
+    float4 b2 = float4((pk & 16u) ? kPinForgeAlpha2M : -kPinForgeAlpha2M,
+                       (pk & 32u) ? kPinForgeAlpha2M : -kPinForgeAlpha2M,
+                       (pk & 64u) ? kPinForgeAlpha2M : -kPinForgeAlpha2M,
+                       (pk & 128u) ? kPinForgeAlpha2M : -kPinForgeAlpha2M);
+    return b1 + b2;
+}
+
+kernel void pinforge_compute_mu_k_kernel(
+    device const bfloat* K_in         [[buffer(0)]],
+    device half* mu_k_out             [[buffer(1)]],
+    constant PinForgeEncodeParams& p  [[buffer(2)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint h = tgid;
+    if (h >= p.n_kv_heads || p.T == 0u) return;
+
+    float4 sum = float4(0.0f);
+    for (uint t = 0u; t < p.T; ++t) {
+        device const bfloat* kp = K_in + (long(t) * long(p.n_kv_heads) + long(h)) * 128L + long(lane * 4u);
+        float4 kv = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+        if (p.apply_norms != 0u) {
+            float k_sq = simd_sum(dot(kv, kv));
+            float k_sc = min(1.0f, p.qk_clip / (sqrt(k_sq) + 1e-6f));
+            kv *= k_sc;
+        }
+        sum += kv;
+    }
+    float4 mu = sum / float(p.T);
+    device half* mp = mu_k_out + (long(p.slot_id) * long(p.n_kv_heads) + long(h)) * 128L + long(lane * 4u);
+    mp[0] = half(mu.x);
+    mp[1] = half(mu.y);
+    mp[2] = half(mu.z);
+    mp[3] = half(mu.w);
+}
+
+kernel void pinforge_encode_kv_kernel(
+    device const bfloat* K_in         [[buffer(0)]],
+    device const bfloat* V_in         [[buffer(1)]],
+    device const half* mu_k_in        [[buffer(2)]],
+    device uchar* k_cache_i2          [[buffer(3)]],
+    device uchar* v_cache_i2          [[buffer(4)]],
+    device half* k_scale_i2           [[buffer(5)]],
+    device half* v_scale_i2           [[buffer(6)]],
+    constant PinForgeEncodeParams& p  [[buffer(7)]],
+    device const int* block_table     [[buffer(8)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_kv_heads || t >= p.T) return;
+
+    uint pos = p.start_pos + t;
+    long phys_blk = long(block_table[pos >> 6]);
+    long phys_tok = phys_blk * 64L + long(pos & 63u);
+    long tok_idx = phys_tok * long(p.n_kv_heads) + long(h);
+
+    device const bfloat* kp = K_in + (long(t) * long(p.n_kv_heads) + long(h)) * 128L + long(lane * 4u);
+    device const bfloat* vp = V_in + (long(t) * long(p.n_kv_heads) + long(h)) * 128L + long(lane * 4u);
+    float4 kv = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+    float4 vv = float4(float(vp[0]), float(vp[1]), float(vp[2]), float(vp[3]));
+
+    if (p.apply_norms != 0u) {
+        float k_sq = simd_sum(dot(kv, kv));
+        float v_sq = simd_sum(dot(vv, vv));
+        kv *= min(1.0f, p.qk_clip / (sqrt(k_sq) + 1e-6f));
+        vv *= rsqrt(v_sq * (1.0f / 128.0f) + p.eps);
+    }
+
+    device const half* mp = mu_k_in + (long(p.slot_id) * long(p.n_kv_heads) + long(h)) * 128L + long(lane * 4u);
+    float4 mu = float4(float(mp[0]), float(mp[1]), float(mp[2]), float(mp[3]));
+    kv -= mu;
+
+    pinforge_rotate128_simd(kv, lane);
+    pinforge_rotate128_simd(vv, lane);
+
+    float k_inv_sigma = rsqrt(simd_sum(dot(kv, kv)) * (1.0f / 128.0f) + 1e-12f);
+    float v_inv_sigma = rsqrt(simd_sum(dot(vv, vv)) * (1.0f / 128.0f) + 1e-12f);
+
+    float ks = 0.0f;
+    float vs = 0.0f;
+    uchar k_pk = pinforge_quantize4_simd(kv, k_inv_sigma, ks);
+    uchar v_pk = pinforge_quantize4_simd(vv, v_inv_sigma, vs);
+
+    k_cache_i2[tok_idx * 32L + long(lane)] = k_pk;
+    v_cache_i2[tok_idx * 32L + long(lane)] = v_pk;
+    if (lane == 0u) {
+        k_scale_i2[tok_idx] = half(ks);
+        v_scale_i2[tok_idx] = half(vs);
+    }
+}
+
+kernel void pinforge_q_prep_kernel(
+    device const bfloat* Q_in        [[buffer(0)]],
+    device const half* mu_k_in       [[buffer(1)]],
+    device bfloat* Q_rot_out         [[buffer(2)]],
+    device float* q_mu_bias_out      [[buffer(3)]],
+    constant PinForgeQPrepParams& p  [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.n_heads || t >= p.T) return;
+
+    uint gqa = p.n_heads / p.n_kv_heads;
+    uint kvh = h / gqa;
+
+    long q_base = (long(t) * long(p.n_heads) + long(h)) * 128L + long(lane * 4u);
+    device const bfloat* qp = Q_in + q_base;
+    float4 qv = float4(float(qp[0]), float(qp[1]), float(qp[2]), float(qp[3]));
+
+    device const half* mp = mu_k_in + (long(p.slot_id) * long(p.n_kv_heads) + long(kvh)) * 128L + long(lane * 4u);
+    float4 mu = float4(float(mp[0]), float(mp[1]), float(mp[2]), float(mp[3]));
+    float bias = simd_sum(dot(qv, mu)) * p.inv_sqrt_d;
+    if (lane == 0u) {
+        q_mu_bias_out[long(t) * long(p.n_heads) + long(h)] = bias;
+    }
+
+    pinforge_rotate128_simd(qv, lane);
+    device bfloat* qop = Q_rot_out + q_base;
+    qop[0] = bfloat(qv.x);
+    qop[1] = bfloat(qv.y);
+    qop[2] = bfloat(qv.z);
+    qop[3] = bfloat(qv.w);
+}
+
+kernel void pinforge_decode_attn_nolu_splitk_kernel(
+    device const bfloat* Q_rot        [[buffer(0)]],
+    device const float* q_mu_bias     [[buffer(1)]],
+    device const uchar* k_cache_i2    [[buffer(2)]],
+    device const uchar* v_cache_i2    [[buffer(3)]],
+    device const half* k_scale_i2     [[buffer(4)]],
+    device const half* v_scale_i2     [[buffer(5)]],
+    device const bfloat* rel_logits   [[buffer(6)]],
+    device float2* part_ml            [[buffer(7)]],
+    device float* part_acc            [[buffer(8)]],
+    constant PinForgeSplitKParams& p  [[buffer(9)]],
+    device const int* block_table     [[buffer(10)]],
+    uint3 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]])
+{
+    uint kv_h = tgid.x;
+    uint sp = tgid.y;
+    uint qt = tgid.z;
+    if (kv_h >= p.n_kv_heads || sp >= p.num_splits || qt >= p.T) return;
+
+    uint gqa = p.n_heads / p.n_kv_heads;
+    if (gqa == 0u || gqa > 4u) return;
+
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint q_pos = p.start_pos + qt;
+    uint k_end = q_pos + 1u;
+    uint chunk = ((k_end + p.num_splits - 1u) / p.num_splits + 15u) & ~15u;
+    uint ks = sp * chunk;
+    uint ke = min(k_end, ks + chunk);
+
+    float4 qv[4];
+    float4 acc[4];
+    float m_val[4];
+    float l_val[4];
+    float qbias[4];
+    device const bfloat* r_ptr[4];
+    float qscale = rsqrt(float(p.head_dim)) * kPinForgeLog2E;
+
+    for (uint g = 0u; g < gqa; ++g) {
+        uint h = kv_h * gqa + g;
+        long qh = long(qt) * long(p.n_heads) + long(h);
+        device const bfloat* qp = Q_rot + qh * 128L + long(lane * 4u);
+        qv[g] = float4(float(qp[0]), float(qp[1]), float(qp[2]), float(qp[3])) * qscale;
+        qbias[g] = q_mu_bias[qh] * kPinForgeLog2E;
+        acc[g] = float4(0.0f);
+        m_val[g] = -INFINITY;
+        l_val[g] = 0.0f;
+        r_ptr[g] = rel_logits + qh * long(p.rel_extent);
+    }
+
+    const bool use_rel = (p.has_rel_gate_sink != 0u && p.rel_extent > 0u);
+
+    for (uint t0 = ks + sg * 4u; t0 < ke; t0 += 16u) {
+        uint rem = ke - t0;
+        if (rem >= 4u) {
+            float sc[4][4];
+            float4 vv[4];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint kp = t0 + j;
+                long phys_blk = long(block_table[kp >> 6]);
+                long tok_idx = (phys_blk * 64L + long(kp & 63u)) * long(p.n_kv_heads) + long(kv_h);
+                uchar kb = k_cache_i2[tok_idx * 32L + long(lane)];
+                uchar vb = v_cache_i2[tok_idx * 32L + long(lane)];
+                float ks_v = float(k_scale_i2[tok_idx]);
+                float vs_v = float(v_scale_i2[tok_idx]);
+                float4 kv = pinforge_decode4_nolu(kb);
+                vv[j] = pinforge_decode4_nolu(vb) * vs_v;
+                uint dist = q_pos - kp;
+                for (uint g = 0u; g < gqa; ++g) {
+                    float s = fma(simd_sum(dot(qv[g], kv)), ks_v, qbias[g]);
+                    if (use_rel && dist < p.rel_extent) {
+                        s = fma(float(r_ptr[g][dist]), kPinForgeLog2E, s);
+                    }
+                    sc[g][j] = s;
+                }
+            }
+            for (uint g = 0u; g < gqa; ++g) {
+                float tm = max(max(sc[g][0], sc[g][1]), max(sc[g][2], sc[g][3]));
+                float m_new = max(m_val[g], tm);
+                float alpha = (l_val[g] > 0.0f) ? exp2(m_val[g] - m_new) : 0.0f;
+                float p0 = exp2(sc[g][0] - m_new);
+                float p1 = exp2(sc[g][1] - m_new);
+                float p2 = exp2(sc[g][2] - m_new);
+                float p3 = exp2(sc[g][3] - m_new);
+                l_val[g] = fma(l_val[g], alpha, (p0 + p1) + (p2 + p3));
+                acc[g] = fma(acc[g], alpha, fma(vv[0], p0, fma(vv[1], p1, fma(vv[2], p2, vv[3] * p3))));
+                m_val[g] = m_new;
+            }
+        } else {
+            for (uint j = 0u; j < rem; ++j) {
+                uint kp = t0 + j;
+                long phys_blk = long(block_table[kp >> 6]);
+                long tok_idx = (phys_blk * 64L + long(kp & 63u)) * long(p.n_kv_heads) + long(kv_h);
+                uchar kb = k_cache_i2[tok_idx * 32L + long(lane)];
+                uchar vb = v_cache_i2[tok_idx * 32L + long(lane)];
+                float ks_v = float(k_scale_i2[tok_idx]);
+                float vs_v = float(v_scale_i2[tok_idx]);
+                float4 kv = pinforge_decode4_nolu(kb);
+                float4 vv = pinforge_decode4_nolu(vb) * vs_v;
+                uint dist = q_pos - kp;
+                for (uint g = 0u; g < gqa; ++g) {
+                    float s = fma(simd_sum(dot(qv[g], kv)), ks_v, qbias[g]);
+                    if (use_rel && dist < p.rel_extent) {
+                        s = fma(float(r_ptr[g][dist]), kPinForgeLog2E, s);
+                    }
+                    float m_new = max(m_val[g], s);
+                    float alpha = (l_val[g] > 0.0f) ? exp2(m_val[g] - m_new) : 0.0f;
+                    float pr = exp2(s - m_new);
+                    l_val[g] = fma(l_val[g], alpha, pr);
+                    acc[g] = fma(acc[g], alpha, vv * pr);
+                    m_val[g] = m_new;
+                }
+            }
+        }
+    }
+
+    threadgroup float tg_m[4][4];
+    threadgroup float tg_l[4][4];
+    threadgroup float4 tg_a[4][4][32];
+
+    for (uint g = 0u; g < gqa; ++g) {
+        if (lane == 0u) {
+            tg_m[g][sg] = m_val[g];
+            tg_l[g][sg] = l_val[g];
+        }
+        tg_a[g][sg][lane] = acc[g];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        for (uint g = 0u; g < gqa; ++g) {
+            float gm = max(max(tg_m[g][0], tg_m[g][1]), max(tg_m[g][2], tg_m[g][3]));
+            float gl = 0.0f;
+            float4 ga = float4(0.0f);
+            for (uint s = 0u; s < 4u; ++s) {
+                float ls = tg_l[g][s];
+                if (ls > 0.0f) {
+                    float w = exp2(tg_m[g][s] - gm);
+                    gl += ls * w;
+                    ga += tg_a[g][s][lane] * w;
+                }
+            }
+            uint h = kv_h * gqa + g;
+            long out_sp = (long(qt) * long(p.n_heads) + long(h)) * long(p.num_splits) + long(sp);
+            if (lane == 0u) part_ml[out_sp] = float2(gm, gl);
+            device float* pa = part_acc + out_sp * 128L + long(lane * 4u);
+            pa[0] = ga.x;
+            pa[1] = ga.y;
+            pa[2] = ga.z;
+            pa[3] = ga.w;
+        }
+    }
+}
+
+kernel void pinforge_decode_attn_splitk_reduce_kernel(
+    device const float2* part_ml      [[buffer(0)]],
+    device const float* part_acc      [[buffer(1)]],
+    device const bfloat* gate         [[buffer(2)]],
+    device const bfloat* sinks        [[buffer(3)]],
+    device bfloat* out                [[buffer(4)]],
+    constant PinForgeSplitKParams& p  [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint qt = tgid.y;
+    if (h >= p.n_heads || qt >= p.T) return;
+
+    long qh = long(qt) * long(p.n_heads) + long(h);
+    long base = qh * long(p.num_splits);
+
+    float gm = -INFINITY;
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        gm = max(gm, part_ml[base + long(s)].x);
+    }
+    float sink_log2 = -INFINITY;
+    if (p.has_rel_gate_sink != 0u) {
+        sink_log2 = float(sinks[qh]) * kPinForgeLog2E;
+        gm = max(gm, sink_log2);
+    }
+
+    float gl = (p.has_rel_gate_sink != 0u) ? exp2(sink_log2 - gm) : 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0u; s < p.num_splits; ++s) {
+        float2 ml = part_ml[base + long(s)];
+        if (ml.y > 0.0f) {
+            float w = exp2(ml.x - gm);
+            gl += ml.y * w;
+            device const float* pa = part_acc + (base + long(s)) * 128L + long(lane * 4u);
+            acc += float4(pa[0], pa[1], pa[2], pa[3]) * w;
+        }
+    }
+
+    float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    float4 v_rot = acc * inv_l;
+    pinforge_unrotate128_simd(v_rot, lane);
+
+    if (p.has_rel_gate_sink != 0u) {
+        device const bfloat* gp = gate + qh * 128L + long(lane * 4u);
+        float4 gv = float4(float(gp[0]), float(gp[1]), float(gp[2]), float(gp[3]));
+        v_rot /= (float4(1.0f) + exp(-gv));
+    }
+
+    device bfloat* op = out + qh * 128L + long(lane * 4u);
+    op[0] = bfloat(v_rot.x);
+    op[1] = bfloat(v_rot.y);
+    op[2] = bfloat(v_rot.z);
+    op[3] = bfloat(v_rot.w);
+}
