@@ -1820,19 +1820,22 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp16(
     uint m0 = tgid.y * 16u;
     if (n0 >= p.inter || m0 >= p.M) return;
 
-    threadgroup bfloat sB[32 * 128];
+    threadgroup bfloat sBg[32 * 128];
+    threadgroup bfloat sBu[32 * 128];
 
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         const_cast<device bfloat*>(x), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
-    auto tB = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(
-        sB, extents<int32_t, 128, 32>());
+    auto tBg = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(
+        sBg, extents<int32_t, 128, 32>());
+    auto tBu = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(
+        sBu, extents<int32_t, 128, 32>());
 
     constexpr auto desc = matmul2d_descriptor(
         16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto tA0 = tX.slice(0, int32_t(m0));
-    auto cGate = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
-    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
+    auto cGate = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tBg), float>();
+    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tBu), float>();
     for (uint i = 0u; i < cGate.get_capacity(); ++i) {
         if (cGate.is_valid_element(i)) {
             cGate[i] = 0.0f;
@@ -1850,54 +1853,42 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp16(
         for (uint p2 = 0u; p2 < 2u; ++p2) {
             uint br = b_r0 + p2 * 16u;
             uint gn = n0 + br;
-            threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
+            threadgroup bfloat4* dst_g = reinterpret_cast<threadgroup bfloat4*>(sBg + br * 128u + b_c);
+            threadgroup bfloat4* dst_u = reinterpret_cast<threadgroup bfloat4*>(sBu + br * 128u + b_c);
             if (gn < p.inter && b_gk < p.K) {
                 uint g = b_gk >> 4u;
-                float sc = kMgE4M3Lut[wg_sc[ulong(gn) * sc_stride + ulong(g)]] * p.gsg;
-                uint2 bw = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn) * w_stride)[g];
+                ulong sc_idx = ulong(gn) * sc_stride + ulong(g);
+                float scg = kMgE4M3Lut[wg_sc[sc_idx]] * p.gsg;
+                float scu = kMgE4M3Lut[wu_sc[sc_idx]] * p.gsu;
+                uint2 bwg = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn) * w_stride)[g];
+                uint2 bwu = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_scaled(bw.x, bw.y, sc, f0, f1, f2, f3);
-                dst_b[0] = bfloat4(f0);
-                dst_b[1] = bfloat4(f1);
-                dst_b[2] = bfloat4(f2);
-                dst_b[3] = bfloat4(f3);
+                mg_unpack16_scaled(bwg.x, bwg.y, scg, f0, f1, f2, f3);
+                dst_g[0] = bfloat4(f0);
+                dst_g[1] = bfloat4(f1);
+                dst_g[2] = bfloat4(f2);
+                dst_g[3] = bfloat4(f3);
+                mg_unpack16_scaled(bwu.x, bwu.y, scu, f0, f1, f2, f3);
+                dst_u[0] = bfloat4(f0);
+                dst_u[1] = bfloat4(f1);
+                dst_u[2] = bfloat4(f2);
+                dst_u[3] = bfloat4(f3);
             } else {
-                dst_b[0] = bfloat4(0.0bf);
-                dst_b[1] = bfloat4(0.0bf);
-                dst_b[2] = bfloat4(0.0bf);
-                dst_b[3] = bfloat4(0.0bf);
+                dst_g[0] = bfloat4(0.0bf);
+                dst_g[1] = bfloat4(0.0bf);
+                dst_g[2] = bfloat4(0.0bf);
+                dst_g[3] = bfloat4(0.0bf);
+                dst_u[0] = bfloat4(0.0bf);
+                dst_u[1] = bfloat4(0.0bf);
+                dst_u[2] = bfloat4(0.0bf);
+                dst_u[3] = bfloat4(0.0bf);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         auto tA = tX.slice(int32_t(k0), int32_t(m0));
-        op.run(tA, tB, cGate);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint p2 = 0u; p2 < 2u; ++p2) {
-            uint br = b_r0 + p2 * 16u;
-            uint gn = n0 + br;
-            threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
-            if (gn < p.inter && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = kMgE4M3Lut[wu_sc[ulong(gn) * sc_stride + ulong(g)]] * p.gsu;
-                uint2 bw = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn) * w_stride)[g];
-                float4 f0, f1, f2, f3;
-                mg_unpack16_scaled(bw.x, bw.y, sc, f0, f1, f2, f3);
-                dst_b[0] = bfloat4(f0);
-                dst_b[1] = bfloat4(f1);
-                dst_b[2] = bfloat4(f2);
-                dst_b[3] = bfloat4(f3);
-            } else {
-                dst_b[0] = bfloat4(0.0bf);
-                dst_b[1] = bfloat4(0.0bf);
-                dst_b[2] = bfloat4(0.0bf);
-                dst_b[3] = bfloat4(0.0bf);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        op.run(tA, tB, cUp);
+        op.run(tA, tBg, cGate);
+        op.run(tA, tBu, cUp);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -2367,6 +2358,7 @@ kernel void mg_attn_gated_decode_splitk(
         reinterpret_cast<device float4*>(sk_o + out_idx * ulong(p.HD))[lane] = o_all;
     }
 }
+
 
 kernel void mg_attn_gated_splitk_reduce(
     device const bfloat* gate        [[buffer(0)]],
@@ -3063,6 +3055,85 @@ kernel void mg_nvfp4_lm_head_softcap_multi_m(
 }
 
 #if __METAL_VERSION__ >= 400
+kernel void mg_nvfp4_lm_head_mpp16(
+    device const bfloat* x           [[buffer(0)]],
+    device const uchar* w_fp4        [[buffer(1)]],
+    device const uchar* w_sc         [[buffer(2)]],
+    device float* logits_out         [[buffer(3)]],
+    constant MgLmHeadParams& p       [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * 16u;
+    if (n0 >= p.V || m0 >= p.M) return;
+
+    threadgroup bfloat sB[32 * 128];
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(x), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
+    auto tB = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(
+        sB, extents<int32_t, 128, 32>());
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto tA0 = tX.slice(0, int32_t(m0));
+    auto cOut = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) cOut[i] = 0.0f;
+    }
+
+    uint b_r0 = tid >> 3u;
+    uint b_c = (tid & 7u) * 16u;
+    ulong w_stride = ulong(p.K >> 1u);
+    ulong sc_stride = ulong(p.K >> 4u);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
+        uint b_gk = k0 + b_c;
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint br = b_r0 + p2 * 16u;
+            uint gn = n0 + br;
+            threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
+            if (gn < p.V && b_gk < p.K) {
+                uint g = b_gk >> 4u;
+                float sc = kMgE4M3Lut[w_sc[ulong(gn) * sc_stride + ulong(g)]] * p.gscale;
+                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
+                float4 f0, f1, f2, f3;
+                mg_unpack16_scaled(bw.x, bw.y, sc, f0, f1, f2, f3);
+                dst_b[0] = bfloat4(f0);
+                dst_b[1] = bfloat4(f1);
+                dst_b[2] = bfloat4(f2);
+                dst_b[3] = bfloat4(f3);
+            } else {
+                dst_b[0] = bfloat4(0.0bf);
+                dst_b[1] = bfloat4(0.0bf);
+                dst_b[2] = bfloat4(0.0bf);
+                dst_b[3] = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto tA = tX.slice(int32_t(k0), int32_t(m0));
+        op.run(tA, tB, cOut);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_sc = (p.softcap > 0.0f) ? (p.out_mult / p.softcap) : p.out_mult;
+    for (uint i = 0u; i < cOut.get_capacity(); ++i) {
+        if (cOut.is_valid_element(i)) {
+            auto idx = cOut.get_multidimensional_index(i);
+            uint gnn = n0 + uint(idx[0]);
+            uint gmm = m0 + uint(idx[1]);
+            if (gmm < p.M && gnn < p.V) {
+                float val = cOut[i];
+                logits_out[ulong(gmm) * ulong(p.V) + ulong(gnn)] =
+                    (p.softcap > 0.0f) ? (p.softcap * tanh(val * inv_sc)) : (val * inv_sc);
+            }
+        }
+    }
+}
+
 kernel void mg_nvfp4_lm_head_mpp32(
     device const bfloat* x           [[buffer(0)]],
     device const uchar* w_fp4        [[buffer(1)]],
@@ -3974,4 +4045,513 @@ kernel void mg_attn_gated_sparse_decode_splitk(
         }
         reinterpret_cast<device float4*>(sk_o + out_idx * ulong(p.HD))[lane] = o_all;
     }
+}
+
+struct MgPinForgeEncodeParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t slot_id;
+    uint64_t slot_tok_stride;
+    float eps;
+    float qk_scale;
+};
+
+struct MgPinForgeAttnParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t slot_id;
+    uint64_t slot_tok_stride;
+    uint32_t num_splits;
+};
+
+constant float kMgPfInvSqrt128 = 0.08838834764831845f;
+constant float kMgPfAlpha1 = 0.9815988f;
+constant float kMgPfAlpha2 = 0.5288188f;
+constant float kMgPfLog2E = 1.4426950408889634f;
+
+inline float mg_pf_sign(uint d, uint round) {
+    uint h = (d + round * 131u) * 0x9E3779B1u;
+    h ^= h >> 15;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    return (h & 1u) ? 1.0f : -1.0f;
+}
+
+inline float4 mg_pf_sign4(uint lane, uint round) {
+    uint base = lane * 4u;
+    return float4(mg_pf_sign(base + 0u, round),
+                  mg_pf_sign(base + 1u, round),
+                  mg_pf_sign(base + 2u, round),
+                  mg_pf_sign(base + 3u, round));
+}
+
+inline void mg_pf_fwht128_simd(thread float4& v, uint lane) {
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    #pragma unroll
+    for (uint s = 0u; s < 5u; ++s) {
+        uint mask = 1u << s;
+        float4 other = simd_shuffle_xor(v, ushort(mask));
+        v = ((lane & mask) == 0u) ? (v + other) : (other - v);
+    }
+    v *= kMgPfInvSqrt128;
+}
+
+inline void mg_pf_rotate128_simd(thread float4& v, uint lane) {
+    v *= mg_pf_sign4(lane, 0u);
+    mg_pf_fwht128_simd(v, lane);
+    v *= mg_pf_sign4(lane, 1u);
+    mg_pf_fwht128_simd(v, lane);
+}
+
+inline void mg_pf_unrotate128_simd(thread float4& v, uint lane) {
+    mg_pf_fwht128_simd(v, lane);
+    v *= mg_pf_sign4(lane, 1u);
+    mg_pf_fwht128_simd(v, lane);
+    v *= mg_pf_sign4(lane, 0u);
+}
+
+inline uchar mg_pf_quantize4_simd(float4 y, float inv_sigma, thread float& out_scale) {
+    float4 yn = y * inv_sigma;
+    uint b1 = 0u;
+    uint b2 = 0u;
+    float num = 0.0f;
+    float den = 0.0f;
+    float vals[4] = {y.x, y.y, y.z, y.w};
+    float nvals[4] = {yn.x, yn.y, yn.z, yn.w};
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        float vn = nvals[j];
+        uint idx = (vn >= 0.0f) ? ((vn >= 0.9815988f) ? 3u : 2u)
+                                : ((vn >= -0.9815988f) ? 1u : 0u);
+        if (idx >= 2u) b1 |= (1u << j);
+        if ((idx & 1u) != 0u) b2 |= (1u << j);
+        float c = ((idx >= 2u) ? kMgPfAlpha1 : -kMgPfAlpha1) +
+                  (((idx & 1u) != 0u) ? kMgPfAlpha2 : -kMgPfAlpha2);
+        num = fma(vals[j], c, num);
+        den = fma(c, c, den);
+    }
+    float total_num = simd_sum(num);
+    float total_den = simd_sum(den);
+    out_scale = (total_den > 1e-12f) ? (total_num / total_den) : 0.0f;
+    return uchar(b1 | (b2 << 4));
+}
+
+inline float4 mg_pf_decode4_nolu(uchar pk) {
+    float4 b1 = float4((pk & 1u) ? kMgPfAlpha1 : -kMgPfAlpha1,
+                       (pk & 2u) ? kMgPfAlpha1 : -kMgPfAlpha1,
+                       (pk & 4u) ? kMgPfAlpha1 : -kMgPfAlpha1,
+                       (pk & 8u) ? kMgPfAlpha1 : -kMgPfAlpha1);
+    float4 b2 = float4((pk & 16u) ? kMgPfAlpha2 : -kMgPfAlpha2,
+                       (pk & 32u) ? kMgPfAlpha2 : -kMgPfAlpha2,
+                       (pk & 64u) ? kMgPfAlpha2 : -kMgPfAlpha2,
+                       (pk & 128u) ? kMgPfAlpha2 : -kMgPfAlpha2);
+    return b1 + b2;
+}
+
+kernel void mg_pinforge_compute_mu_k(
+    device const bfloat* k_in             [[buffer(0)]],
+    device half* mu_k_out                 [[buffer(1)]],
+    constant MgPinForgeEncodeParams& p    [[buffer(2)]],
+    uint tgid                             [[threadgroup_position_in_grid]],
+    uint lane                             [[thread_index_in_simdgroup]])
+{
+    uint kh = tgid;
+    if (kh >= p.Hkv || p.T == 0u) return;
+
+    float4 sum = float4(0.0f);
+    for (uint t = 0u; t < p.T; ++t) {
+        device const bfloat* kr = k_in + (ulong(t) * ulong(p.Hkv) + ulong(kh)) * 128ul;
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(kr)[lane]);
+        float inv_rms = rsqrt(simd_sum(dot(kv, kv)) * (1.0f / 128.0f) + p.eps);
+        sum += kv * inv_rms;
+    }
+    float4 mu = sum / float(p.T);
+    device half* mp = mu_k_out + (ulong(p.slot_id) * ulong(p.Hkv) + ulong(kh)) * 128ul + ulong(lane * 4u);
+    mp[0] = half(mu.x);
+    mp[1] = half(mu.y);
+    mp[2] = half(mu.z);
+    mp[3] = half(mu.w);
+}
+
+inline void mg_pf_encode_head_impl(
+    device bfloat* q,
+    device const bfloat* k_in,
+    device const bfloat* v_in,
+    device const half* mu_k,
+    device uchar* k_cache_i2,
+    device uchar* v_cache_i2,
+    device half* k_scale_i2,
+    device half* v_scale_i2,
+    device float* q_mu_bias,
+    uint h,
+    uint row,
+    uint sid,
+    uint pos,
+    uint Hq,
+    uint Hkv,
+    uint64_t slot_tok_stride,
+    float eps,
+    float qk_scale,
+    uint lane)
+{
+    if (h < Hq) {
+        uint kh = h / (Hq / Hkv);
+        ulong q_idx = ulong(row) * ulong(Hq) + ulong(h);
+        device bfloat* qr = q + q_idx * 128ul;
+        float4 qv = float4(reinterpret_cast<device const bfloat4*>(qr)[lane]);
+        float inv_rms = rsqrt(simd_sum(dot(qv, qv)) * (1.0f / 128.0f) + eps) * qk_scale;
+        qv *= inv_rms;
+        device const half* mp = mu_k + (ulong(sid) * ulong(Hkv) + ulong(kh)) * 128ul + ulong(lane * 4u);
+        float4 mu = float4(float(mp[0]), float(mp[1]), float(mp[2]), float(mp[3]));
+        float bias = simd_sum(dot(qv, mu)) * kMgPfInvSqrt128;
+        if (lane == 0u) {
+            q_mu_bias[q_idx] = bias;
+        }
+        mg_pf_rotate128_simd(qv, lane);
+        reinterpret_cast<device bfloat4*>(qr)[lane] = bfloat4(qv);
+    } else if (h < Hq + Hkv) {
+        uint kh = h - Hq;
+        device const bfloat* kr = k_in + (ulong(row) * ulong(Hkv) + ulong(kh)) * 128ul;
+        device const bfloat* vr = v_in + (ulong(row) * ulong(Hkv) + ulong(kh)) * 128ul;
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(kr)[lane]);
+        float4 vv = float4(reinterpret_cast<device const bfloat4*>(vr)[lane]);
+        float k_inv_rms = rsqrt(simd_sum(dot(kv, kv)) * (1.0f / 128.0f) + eps);
+        kv *= k_inv_rms;
+        device const half* mp = mu_k + (ulong(sid) * ulong(Hkv) + ulong(kh)) * 128ul + ulong(lane * 4u);
+        float4 mu = float4(float(mp[0]), float(mp[1]), float(mp[2]), float(mp[3]));
+        kv -= mu;
+
+        mg_pf_rotate128_simd(kv, lane);
+        mg_pf_rotate128_simd(vv, lane);
+
+        float k_inv_sigma = rsqrt(simd_sum(dot(kv, kv)) * (1.0f / 128.0f) + 1e-12f);
+        float v_inv_sigma = rsqrt(simd_sum(dot(vv, vv)) * (1.0f / 128.0f) + 1e-12f);
+
+        float ks = 0.0f;
+        float vs = 0.0f;
+        uchar k_pk = mg_pf_quantize4_simd(kv, k_inv_sigma, ks);
+        uchar v_pk = mg_pf_quantize4_simd(vv, v_inv_sigma, vs);
+
+        ulong tok_idx = ulong(sid) * slot_tok_stride + ulong(pos) * ulong(Hkv) + ulong(kh);
+        k_cache_i2[tok_idx * 32ul + ulong(lane)] = k_pk;
+        v_cache_i2[tok_idx * 32ul + ulong(lane)] = v_pk;
+        if (lane == 0u) {
+            k_scale_i2[tok_idx] = half(ks);
+            v_scale_i2[tok_idx] = half(vs);
+        }
+    }
+}
+
+kernel void mg_pinforge_qk_norm_encode_kv(
+    device bfloat* q                      [[buffer(0)]],
+    device const bfloat* k_in             [[buffer(1)]],
+    device const bfloat* v_in             [[buffer(2)]],
+    device const half* mu_k               [[buffer(3)]],
+    device uchar* k_cache_i2              [[buffer(4)]],
+    device uchar* v_cache_i2              [[buffer(5)]],
+    device half* k_scale_i2               [[buffer(6)]],
+    device half* v_scale_i2               [[buffer(7)]],
+    device float* q_mu_bias               [[buffer(8)]],
+    constant MgPinForgeEncodeParams& p    [[buffer(9)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint lane                             [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.T) return;
+    mg_pf_encode_head_impl(
+        q, k_in, v_in, mu_k, k_cache_i2, v_cache_i2, k_scale_i2, v_scale_i2, q_mu_bias,
+        h, t, p.slot_id, p.start_pos + t, p.Hq, p.Hkv, p.slot_tok_stride, p.eps, p.qk_scale, lane);
+}
+
+kernel void mg_pinforge_qk_norm_encode_kv_batch(
+    device bfloat* q                      [[buffer(0)]],
+    device const bfloat* k_in             [[buffer(1)]],
+    device const bfloat* v_in             [[buffer(2)]],
+    device const half* mu_k               [[buffer(3)]],
+    device uchar* k_cache_i2              [[buffer(4)]],
+    device uchar* v_cache_i2              [[buffer(5)]],
+    device half* k_scale_i2               [[buffer(6)]],
+    device half* v_scale_i2               [[buffer(7)]],
+    device float* q_mu_bias               [[buffer(8)]],
+    device const int32_t* d_slots         [[buffer(9)]],
+    device const int32_t* d_pos           [[buffer(10)]],
+    constant MgPinForgeEncodeParams& p    [[buffer(11)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint lane                             [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.T) return;
+    mg_pf_encode_head_impl(
+        q, k_in, v_in, mu_k, k_cache_i2, v_cache_i2, k_scale_i2, v_scale_i2, q_mu_bias,
+        h, b, uint(d_slots[b]), uint(d_pos[b]), p.Hq, p.Hkv, p.slot_tok_stride, p.eps, p.qk_scale, lane);
+}
+
+inline void mg_pf_attn_splitk_impl(
+    device const bfloat* q_rot,
+    device const float* q_mu_bias,
+    device const uchar* k_cache_i2,
+    device const uchar* v_cache_i2,
+    device const half* k_scale_i2,
+    device const half* v_scale_i2,
+    device float2* part_ml,
+    device float* part_o,
+    threadgroup float* sh_m,
+    threadgroup float* sh_l,
+    threadgroup float4* sh_o,
+    uint grp,
+    uint row,
+    uint sp,
+    uint sid,
+    uint q_pos,
+    uint Hq,
+    uint Hkv,
+    uint64_t slot_tok_stride,
+    uint num_splits,
+    uint tid)
+{
+    uint h0 = grp * 4u;
+    if (h0 >= Hq || sp >= num_splits) return;
+    uint gqa = Hq / Hkv;
+    uint kv_h = h0 / gqa;
+    uint kv_end = (kv_h + 1u) * gqa;
+    uint n_g = min(4u, min(Hq, kv_end) - h0);
+
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint k_end = q_pos + 1u;
+    uint chunk = ((k_end + num_splits - 1u) / num_splits + 15u) & ~15u;
+    uint ks = sp * chunk;
+    uint ke = min(k_end, ks + chunk);
+
+    float qscale = kMgPfInvSqrt128 * kMgPfLog2E;
+    float4 qv[4];
+    float4 acc[4];
+    float m_val[4];
+    float l_val[4];
+    float qbias[4];
+
+    for (uint g = 0u; g < n_g; ++g) {
+        ulong qh = ulong(row) * ulong(Hq) + ulong(h0 + g);
+        qv[g] = float4(reinterpret_cast<device const bfloat4*>(q_rot + qh * 128ul)[lane]) * qscale;
+        qbias[g] = q_mu_bias[qh] * kMgPfLog2E;
+        acc[g] = float4(0.0f);
+        m_val[g] = -INFINITY;
+        l_val[g] = 0.0f;
+    }
+
+    ulong base_tok = ulong(sid) * slot_tok_stride + ulong(kv_h);
+    for (uint t0 = ks + sg * 4u; t0 < ke; t0 += 16u) {
+        uint rem = ke - t0;
+        if (rem >= 4u) {
+            float sc[4][4];
+            float4 vv[4];
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                ulong tok_idx = base_tok + ulong(t0 + j) * ulong(Hkv);
+                uchar kb = k_cache_i2[tok_idx * 32ul + ulong(lane)];
+                uchar vb = v_cache_i2[tok_idx * 32ul + ulong(lane)];
+                float ks_v = float(k_scale_i2[tok_idx]);
+                float vs_v = float(v_scale_i2[tok_idx]);
+                float4 kv = mg_pf_decode4_nolu(kb);
+                vv[j] = mg_pf_decode4_nolu(vb) * vs_v;
+                for (uint g = 0u; g < n_g; ++g) {
+                    sc[g][j] = fma(simd_sum(dot(qv[g], kv)), ks_v, qbias[g]);
+                }
+            }
+            for (uint g = 0u; g < n_g; ++g) {
+                float tm = max(max(sc[g][0], sc[g][1]), max(sc[g][2], sc[g][3]));
+                float m_new = max(m_val[g], tm);
+                float alpha = (l_val[g] > 0.0f) ? exp2(m_val[g] - m_new) : 0.0f;
+                float p0 = exp2(sc[g][0] - m_new);
+                float p1 = exp2(sc[g][1] - m_new);
+                float p2 = exp2(sc[g][2] - m_new);
+                float p3 = exp2(sc[g][3] - m_new);
+                l_val[g] = fma(l_val[g], alpha, (p0 + p1) + (p2 + p3));
+                acc[g] = fma(acc[g], alpha, fma(vv[0], p0, fma(vv[1], p1, fma(vv[2], p2, vv[3] * p3))));
+                m_val[g] = m_new;
+            }
+        } else {
+            for (uint j = 0u; j < rem; ++j) {
+                ulong tok_idx = base_tok + ulong(t0 + j) * ulong(Hkv);
+                uchar kb = k_cache_i2[tok_idx * 32ul + ulong(lane)];
+                uchar vb = v_cache_i2[tok_idx * 32ul + ulong(lane)];
+                float ks_v = float(k_scale_i2[tok_idx]);
+                float vs_v = float(v_scale_i2[tok_idx]);
+                float4 kv = mg_pf_decode4_nolu(kb);
+                float4 vv = mg_pf_decode4_nolu(vb) * vs_v;
+                for (uint g = 0u; g < n_g; ++g) {
+                    float s = fma(simd_sum(dot(qv[g], kv)), ks_v, qbias[g]);
+                    float m_new = max(m_val[g], s);
+                    float alpha = (l_val[g] > 0.0f) ? exp2(m_val[g] - m_new) : 0.0f;
+                    float pr = exp2(s - m_new);
+                    l_val[g] = fma(l_val[g], alpha, pr);
+                    acc[g] = fma(acc[g], alpha, vv * pr);
+                    m_val[g] = m_new;
+                }
+            }
+        }
+    }
+
+    for (uint g = 0u; g < n_g; ++g) {
+        if (lane == 0u) {
+            sh_m[sg] = m_val[g];
+            sh_l[sg] = l_val[g];
+        }
+        sh_o[sg * 32u + lane] = acc[g];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            float m_all = -INFINITY;
+            for (uint w = 0u; w < 4u; ++w) {
+                if (sh_l[w] > 0.0f) m_all = max(m_all, sh_m[w]);
+            }
+            float l_all = 0.0f;
+            float4 o_all = float4(0.0f);
+            for (uint w = 0u; w < 4u; ++w) {
+                if (sh_l[w] > 0.0f) {
+                    float fac = exp2(sh_m[w] - m_all);
+                    l_all += sh_l[w] * fac;
+                    o_all = fma(sh_o[w * 32u + lane], fac, o_all);
+                }
+            }
+            ulong out_idx = (ulong(row) * ulong(Hq) + ulong(h0 + g)) * ulong(num_splits) + ulong(sp);
+            if (lane == 0u) {
+                part_ml[out_idx] = float2(m_all, l_all);
+            }
+            reinterpret_cast<device float4*>(part_o + out_idx * 128ul)[lane] = o_all;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+inline void mg_pf_attn_reduce_impl(
+    device const bfloat* gate,
+    device const float2* part_ml,
+    device const float* part_o,
+    device bfloat* out,
+    uint h,
+    uint row,
+    uint Hq,
+    uint num_splits,
+    uint lane)
+{
+    ulong qh = ulong(row) * ulong(Hq) + ulong(h);
+    ulong base_idx = qh * ulong(num_splits);
+    float m_all = -INFINITY;
+    for (uint s = 0u; s < num_splits; ++s) {
+        float2 ml = part_ml[base_idx + ulong(s)];
+        if (ml.y > 0.0f) m_all = max(m_all, ml.x);
+    }
+    float l_all = 0.0f;
+    float4 o_all = float4(0.0f);
+    for (uint s = 0u; s < num_splits; ++s) {
+        float2 ml = part_ml[base_idx + ulong(s)];
+        if (ml.y > 0.0f) {
+            float fac = exp2(ml.x - m_all);
+            l_all += ml.y * fac;
+            float4 po = reinterpret_cast<device const float4*>(part_o + (base_idx + ulong(s)) * 128ul)[lane];
+            o_all = fma(po, fac, o_all);
+        }
+    }
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    o_all *= inv_l;
+    mg_pf_unrotate128_simd(o_all, lane);
+    float4 gv = float4(reinterpret_cast<device const bfloat4*>(gate + qh * 128ul)[lane]);
+    float4 sig = 1.0f / (1.0f + exp(-gv));
+    reinterpret_cast<device bfloat4*>(out + qh * 128ul)[lane] = bfloat4(o_all * sig);
+}
+
+kernel void mg_pinforge_attn_gated_splitk(
+    device const bfloat* q_rot            [[buffer(0)]],
+    device const float* q_mu_bias         [[buffer(1)]],
+    device const uchar* k_cache_i2        [[buffer(2)]],
+    device const uchar* v_cache_i2        [[buffer(3)]],
+    device const half* k_scale_i2         [[buffer(4)]],
+    device const half* v_scale_i2         [[buffer(5)]],
+    device float2* part_ml                [[buffer(6)]],
+    device float* part_o                  [[buffer(7)]],
+    constant MgPinForgeAttnParams& p      [[buffer(8)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint tid                              [[thread_index_in_threadgroup]])
+{
+    uint grp = tgid.x;
+    uint qt = tgid.y;
+    uint sp = tgid.z;
+    if (qt >= p.T) return;
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_o[4 * 32];
+    mg_pf_attn_splitk_impl(
+        q_rot, q_mu_bias, k_cache_i2, v_cache_i2, k_scale_i2, v_scale_i2, part_ml, part_o,
+        sh_m, sh_l, sh_o,
+        grp, qt, sp, p.slot_id, p.start_pos + qt, p.Hq, p.Hkv, p.slot_tok_stride, p.num_splits, tid);
+}
+
+kernel void mg_pinforge_attn_gated_splitk_reduce(
+    device const bfloat* gate             [[buffer(0)]],
+    device const float2* part_ml          [[buffer(1)]],
+    device const float* part_o            [[buffer(2)]],
+    device bfloat* out                    [[buffer(3)]],
+    constant MgPinForgeAttnParams& p      [[buffer(4)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint lane                             [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint qt = tgid.y;
+    if (h >= p.Hq || qt >= p.T) return;
+    mg_pf_attn_reduce_impl(gate, part_ml, part_o, out, h, qt, p.Hq, p.num_splits, lane);
+}
+
+kernel void mg_pinforge_attn_gated_batch_splitk(
+    device const bfloat* q_rot            [[buffer(0)]],
+    device const float* q_mu_bias         [[buffer(1)]],
+    device const uchar* k_cache_i2        [[buffer(2)]],
+    device const uchar* v_cache_i2        [[buffer(3)]],
+    device const half* k_scale_i2         [[buffer(4)]],
+    device const half* v_scale_i2         [[buffer(5)]],
+    device float2* part_ml                [[buffer(6)]],
+    device float* part_o                  [[buffer(7)]],
+    device const int32_t* d_slots         [[buffer(8)]],
+    device const int32_t* d_pos           [[buffer(9)]],
+    constant MgPinForgeAttnParams& p      [[buffer(10)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint tid                              [[thread_index_in_threadgroup]])
+{
+    uint grp = tgid.x;
+    uint b = tgid.y;
+    uint sp = tgid.z;
+    if (b >= p.T) return;
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_o[4 * 32];
+    mg_pf_attn_splitk_impl(
+        q_rot, q_mu_bias, k_cache_i2, v_cache_i2, k_scale_i2, v_scale_i2, part_ml, part_o,
+        sh_m, sh_l, sh_o,
+        grp, b, sp, uint(d_slots[b]), uint(d_pos[b]), p.Hq, p.Hkv, p.slot_tok_stride, p.num_splits, tid);
+}
+
+kernel void mg_pinforge_attn_gated_batch_splitk_reduce(
+    device const bfloat* gate             [[buffer(0)]],
+    device const float2* part_ml          [[buffer(1)]],
+    device const float* part_o            [[buffer(2)]],
+    device bfloat* out                    [[buffer(3)]],
+    constant MgPinForgeAttnParams& p      [[buffer(4)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint lane                             [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (h >= p.Hq || b >= p.T) return;
+    mg_pf_attn_reduce_impl(gate, part_ml, part_o, out, h, b, p.Hq, p.num_splits, lane);
 }

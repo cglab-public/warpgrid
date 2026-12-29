@@ -29,6 +29,7 @@ public:
     std::string tp_master;
     bool spec_ngram = false;
     bool disable_vision = false;
+    bool kv_int2 = false;
     KvqsaConfig kvqsa_cfg;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
@@ -102,11 +103,12 @@ public:
         auto pol = elastic_policy_for(ElasticModelFamily::MuseGlimmer, df2.loaded, spec_ngram);
         if (df2.loaded && df2.block_size > 1) {
             pol.max_solo_k = std::min(pol.max_solo_k, std::max(1, df2.block_size - 1));
+            pol.max_batch_spec_b = std::min(pol.max_batch_spec_b, 4);
         }
         return pol;
     }
     int effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
-        if ((!df2.loaded && !spec_ngram) || (batch_size != 1 && !pp_cfg.enabled())) return 0;
+        if (!df2.loaded && !spec_ngram) return 0;
         return elastic_batch_draft_k(
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }

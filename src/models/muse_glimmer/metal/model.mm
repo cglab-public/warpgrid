@@ -4,6 +4,7 @@
 #include "dflash2/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/vision.hpp"
+#include "pinforge_kv.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
 #else
@@ -143,6 +144,31 @@ struct MgAttnSplitKParams {
     uint32_t sliding_window;
     uint32_t slot_id;
     uint64_t slot_stride;
+    uint32_t num_splits;
+};
+
+struct MgPinForgeEncodeParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t slot_id;
+    uint64_t slot_tok_stride;
+    float eps;
+    float qk_scale;
+};
+
+struct MgPinForgeAttnParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t slot_id;
+    uint64_t slot_tok_stride;
     uint32_t num_splits;
 };
 
@@ -287,6 +313,14 @@ struct MetalLayerWeights {
     id<MTLBuffer> k_cache = nil;
     id<MTLBuffer> v_cache = nil;
 
+    bool uses_pinforge = false;
+    uint64_t pf_slot_tok_stride = 0;
+    id<MTLBuffer> k_cache_i2 = nil;
+    id<MTLBuffer> v_cache_i2 = nil;
+    id<MTLBuffer> k_scale_i2 = nil;
+    id<MTLBuffer> v_scale_i2 = nil;
+    id<MTLBuffer> mu_k = nil;
+
     bool has_kvqsa = false;
     id<MTLBuffer> kvqsa_q_proj = nil;
     id<MTLBuffer> kvqsa_k_proj = nil;
@@ -359,8 +393,24 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_attn_sparse_sk = nil;
     id<MTLComputePipelineState> p_lm1 = nil;
     id<MTLComputePipelineState> p_lmm[9] = {};
+    id<MTLComputePipelineState> p_lm_mpp16 = nil;
     id<MTLComputePipelineState> p_lm_mpp32 = nil;
     id<MTLComputePipelineState> p_argmax = nil;
+
+    bool kv_int2 = false;
+    id<MTLComputePipelineState> p_pf_mu = nil;
+    id<MTLComputePipelineState> p_pf_enc = nil;
+    id<MTLComputePipelineState> p_pf_enc_b = nil;
+    id<MTLComputePipelineState> p_pf_sk = nil;
+    id<MTLComputePipelineState> p_pf_sk_red = nil;
+    id<MTLComputePipelineState> p_pf_bsk = nil;
+    id<MTLComputePipelineState> p_pf_bsk_red = nil;
+    id<MTLBuffer> d_pf_q_bias = nil;
+    id<MTLBuffer> d_pf_part_ml = nil;
+    id<MTLBuffer> d_pf_part_o = nil;
+    size_t d_pf_q_bias_cap = 0;
+    size_t d_pf_part_ml_cap = 0;
+    size_t d_pf_part_o_cap = 0;
 
     id<MTLComputePipelineState> p_bf16_gemv = nil;
     id<MTLComputePipelineState> p_bf16_gemm32 = nil;
@@ -963,7 +1013,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M <= 4u) {
+        } else if (M <= 3u || (M == 4u && p_gemm16 == nil)) {
             [enc setComputePipelineState:p_gemvm[M]];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -1064,7 +1114,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLBuffer> g_sc = wg ? wg->sc : wq.sc;
         id<MTLBuffer> g_y = wg ? yg : yq;
         const float gsg = wg ? wg->gscale : 1.0f;
-        if (M <= 4u) {
+        if (M <= 3u || (M == 4u && p_qkvg16 == nil)) {
             MgNvfp4QkvgParams qp{
                 M, D, Nq, Nk, Nv, Ng,
                 wq.gscale, wk.gscale, wv.gscale, gsg
@@ -1129,7 +1179,7 @@ struct MuseGlimmerModel::Impl {
                             id<MTLBuffer> out_buf, id<MTLBuffer> tmp_g, id<MTLBuffer> tmp_u) {
         const uint32_t I = wg.N;
         const uint32_t D = wg.K;
-        if (M <= 4u) {
+        if (M <= 3u || (M == 4u && p_gate_up16 == nil)) {
             MgNvfp4GateUpParams gup{M, I, D, wg.gscale, wu.gscale};
             [enc setComputePipelineState:(M == 1u ? p_gu1 : p_gum[M])];
             [enc setBuffer:x_buf offset:0 atIndex:0];
@@ -1204,6 +1254,18 @@ struct MuseGlimmerModel::Impl {
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const float om = (out_mult_override >= 0.0f) ? out_mult_override : cfg.output_multiplier;
         const float sc = (softcap_override >= 0.0f) ? softcap_override : logit_softcap;
+        if (n_logits >= 4u && n_logits <= 16u && p_lm_mpp16 != nil) {
+            MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+            [enc setComputePipelineState:p_lm_mpp16];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
+            [enc setBuffer:lm_head.sc offset:0 atIndex:2];
+            [enc setBuffer:logits_buf offset:0 atIndex:3];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, (n_logits + 15u) / 16u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         if (n_logits >= 5u) {
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:p_lm_mpp32];
@@ -1240,6 +1302,141 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&ap length:sizeof(ap) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void ensure_pf_scratch(uint32_t rows, uint32_t Hq, uint32_t n_splits) {
+        const size_t qb_bytes = (size_t)rows * (size_t)Hq * sizeof(float);
+        if (qb_bytes > d_pf_q_bias_cap) {
+            d_pf_q_bias = alloc_private(qb_bytes);
+            d_pf_q_bias_cap = qb_bytes;
+        }
+        const size_t ml_bytes = (size_t)rows * (size_t)Hq * (size_t)n_splits * 2u * sizeof(float);
+        if (ml_bytes > d_pf_part_ml_cap) {
+            d_pf_part_ml = alloc_private(ml_bytes);
+            d_pf_part_ml_cap = ml_bytes;
+        }
+        const size_t o_bytes = (size_t)rows * (size_t)Hq * (size_t)n_splits * 128u * sizeof(float);
+        if (o_bytes > d_pf_part_o_cap) {
+            d_pf_part_o = alloc_private(o_bytes);
+            d_pf_part_o_cap = o_bytes;
+        }
+    }
+
+    void encode_pinforge_single_slot(
+        id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+        const MetalLayerWeights& lw, uint32_t T, uint32_t start_pos,
+        uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t max_pos = start_pos + T - 1u;
+        const uint32_t k_len = max_pos + 1u;
+        const uint32_t n_splits = (T >= 16u)
+            ? 1u
+            : std::min<uint32_t>(kAttnMaxSplits, std::max<uint32_t>(1u, (k_len + 1023u) / 1024u));
+        ensure_pf_scratch(T, Hq, n_splits);
+
+        MgPinForgeEncodeParams ep{
+            T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.pf_slot_tok_stride,
+            cfg.rms_norm_eps, cfg.qk_scale_factor
+        };
+        if (start_pos == 0u) {
+            [enc setComputePipelineState:p_pf_mu];
+            [enc setBuffer:d_k offset:0 atIndex:0];
+            [enc setBuffer:lw.mu_k offset:0 atIndex:1];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        [enc setComputePipelineState:p_pf_enc];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_k offset:0 atIndex:1];
+        [enc setBuffer:d_v offset:0 atIndex:2];
+        [enc setBuffer:lw.mu_k offset:0 atIndex:3];
+        [enc setBuffer:lw.k_cache_i2 offset:0 atIndex:4];
+        [enc setBuffer:lw.v_cache_i2 offset:0 atIndex:5];
+        [enc setBuffer:lw.k_scale_i2 offset:0 atIndex:6];
+        [enc setBuffer:lw.v_scale_i2 offset:0 atIndex:7];
+        [enc setBuffer:d_pf_q_bias offset:0 atIndex:8];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        MgPinForgeAttnParams ap{
+            T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.pf_slot_tok_stride, n_splits
+        };
+        [enc setComputePipelineState:p_pf_sk];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_pf_q_bias offset:0 atIndex:1];
+        [enc setBuffer:lw.k_cache_i2 offset:0 atIndex:2];
+        [enc setBuffer:lw.v_cache_i2 offset:0 atIndex:3];
+        [enc setBuffer:lw.k_scale_i2 offset:0 atIndex:4];
+        [enc setBuffer:lw.v_scale_i2 offset:0 atIndex:5];
+        [enc setBuffer:d_pf_part_ml offset:0 atIndex:6];
+        [enc setBuffer:d_pf_part_o offset:0 atIndex:7];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((Hq + 3u) / 4u, T, n_splits)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:p_pf_sk_red];
+        [enc setBuffer:d_gate offset:0 atIndex:0];
+        [enc setBuffer:d_pf_part_ml offset:0 atIndex:1];
+        [enc setBuffer:d_pf_part_o offset:0 atIndex:2];
+        [enc setBuffer:d_attn_out offset:0 atIndex:3];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    void encode_pinforge_batch_decode(
+        id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+        const MetalLayerWeights& lw, uint32_t B, uint32_t max_pos_hint,
+        uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t k_len = max_pos_hint + 1u;
+        const uint32_t n_splits = std::min<uint32_t>(
+            kAttnMaxSplits, std::max<uint32_t>(1u, (k_len + 1023u) / 1024u));
+        ensure_pf_scratch(B, Hq, n_splits);
+
+        MgPinForgeEncodeParams ep{
+            B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.pf_slot_tok_stride,
+            cfg.rms_norm_eps, cfg.qk_scale_factor
+        };
+        [enc setComputePipelineState:p_pf_enc_b];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_k offset:0 atIndex:1];
+        [enc setBuffer:d_v offset:0 atIndex:2];
+        [enc setBuffer:lw.mu_k offset:0 atIndex:3];
+        [enc setBuffer:lw.k_cache_i2 offset:0 atIndex:4];
+        [enc setBuffer:lw.v_cache_i2 offset:0 atIndex:5];
+        [enc setBuffer:lw.k_scale_i2 offset:0 atIndex:6];
+        [enc setBuffer:lw.v_scale_i2 offset:0 atIndex:7];
+        [enc setBuffer:d_pf_q_bias offset:0 atIndex:8];
+        [enc setBuffer:d_slots offset:0 atIndex:9];
+        [enc setBuffer:d_positions offset:0 atIndex:10];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        MgPinForgeAttnParams ap{
+            B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.pf_slot_tok_stride, n_splits
+        };
+        [enc setComputePipelineState:p_pf_bsk];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_pf_q_bias offset:0 atIndex:1];
+        [enc setBuffer:lw.k_cache_i2 offset:0 atIndex:2];
+        [enc setBuffer:lw.v_cache_i2 offset:0 atIndex:3];
+        [enc setBuffer:lw.k_scale_i2 offset:0 atIndex:4];
+        [enc setBuffer:lw.v_scale_i2 offset:0 atIndex:5];
+        [enc setBuffer:d_pf_part_ml offset:0 atIndex:6];
+        [enc setBuffer:d_pf_part_o offset:0 atIndex:7];
+        [enc setBuffer:d_slots offset:0 atIndex:8];
+        [enc setBuffer:d_positions offset:0 atIndex:9];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake((Hq + 3u) / 4u, B, n_splits)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:p_pf_bsk_red];
+        [enc setBuffer:d_gate offset:0 atIndex:0];
+        [enc setBuffer:d_pf_part_ml offset:0 atIndex:1];
+        [enc setBuffer:d_pf_part_o offset:0 atIndex:2];
+        [enc setBuffer:d_attn_out offset:0 atIndex:3];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 
     void encode_single_slot_attn(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
@@ -1512,21 +1709,25 @@ struct MuseGlimmerModel::Impl {
                     const auto& lw = layers[(size_t)l];
                     encode_qkvg(enc, T, lw, Qdim, KVdim, D);
 
-                    MgQkRopeParams qkp{
-                        T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
-                        lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
-                    };
-                    [enc setComputePipelineState:p_qk];
-                    [enc setBuffer:d_q offset:0 atIndex:0];
-                    [enc setBuffer:d_k offset:0 atIndex:1];
-                    [enc setBuffer:d_v offset:0 atIndex:2];
-                    [enc setBuffer:lw.k_cache offset:0 atIndex:3];
-                    [enc setBuffer:lw.v_cache offset:0 atIndex:4];
-                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (lw.uses_pinforge) {
+                        encode_pinforge_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
+                    } else {
+                        MgQkRopeParams qkp{
+                            T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
+                            lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
+                        };
+                        [enc setComputePipelineState:p_qk];
+                        [enc setBuffer:d_q offset:0 atIndex:0];
+                        [enc setBuffer:d_k offset:0 atIndex:1];
+                        [enc setBuffer:d_v offset:0 atIndex:2];
+                        [enc setBuffer:lw.k_cache offset:0 atIndex:3];
+                        [enc setBuffer:lw.v_cache offset:0 atIndex:4];
+                        [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    encode_single_slot_kvqsa_and_attn(
-                    enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD, T > 1u && T <= kKvqsaMaxSparseT);
+                        encode_single_slot_kvqsa_and_attn(
+                            enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD, T > 1u && T <= kKvqsaMaxSparseT);
+                    }
 
                     encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
 
@@ -1681,21 +1882,25 @@ struct MuseGlimmerModel::Impl {
                 encode_qkvg(enc, T, lw, Qdim, KVdim, D);
             });
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                MgQkRopeParams qkp{
-                    T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
-                    lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
-                };
-                [enc setComputePipelineState:p_qk];
-                [enc setBuffer:d_q offset:0 atIndex:0];
-                [enc setBuffer:d_k offset:0 atIndex:1];
-                [enc setBuffer:d_v offset:0 atIndex:2];
-                [enc setBuffer:lw.k_cache offset:0 atIndex:3];
-                [enc setBuffer:lw.v_cache offset:0 atIndex:4];
-                [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (lw.uses_pinforge) {
+                    encode_pinforge_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
+                } else {
+                    MgQkRopeParams qkp{
+                        T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
+                        lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
+                    };
+                    [enc setComputePipelineState:p_qk];
+                    [enc setBuffer:d_q offset:0 atIndex:0];
+                    [enc setBuffer:d_k offset:0 atIndex:1];
+                    [enc setBuffer:d_v offset:0 atIndex:2];
+                    [enc setBuffer:lw.k_cache offset:0 atIndex:3];
+                    [enc setBuffer:lw.v_cache offset:0 atIndex:4];
+                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                encode_single_slot_kvqsa_and_attn(
-                    enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD, T > 1u && T <= kKvqsaMaxSparseT);
+                    encode_single_slot_kvqsa_and_attn(
+                        enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD, T > 1u && T <= kKvqsaMaxSparseT);
+                }
             });
             run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
@@ -1785,7 +1990,8 @@ struct MuseGlimmerModel::Impl {
                                   int layer_begin = 0, int layer_end = -1,
                                   bool run_embed = true, bool run_lm_head = true,
                                   uint32_t aux_row_offset = 0u,
-                                  const std::vector<uint16_t>* pp_tap_layers = nullptr) {
+                                  const std::vector<uint16_t>* pp_tap_layers = nullptr,
+                                  bool do_prof = false) {
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const uint32_t I = (uint32_t)cfg.intermediate_size;
         const uint32_t Hq = (uint32_t)cfg.num_attention_heads;
@@ -1797,6 +2003,163 @@ struct MuseGlimmerModel::Impl {
         const int eff_begin = std::max(0, layer_begin);
         const int eff_end = (layer_end < 0) ? (cfg.num_hidden_layers - 1)
                                             : std::min(layer_end, cfg.num_hidden_layers - 1);
+
+        uint32_t max_pos_hint = 0u;
+        if (kv_int2 && d_positions != nil) {
+            const auto* pos_ptr = static_cast<const int32_t*>(d_positions.contents);
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (pos_ptr[b] > 0 && (uint32_t)pos_ptr[b] > max_pos_hint) {
+                    max_pos_hint = (uint32_t)pos_ptr[b];
+                }
+            }
+        }
+
+        if (do_prof) {
+            auto run_timed = [&](double& acc, auto&& fn) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    fn(enc);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.GPUEndTime > cb.GPUStartTime) {
+                        acc += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                    }
+                }
+            };
+            if (run_embed) {
+                run_timed(prof.embed_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    MgEmbedParams ep{B, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
+                    [enc setComputePipelineState:p_embed];
+                    [enc setBuffer:d_tokens offset:0 atIndex:0];
+                    [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
+                    [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
+                    [enc setBuffer:d_hidden offset:0 atIndex:3];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+            }
+            if (eff_begin <= eff_end) {
+                run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    MgRmsNormParams rp0{B, D, cfg.rms_norm_eps, 1u, 1u};
+                    [enc setComputePipelineState:p_rms];
+                    [enc setBuffer:d_hidden offset:0 atIndex:0];
+                    [enc setBuffer:layers[(size_t)eff_begin].input_layernorm offset:0 atIndex:1];
+                    [enc setBuffer:d_norm offset:0 atIndex:2];
+                    [enc setBytes:&rp0 length:sizeof(rp0) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+            }
+            for (int l = eff_begin; l <= eff_end; ++l) {
+                const auto& lw = layers[(size_t)l];
+                run_timed(prof.qkvg_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_qkvg(enc, B, lw, Qdim, KVdim, D);
+                });
+                run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    if (lw.uses_pinforge) {
+                        encode_pinforge_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
+                    } else {
+                        MgQkRopeParams qkp{
+                            B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
+                            lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
+                        };
+                        [enc setComputePipelineState:p_qk_b];
+                        [enc setBuffer:d_q offset:0 atIndex:0];
+                        [enc setBuffer:d_k offset:0 atIndex:1];
+                        [enc setBuffer:d_v offset:0 atIndex:2];
+                        [enc setBuffer:lw.k_cache offset:0 atIndex:3];
+                        [enc setBuffer:lw.v_cache offset:0 atIndex:4];
+                        [enc setBuffer:d_slots offset:0 atIndex:5];
+                        [enc setBuffer:d_positions offset:0 atIndex:6];
+                        [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                        MgAttnParams attnp{
+                            B, 0u, Hq, Hkv, HD, lw.kv_cap,
+                            lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
+                            0u, lw.slot_stride
+                        };
+                        [enc setComputePipelineState:p_attn_b];
+                        [enc setBuffer:d_q offset:0 atIndex:0];
+                        [enc setBuffer:d_gate offset:0 atIndex:1];
+                        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+                        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+                        [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                        [enc setBuffer:d_slots offset:0 atIndex:5];
+                        [enc setBuffer:d_positions offset:0 atIndex:6];
+                        [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                });
+                run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_linear(enc, B, d_attn_out, lw.o_proj, d_sub_out);
+                });
+                run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    MgPostNormResParams pnp1{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
+                    [enc setComputePipelineState:p_post_pre];
+                    [enc setBuffer:d_sub_out offset:0 atIndex:0];
+                    [enc setBuffer:lw.post_attention_layernorm offset:0 atIndex:1];
+                    [enc setBuffer:d_hidden offset:0 atIndex:2];
+                    [enc setBuffer:lw.pre_feedforward_layernorm offset:0 atIndex:3];
+                    [enc setBuffer:d_norm offset:0 atIndex:4];
+                    [enc setBytes:&pnp1 length:sizeof(pnp1) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                });
+                run_timed(prof.mlp_gu_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_gate_up(enc, B, lw, I, D);
+                });
+                run_timed(prof.mlp_dn_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_linear(enc, B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+                });
+                run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    if (l < eff_end) {
+                        MgPostNormResParams pnp2{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
+                        [enc setComputePipelineState:p_post_pre];
+                        [enc setBuffer:d_sub_out offset:0 atIndex:0];
+                        [enc setBuffer:lw.post_feedforward_layernorm offset:0 atIndex:1];
+                        [enc setBuffer:d_hidden offset:0 atIndex:2];
+                        [enc setBuffer:layers[(size_t)(l + 1)].input_layernorm offset:0 atIndex:3];
+                        [enc setBuffer:d_norm offset:0 atIndex:4];
+                        [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    } else if (run_lm_head) {
+                        MgPostNormResParams pnp2{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 0u};
+                        [enc setComputePipelineState:p_post_pre];
+                        [enc setBuffer:d_sub_out offset:0 atIndex:0];
+                        [enc setBuffer:lw.post_feedforward_layernorm offset:0 atIndex:1];
+                        [enc setBuffer:d_hidden offset:0 atIndex:2];
+                        [enc setBuffer:final_norm offset:0 atIndex:3];
+                        [enc setBuffer:d_norm offset:0 atIndex:4];
+                        [enc setBytes:&pnp2 length:sizeof(pnp2) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    }
+                    if (df2_loaded && b_aux_taps != nil) {
+                        for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
+                            if (df2_target_layer_ids[ti] - 1 == l) {
+                                MgSwigluParams cp{B * D};
+                                uint32_t n4 = (B * D + 3u) / 4u;
+                                size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
+                                [enc setComputePipelineState:p_copy_bf16];
+                                [enc setBuffer:d_hidden offset:0 atIndex:0];
+                                [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
+                                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                        }
+                    }
+                });
+            }
+            if (run_lm_head) {
+                run_timed(prof.lm_head_ms, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_lm_head(enc, B, cfg);
+                    if (do_argmax) encode_argmax(enc, B, V);
+                });
+            }
+            ++prof.steps;
+            return;
+        }
 
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1827,72 +2190,76 @@ struct MuseGlimmerModel::Impl {
                 const auto& lw = layers[(size_t)l];
                 encode_qkvg(enc, B, lw, Qdim, KVdim, D);
 
-                MgQkRopeParams qkp{
-                    B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
-                    lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
-                };
-                [enc setComputePipelineState:p_qk_b];
-                [enc setBuffer:d_q offset:0 atIndex:0];
-                [enc setBuffer:d_k offset:0 atIndex:1];
-                [enc setBuffer:d_v offset:0 atIndex:2];
-                [enc setBuffer:lw.k_cache offset:0 atIndex:3];
-                [enc setBuffer:lw.v_cache offset:0 atIndex:4];
-                [enc setBuffer:d_slots offset:0 atIndex:5];
-                [enc setBuffer:d_positions offset:0 atIndex:6];
-                [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (lw.uses_pinforge) {
+                    encode_pinforge_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
+                } else {
+                    MgQkRopeParams qkp{
+                        B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
+                        lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
+                    };
+                    [enc setComputePipelineState:p_qk_b];
+                    [enc setBuffer:d_q offset:0 atIndex:0];
+                    [enc setBuffer:d_k offset:0 atIndex:1];
+                    [enc setBuffer:d_v offset:0 atIndex:2];
+                    [enc setBuffer:lw.k_cache offset:0 atIndex:3];
+                    [enc setBuffer:lw.v_cache offset:0 atIndex:4];
+                    [enc setBuffer:d_slots offset:0 atIndex:5];
+                    [enc setBuffer:d_positions offset:0 atIndex:6];
+                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
-                bool used_gqa_batch = false;
-                if (muse_glimmer_use_gqa_splitk_attn((int)B, (int)Hq, (int)Hkv, (int)HD) &&
-                    B <= attn_sk_max_rows && p_attn_d_sk_red != nil) {
-                    const uint32_t hpw = (Hq / Hkv) / 4u;
-                    if (hpw <= 4u && p_attn_gqa_b[hpw] != nil) {
-                        const uint32_t n_splits = (uint32_t)muse_glimmer_gqa_splitk_num_splits(
-                            (int)B, (int)Hkv, 0, (int)sw, true, true, (int)kAttnMaxSplits);
-                        MgAttnSplitKParams skp{B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride, n_splits};
-                        [enc setComputePipelineState:p_attn_gqa_b[hpw]];
+                    const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
+                    bool used_gqa_batch = false;
+                    if (muse_glimmer_use_gqa_splitk_attn((int)B, (int)Hq, (int)Hkv, (int)HD) &&
+                        B <= attn_sk_max_rows && p_attn_d_sk_red != nil) {
+                        const uint32_t hpw = (Hq / Hkv) / 4u;
+                        if (hpw <= 4u && p_attn_gqa_b[hpw] != nil) {
+                            const uint32_t n_splits = (uint32_t)muse_glimmer_gqa_splitk_num_splits(
+                                (int)B, (int)Hkv, 0, (int)sw, true, true, (int)kAttnMaxSplits);
+                            MgAttnSplitKParams skp{B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride, n_splits};
+                            [enc setComputePipelineState:p_attn_gqa_b[hpw]];
+                            [enc setBuffer:d_q offset:0 atIndex:0];
+                            [enc setBuffer:d_gate offset:0 atIndex:1];
+                            [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+                            [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+                            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                            [enc setBuffer:d_attn_sk_m offset:0 atIndex:5];
+                            [enc setBuffer:d_attn_sk_l offset:0 atIndex:6];
+                            [enc setBuffer:d_attn_sk_o offset:0 atIndex:7];
+                            [enc setBuffer:d_slots offset:0 atIndex:8];
+                            [enc setBuffer:d_positions offset:0 atIndex:9];
+                            [enc setBytes:&skp length:sizeof(skp) atIndex:10];
+                            [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, B)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            if (n_splits > 1u) {
+                                [enc setComputePipelineState:p_attn_d_sk_red];
+                                [enc setBuffer:d_gate offset:0 atIndex:0];
+                                [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
+                                [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
+                                [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
+                                [enc setBuffer:d_attn_out offset:0 atIndex:4];
+                                [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                                [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            }
+                            used_gqa_batch = true;
+                        }
+                    }
+                    if (!used_gqa_batch) {
+                        MgAttnParams attnp{
+                            B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride
+                        };
+                        [enc setComputePipelineState:p_attn_b];
                         [enc setBuffer:d_q offset:0 atIndex:0];
                         [enc setBuffer:d_gate offset:0 atIndex:1];
                         [enc setBuffer:lw.k_cache offset:0 atIndex:2];
                         [enc setBuffer:lw.v_cache offset:0 atIndex:3];
                         [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                        [enc setBuffer:d_attn_sk_m offset:0 atIndex:5];
-                        [enc setBuffer:d_attn_sk_l offset:0 atIndex:6];
-                        [enc setBuffer:d_attn_sk_o offset:0 atIndex:7];
-                        [enc setBuffer:d_slots offset:0 atIndex:8];
-                        [enc setBuffer:d_positions offset:0 atIndex:9];
-                        [enc setBytes:&skp length:sizeof(skp) atIndex:10];
-                        [enc dispatchThreadgroups:MTLSizeMake(Hkv, n_splits, B)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        if (n_splits > 1u) {
-                            [enc setComputePipelineState:p_attn_d_sk_red];
-                            [enc setBuffer:d_gate offset:0 atIndex:0];
-                            [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
-                            [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
-                            [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
-                            [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                            [enc setBytes:&skp length:sizeof(skp) atIndex:5];
-                            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1)
-                                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        }
-                        used_gqa_batch = true;
+                        [enc setBuffer:d_slots offset:0 atIndex:5];
+                        [enc setBuffer:d_positions offset:0 atIndex:6];
+                        [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
-                }
-                if (!used_gqa_batch) {
-                    MgAttnParams attnp{
-                        B, 0u, Hq, Hkv, HD, lw.kv_cap, sw, 0u, lw.slot_stride
-                    };
-                    [enc setComputePipelineState:p_attn_b];
-                    [enc setBuffer:d_q offset:0 atIndex:0];
-                    [enc setBuffer:d_gate offset:0 atIndex:1];
-                    [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                    [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                    [enc setBuffer:d_slots offset:0 atIndex:5];
-                    [enc setBuffer:d_positions offset:0 atIndex:6];
-                    [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
 
                 encode_linear(enc, B, d_attn_out, lw.o_proj, d_sub_out);
@@ -2076,8 +2443,33 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_kvqsa_score = impl_->make_pso_optional("mg_kvqsa_score_blocks");
     impl_->p_kvqsa_topk = impl_->make_pso_optional("mg_kvqsa_topk_blocks");
     impl_->p_attn_sparse_sk = impl_->make_pso_optional("mg_attn_gated_sparse_decode_splitk");
+    impl_->p_lm_mpp16 = impl_->make_pso_optional("mg_nvfp4_lm_head_mpp16");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
     impl_->p_argmax = impl_->make_pso("mg_argmax_f32");
+    if (kv_int2 && cfg.head_dim != 128) {
+        fprintf(stderr, "[warpgrid] Note: --kv-int2 requires head_dim=128 (got %d); using BF16 KV\n", cfg.head_dim);
+        kv_int2 = false;
+    }
+    if (kv_int2 && (cfg.num_key_value_heads <= 0 ||
+                    (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+                    ((cfg.num_attention_heads / cfg.num_key_value_heads) % 4) != 0)) {
+        fprintf(stderr, "[warpgrid] Note: --kv-int2 requires GQA ratio divisible by 4; using BF16 KV\n");
+        kv_int2 = false;
+    }
+    if (kv_int2 && kvqsa_cfg.enabled()) {
+        fprintf(stderr, "[warpgrid] Note: --kv-int2 cannot be combined with --kvqsa; using BF16 KV\n");
+        kv_int2 = false;
+    }
+    impl_->kv_int2 = kv_int2;
+    if (impl_->kv_int2) {
+        impl_->p_pf_mu = impl_->make_pso("mg_pinforge_compute_mu_k");
+        impl_->p_pf_enc = impl_->make_pso("mg_pinforge_qk_norm_encode_kv");
+        impl_->p_pf_enc_b = impl_->make_pso("mg_pinforge_qk_norm_encode_kv_batch");
+        impl_->p_pf_sk = impl_->make_pso("mg_pinforge_attn_gated_splitk");
+        impl_->p_pf_sk_red = impl_->make_pso("mg_pinforge_attn_gated_splitk_reduce");
+        impl_->p_pf_bsk = impl_->make_pso("mg_pinforge_attn_gated_batch_splitk");
+        impl_->p_pf_bsk_red = impl_->make_pso("mg_pinforge_attn_gated_batch_splitk_reduce");
+    }
     impl_->p_vis_pos = impl_->make_pso_optional("mg_vis_add_pos_interp_bf16");
     impl_->p_vis_ln = impl_->make_pso_optional("mg_vis_layernorm_bf16");
     impl_->p_vis_gather = impl_->make_pso_optional("mg_vis_gather_rows_bf16");
@@ -2112,11 +2504,18 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                                  2ull * (uint64_t)KVdim * (uint64_t)D +
                                  3ull * (uint64_t)I * (uint64_t)D;
         const uint64_t w_bytes = (w_elems * 9ull) / 16ull;
-        const uint64_t avg_kv_cap = (uint64_t)(
-            (uint64_t)cfg.num_sliding_layers() * (uint64_t)sliding_kv_cap +
-            (uint64_t)cfg.num_full_layers() * (uint64_t)max_seq_len) /
-            (uint64_t)std::max(1, cfg.num_hidden_layers);
-        const uint64_t kv_per_layer = 4ull * (uint64_t)max_slots * avg_kv_cap * (uint64_t)KVdim;
+        uint64_t total_kv_est = 0ull;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_sliding(l)) {
+                total_kv_est += 4ull * (uint64_t)max_slots * (uint64_t)sliding_kv_cap * (uint64_t)KVdim;
+            } else if (impl_->kv_int2 && cfg.is_nope(l) && cfg.head_dim == 128) {
+                total_kv_est += (uint64_t)max_slots * (uint64_t)max_seq_len *
+                                (uint64_t)cfg.num_key_value_heads * (uint64_t)kPinForgeBytesPerTokHeadKv;
+            } else {
+                total_kv_est += 4ull * (uint64_t)max_slots * (uint64_t)max_seq_len * (uint64_t)KVdim;
+            }
+        }
+        const uint64_t kv_per_layer = total_kv_est / (uint64_t)std::max(1, cfg.num_hidden_layers);
         pp_bytes_per_layer_ = std::max<uint64_t>(1ull, w_bytes + kv_per_layer);
     }
 
@@ -2566,10 +2965,10 @@ size_t MuseGlimmerModel::kv_bytes_allocated() const {
 }
 
 void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
-    p.kv_format = impl_->kvqsa_loaded ? "BF16+KVQSA" : "BF16";
-    p.kv_compression_ratio = 1.0;
-    p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
-                           (double)cfg.head_dim * 2.0 * 2.0;
+    p.kv_format = impl_->kv_int2 ? "PinForge-INT2" : (impl_->kvqsa_loaded ? "BF16+KVQSA" : "BF16");
+    p.kv_compression_ratio = impl_->kv_int2 ? (512.0 / 68.0) : 1.0;
+    const double bytes_per_head_kv = impl_->kv_int2 ? (double)kPinForgeBytesPerTokHeadKv : ((double)cfg.head_dim * 2.0 * 2.0);
+    p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads * bytes_per_head_kv;
     p.kv_total_mib = (double)impl_->kv_bytes_total / (1024.0 * 1024.0);
     p.weight_format = "NVFP4";
     p.model_load_s = impl_->model_load_s;
@@ -2593,6 +2992,18 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         for (const auto& lw : impl_->layers) {
+            if (lw.uses_pinforge) {
+                if (lw.k_cache_i2 == nil) continue;
+                const size_t pbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgePackedBytesPerTokHead;
+                const size_t sbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgeScaleBytesPerTokHead;
+                const size_t mbytes = (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * sizeof(uint16_t);
+                [bl fillBuffer:lw.k_cache_i2 range:NSMakeRange((size_t)slot_id * pbytes, pbytes) value:0];
+                [bl fillBuffer:lw.v_cache_i2 range:NSMakeRange((size_t)slot_id * pbytes, pbytes) value:0];
+                [bl fillBuffer:lw.k_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.v_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.mu_k range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0];
+                continue;
+            }
             if (lw.k_cache == nil || lw.v_cache == nil) continue;
             const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
             const size_t off = (size_t)slot_id * slot_bytes;
@@ -2666,6 +3077,24 @@ bool MuseGlimmerModel::load_pp_layer_range(
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if (l >= load_start && l <= load_end) continue;
         auto& lw = impl_->layers[(size_t)l];
+        if (lw.uses_pinforge && lw.k_cache_i2 != nil) {
+            const size_t total_tok_heads = (size_t)max_slots * (size_t)lw.pf_slot_tok_stride;
+            const size_t pf_bytes = total_tok_heads * (size_t)kPinForgeBytesPerTokHeadKv +
+                                    (size_t)max_slots * (size_t)cfg.num_key_value_heads *
+                                    (size_t)cfg.head_dim * sizeof(uint16_t);
+            if (impl_->kv_bytes_total >= pf_bytes) {
+                impl_->kv_bytes_total -= pf_bytes;
+            } else {
+                impl_->kv_bytes_total = 0;
+            }
+            lw.uses_pinforge = false;
+            lw.pf_slot_tok_stride = 0;
+            lw.k_cache_i2 = nil;
+            lw.v_cache_i2 = nil;
+            lw.k_scale_i2 = nil;
+            lw.v_scale_i2 = nil;
+            lw.mu_k = nil;
+        }
         if (lw.k_cache != nil || lw.v_cache != nil) {
             const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
             if (impl_->kv_bytes_total >= kv_bytes * 2u) {
@@ -2714,10 +3143,25 @@ bool MuseGlimmerModel::load_pp_layer_range(
         lw.mlp_up_proj = impl_->load_nvfp4(st, lp + ".mlp.up_proj", I, D);
         lw.mlp_down_proj = impl_->load_nvfp4(st, lp + ".mlp.down_proj", D, I);
 
-        const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
-        lw.k_cache = impl_->alloc_private(kv_bytes);
-        lw.v_cache = impl_->alloc_private(kv_bytes);
-        impl_->kv_bytes_total += kv_bytes * 2u;
+        if (impl_->kv_int2 && !lw.is_sliding && cfg.is_nope(l) && cfg.head_dim == 128) {
+            lw.uses_pinforge = true;
+            lw.pf_slot_tok_stride = (uint64_t)lw.kv_cap * (uint64_t)cfg.num_key_value_heads;
+            const size_t total_tok_heads = (size_t)max_slots * (size_t)lw.pf_slot_tok_stride;
+            const size_t packed_bytes = total_tok_heads * (size_t)kPinForgePackedBytesPerTokHead;
+            const size_t scale_bytes = total_tok_heads * (size_t)kPinForgeScaleBytesPerTokHead;
+            const size_t mu_bytes = (size_t)max_slots * (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * sizeof(uint16_t);
+            lw.k_cache_i2 = impl_->alloc_private(packed_bytes);
+            lw.v_cache_i2 = impl_->alloc_private(packed_bytes);
+            lw.k_scale_i2 = impl_->alloc_private(scale_bytes);
+            lw.v_scale_i2 = impl_->alloc_private(scale_bytes);
+            lw.mu_k = impl_->alloc_private(mu_bytes);
+            impl_->kv_bytes_total += 2u * packed_bytes + 2u * scale_bytes + mu_bytes;
+        } else {
+            const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
+            lw.k_cache = impl_->alloc_private(kv_bytes);
+            lw.v_cache = impl_->alloc_private(kv_bytes);
+            impl_->kv_bytes_total += kv_bytes * 2u;
+        }
     }
     mem_used = (uint64_t)[impl_->dev currentAllocatedSize];
     mem_total = (uint64_t)[impl_->dev recommendedMaxWorkingSetSize];
@@ -2731,6 +3175,18 @@ void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         for (const auto& lw : impl_->layers) {
+            if (lw.uses_pinforge) {
+                if (lw.k_cache_i2 == nil) continue;
+                const size_t pbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgePackedBytesPerTokHead;
+                const size_t sbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgeScaleBytesPerTokHead;
+                const size_t mbytes = (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * sizeof(uint16_t);
+                [bl fillBuffer:lw.k_cache_i2 range:NSMakeRange((size_t)slot_id * pbytes, pbytes) value:0];
+                [bl fillBuffer:lw.v_cache_i2 range:NSMakeRange((size_t)slot_id * pbytes, pbytes) value:0];
+                [bl fillBuffer:lw.k_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.v_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.mu_k range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0];
+                continue;
+            }
             if (lw.k_cache == nil || lw.v_cache == nil) continue;
             const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
             const size_t off = (size_t)slot_id * slot_bytes;
@@ -3646,7 +4102,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
-    impl_->run_forward_batch_decode(cfg, (uint32_t)B, true);
+    impl_->run_forward_batch_decode(cfg, (uint32_t)B, true, 0, -1, true, true, 0u, nullptr, profile_stages);
     std::memcpy(h_out_tokens, impl_->d_out_ids.contents, (size_t)B * sizeof(int32_t));
 }
 
@@ -3837,7 +4293,7 @@ void MuseGlimmerModel::forward_batch_decode_logits(
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
-    impl_->run_forward_batch_decode(cfg, (uint32_t)B, false);
+    impl_->run_forward_batch_decode(cfg, (uint32_t)B, false, 0, -1, true, true, 0u, nullptr, profile_stages);
     h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
     std::memcpy(h_logits_flat.data(), impl_->d_logits_f32.contents, h_logits_flat.size() * sizeof(float));
 }
@@ -4592,6 +5048,29 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
             throw std::runtime_error("PP downstream batched speculative greedy verify handoff failed");
         }
     }
+    if (B > 1 && total <= max_batch_rows_) {
+        std::vector<int32_t> pack_slots((size_t)total);
+        std::vector<int32_t> pack_pos((size_t)total);
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (spec_ngram && sid >= 0 && sid < max_slots) {
+                impl_->slot_ngram_pre_verify_len[(size_t)sid] = impl_->slot_ngram_hist[(size_t)sid].size();
+                auto& h = impl_->slot_ngram_hist[(size_t)sid];
+                h.insert(h.end(), seq_toks, seq_toks + L);
+            }
+            for (int j = 0; j < L; ++j) {
+                pack_slots[(size_t)(b * L + j)] = sid;
+                pack_pos[(size_t)(b * L + j)] = h_positions[b] + j;
+            }
+        }
+        std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)total * sizeof(int32_t));
+        std::memcpy(impl_->d_slots.contents, pack_slots.data(), (size_t)total * sizeof(int32_t));
+        std::memcpy(impl_->d_positions.contents, pack_pos.data(), (size_t)total * sizeof(int32_t));
+        impl_->run_forward_batch_decode(cfg, (uint32_t)total, true, 0, -1, true, true, 0u, nullptr, profile_stages);
+        std::memcpy(h_out_tokens, impl_->d_out_ids.contents, (size_t)total * sizeof(int32_t));
+        return;
+    }
     for (int b = 0; b < B; ++b) {
         const int sid = h_slots[b];
         const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
@@ -4975,19 +5454,47 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
         }
     }
     (void)draft_dists;
+    const bool packed_verify = (B > 1 && total <= max_batch_rows_);
+    if (packed_verify) {
+        std::vector<int32_t> pack_slots((size_t)total);
+        std::vector<int32_t> pack_pos((size_t)total);
+        for (int b = 0; b < B; ++b) {
+            const int sid = h_slots[b];
+            const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
+            if (spec_ngram && sid >= 0 && sid < max_slots) {
+                impl_->slot_ngram_pre_verify_len[(size_t)sid] = impl_->slot_ngram_hist[(size_t)sid].size();
+                auto& h = impl_->slot_ngram_hist[(size_t)sid];
+                h.insert(h.end(), seq_toks, seq_toks + L);
+            }
+            for (int j = 0; j < L; ++j) {
+                pack_slots[(size_t)(b * L + j)] = sid;
+                pack_pos[(size_t)(b * L + j)] = h_positions[b] + j;
+            }
+        }
+        std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)total * sizeof(int32_t));
+        std::memcpy(impl_->d_slots.contents, pack_slots.data(), (size_t)total * sizeof(int32_t));
+        std::memcpy(impl_->d_positions.contents, pack_pos.data(), (size_t)total * sizeof(int32_t));
+        impl_->run_forward_batch_decode(cfg, (uint32_t)total, false, 0, -1, true, true, 0u, nullptr, profile_stages);
+    }
     for (int b = 0; b < B; ++b) {
         const int sid = h_slots[b];
         const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
         SpecVerifyResult res{};
-        if (spec_ngram && sid >= 0 && sid < max_slots) {
-            impl_->slot_ngram_pre_verify_len[(size_t)sid] = impl_->slot_ngram_hist[(size_t)sid].size();
-            auto& h = impl_->slot_ngram_hist[(size_t)sid];
-            h.insert(h.end(), seq_toks, seq_toks + L);
+        const float* logits_ptr = nullptr;
+        if (packed_verify) {
+            logits_ptr = reinterpret_cast<const float*>(impl_->d_logits_f32.contents) +
+                         (size_t)(b * L) * (size_t)cfg.vocab_size;
+        } else {
+            if (spec_ngram && sid >= 0 && sid < max_slots) {
+                impl_->slot_ngram_pre_verify_len[(size_t)sid] = impl_->slot_ngram_hist[(size_t)sid].size();
+                auto& h = impl_->slot_ngram_hist[(size_t)sid];
+                h.insert(h.end(), seq_toks, seq_toks + L);
+            }
+            std::memcpy(impl_->d_tokens.contents, seq_toks, (size_t)L * sizeof(int32_t));
+            impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)h_positions[b], (uint32_t)sid,
+                                           true, false, profile_stages, (uint32_t)(b * L));
+            logits_ptr = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
         }
-        std::memcpy(impl_->d_tokens.contents, seq_toks, (size_t)L * sizeof(int32_t));
-        impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)h_positions[b], (uint32_t)sid,
-                                       true, false, profile_stages, (uint32_t)(b * L));
-        const float* logits_ptr = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
         ThinkingBudgetTracker local_think = (think_trackers && think_trackers[b]) ? *think_trackers[b] : ThinkingBudgetTracker{};
         const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);
         const DryRepetitionTracker* dry_t = dry_trackers ? dry_trackers[b] : nullptr;

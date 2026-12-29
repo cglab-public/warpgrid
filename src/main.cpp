@@ -4343,6 +4343,13 @@ int main(int argc, char** argv) {
             mgmodel.tp_rank = tp_rank;
             mgmodel.tp_master = tp_master;
             mgmodel.disable_vision = disable_vision;
+#if defined(WARPGRID_METAL)
+            mgmodel.kv_int2 = kv_int2;
+#else
+            if (kv_int2) {
+                fprintf(stderr, "[warpgrid] Note: --kv-int2 for MuseGlimmer is currently Metal-only; using BF16 KV\n");
+            }
+#endif
             mgmodel.kvqsa_cfg.dir = kvqsa_dir;
             mgmodel.kvqsa_cfg.top_k = kvqsa_topk;
             mgmodel.kvqsa_cfg.pin_recent = kvqsa_pin_recent;
