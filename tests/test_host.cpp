@@ -19020,6 +19020,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
 #include "test_openai_sampling_parity.inc"
+#include "test_detokenize_props_completions.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48121,6 +48122,24 @@ int main(int argc, char** argv) {
     run_test("nemochonk_vision_config_parsing", test_nemochonk_vision_config_parsing);
     run_test("nemochonk_pixtral_vision_preprocess", test_nemochonk_pixtral_vision_preprocess);
     run_test("nemochonk_mistral5_image_token_rendering", test_nemochonk_mistral5_image_token_rendering);
+    run_test("detokenize_basic", detok_props_cmpl_tests::test_detokenize_basic);
+    run_test("detokenize_v1_path", detok_props_cmpl_tests::test_detokenize_v1_path);
+    run_test("detokenize_missing_tokens", detok_props_cmpl_tests::test_detokenize_missing_tokens);
+    run_test("detokenize_non_array_tokens", detok_props_cmpl_tests::test_detokenize_non_array_tokens);
+    run_test("detokenize_negative_token", detok_props_cmpl_tests::test_detokenize_negative_token);
+    run_test("detokenize_non_integer_token", detok_props_cmpl_tests::test_detokenize_non_integer_token);
+    run_test("detokenize_empty_tokens", detok_props_cmpl_tests::test_detokenize_empty_tokens);
+    run_test("props_basic", detok_props_cmpl_tests::test_props_basic);
+    run_test("completion_echo_nonstream", detok_props_cmpl_tests::test_completion_echo_nonstream);
+    run_test("completion_suffix_nonstream", detok_props_cmpl_tests::test_completion_suffix_nonstream);
+    run_test("completion_echo_stream", detok_props_cmpl_tests::test_completion_echo_stream);
+    run_test("completion_stream_include_usage", detok_props_cmpl_tests::test_completion_stream_include_usage);
+    run_test("deepseek_detokenize", detok_props_cmpl_tests::test_deepseek_detokenize);
+    run_test("deepseek_props", detok_props_cmpl_tests::test_deepseek_props);
+    run_test("deepseek_completion_basic", detok_props_cmpl_tests::test_deepseek_completion_basic);
+    run_test("deepseek_completion_stream", detok_props_cmpl_tests::test_deepseek_completion_stream);
+    run_test("deepseek_completion_echo_suffix", detok_props_cmpl_tests::test_deepseek_completion_echo_suffix);
+    run_test("deepseek_completion_stream_usage", detok_props_cmpl_tests::test_deepseek_completion_stream_usage);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
