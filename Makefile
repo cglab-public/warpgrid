@@ -227,6 +227,9 @@ tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/dflash2/rocm/kernels.o 
 tests/test_rocm_quant_skeleton: tests/test_rocm_quant_skeleton.hip src/rocm/kernels_fitq.o src/rocm/kernels_fitq.hpp src/rocm/kernels_exl3.hpp src/rocm/quant_skeleton.hpp src/exl3_math.hpp src/fitq_format.hpp src/models/qwen4/fitq_weights.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_quant_skeleton.hip -x none src/rocm/kernels_fitq.o -o tests/test_rocm_quant_skeleton $(LDFLAGS)
 
+tests/test_dory2_rocm: tests/test_dory2_rocm.hip src/models/dory2/rocm/kernels.o src/models/dory2/rocm/kernels.hpp src/models/dory2/reference.hpp
+	$(HIPCC) $(HIPFLAGS) -x hip tests/test_dory2_rocm.hip -x none src/models/dory2/rocm/kernels.o -o tests/test_dory2_rocm $(LDFLAGS)
+
 tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision: %: %.hip tests/test_hy4_flash_rocm_common.hpp src/models/hy4_flash/rocm/kernels.o src/models/hy4_flash/rocm/attn_run.o src/models/hy4_flash/rocm/fitq2.o src/rocm/kernels_fitq.o src/models/hy4_flash/rocm/kernels.hpp src/models/hy4_flash/rocm/load_checks.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/dfly_config.hpp src/models/hy4_flash/dfly_reference.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/vision.hpp src/models/muse_glimmer/vision.hpp tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp src/fitq2_format.hpp src/models/qwen4/fitq_weights.hpp
 	$(HIPCC) $(HIPFLAGS) -Itests -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
@@ -242,16 +245,17 @@ tests/bench_hy4_flash_rocm: tests/bench_hy4_flash_rocm.hip src/models/hy4_flash/
 tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode: %: %.hip $(filter-out src/main_rocm.o,$(ROCM_OBJS)) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip $< -x none $(filter %.o,$^) -o $@ $(LDFLAGS)
 
-test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision
+test: tests/test_host tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_dory2_rocm tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision
 	./tests/test_host
 	./tests/test_rocm_kernels
 	./tests/test_rocm_quant_skeleton
+	./tests/test_dory2_rocm
 	./tests/test_hy4_flash_rocm
 	./tests/test_hy4_flash_rocm_kv
 	./tests/test_hy4_flash_rocm_vision
 
 clean:
-	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode tests/bench_hy4_flash_rocm
+	rm -f $(TARGET) $(ROCM_OBJS) tests/test_host tests/test_host_asan tests/test_host_cov tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_rocm_kernels tests/test_rocm_quant_skeleton tests/test_dory2_rocm tests/test_hy4_flash_rocm tests/test_hy4_flash_rocm_kv tests/test_hy4_flash_rocm_vision tests/test_qwen4_rocm_prefill tests/test_qwen4_rocm_decode tests/bench_hy4_flash_rocm
 else
 UNAME_M := $(shell uname -m)
 NVCC ?= /usr/local/cuda/bin/nvcc

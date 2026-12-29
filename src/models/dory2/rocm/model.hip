@@ -9,8 +9,11 @@
 #include <cstring>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ink {
@@ -23,17 +26,28 @@ inline void hip_check(hipError_t err, const char* what) {
     }
 }
 
+inline void hipblas_check(hipblasStatus_t st, const char* what) {
+    if (st != HIPBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string(what) + ": hipblas error " + std::to_string(static_cast<int>(st)));
+    }
+}
+
 struct HipArena {
     std::vector<void*> ptrs;
     ~HipArena() {
         for (void* p : ptrs) (void)hipFree(p);
     }
-    void* alloc(size_t bytes) {
+    void* alloc_uninit(size_t bytes) {
         size_t sz = std::max<size_t>(bytes, 16);
         void* p = nullptr;
         hip_check(hipMalloc(&p, sz), "hipMalloc");
-        hip_check(hipMemset(p, 0, sz), "hipMemset");
         ptrs.push_back(p);
+        return p;
+    }
+    void* alloc(size_t bytes) {
+        size_t sz = std::max<size_t>(bytes, 16);
+        void* p = alloc_uninit(sz);
+        hip_check(hipMemset(p, 0, sz), "hipMemset");
         return p;
     }
     void* upload(const void* data, size_t bytes) {
@@ -85,8 +99,7 @@ struct HipLayer {
 
 struct HipSlotCache {
     int num_loops = 4;
-    std::vector<hip_bfloat16*> k_cache;
-    std::vector<hip_bfloat16*> v_cache;
+    int32_t* block_table = nullptr;
     std::vector<hip_bfloat16*> conv_state;
     std::vector<float*> ssm_state;
 };
@@ -221,8 +234,11 @@ hip_bfloat16* upload_bf16_vec(HipArena& arena, const std::vector<float>& v, floa
 }
 
 struct Dory2Model::Impl {
+    static constexpr int kMaxSelfSpecDraft = 7;
+
     HipArena arena;
     hipStream_t stream = nullptr;
+    hipblasHandle_t hipblas = nullptr;
 
     hip_bfloat16* embed_w = nullptr;
     hip_bfloat16* norm_f_w = nullptr;
@@ -237,6 +253,13 @@ struct Dory2Model::Impl {
     std::vector<hip_bfloat16*> seam_exit_gate;
 
     std::vector<HipLayer> layers;
+    bool kv_fp8 = false;
+    std::vector<hip_bfloat16*> k_pool;
+    std::vector<hip_bfloat16*> v_pool;
+    std::vector<uint8_t*> k_pool_fp8;
+    std::vector<uint8_t*> v_pool_fp8;
+    std::vector<float*> k_scale_pool;
+    std::vector<float*> v_scale_pool;
     std::vector<HipSlotCache> slots;
     std::vector<HipSnapshot> snapshots;
     size_t conv_state_bytes = 0;
@@ -246,8 +269,21 @@ struct Dory2Model::Impl {
     double vram_total_mib = 0.0;
     bool unified_memory = false;
 
+    std::vector<hip_bfloat16*> draft_backup_conv;
+    std::vector<float*> draft_backup_ssm;
+    std::vector<hip_bfloat16*> verify_conv_ckpt;
+    std::vector<float*> verify_ssm_ckpt;
+    float* verify_logits_buf = nullptr;
+    int32_t* verify_out_ids_buf = nullptr;
+    int last_verify_T = 0;
+    int last_verify_K = 0;
+
     int32_t* ids_buf = nullptr;
+    int32_t* d_pos_buf = nullptr;
     int32_t* out_id_buf = nullptr;
+    hip_bfloat16* dequant_w_buf = nullptr;
+    hip_bfloat16* gemm_tmp_buf = nullptr;
+    size_t dequant_w_elems = 0;
     hip_bfloat16* h_buf = nullptr;
     hip_bfloat16* input_h_buf = nullptr;
     hip_bfloat16* state_buf = nullptr;
@@ -259,11 +295,12 @@ struct Dory2Model::Impl {
     hip_bfloat16* attn_q_buf = nullptr;
     hip_bfloat16* attn_k_buf = nullptr;
     hip_bfloat16* attn_v_buf = nullptr;
+    static constexpr int kMaxAttnSplits = 64;
+    static constexpr int kMaxSplitKT = 16;
     hip_bfloat16* attn_o_buf = nullptr;
+    float* attn_split_o_buf = nullptr;
+    float* attn_split_ml_buf = nullptr;
     hip_bfloat16* gdp_z_buf = nullptr;
-    hip_bfloat16* gdp_v_buf = nullptr;
-    hip_bfloat16* gdp_k_buf = nullptr;
-    hip_bfloat16* gdp_q_buf = nullptr;
     hip_bfloat16* gdp_b_buf = nullptr;
     hip_bfloat16* gdp_a_buf = nullptr;
     hip_bfloat16* gdp_mixed_buf = nullptr;
@@ -272,104 +309,169 @@ struct Dory2Model::Impl {
     hip_bfloat16* gdp_norm_buf = nullptr;
     float* logits_buf = nullptr;
 
+    std::map<std::tuple<int, int, int>, hipGraphExec_t> t1_graphs;
+    std::map<std::tuple<int, int, int, int>, hipGraphExec_t> verify_graphs;
+
     ~Impl() {
+        for (auto& kv : t1_graphs) {
+            if (kv.second) (void)hipGraphExecDestroy(kv.second);
+        }
+        for (auto& kv : verify_graphs) {
+            if (kv.second) (void)hipGraphExecDestroy(kv.second);
+        }
+        if (hipblas) (void)hipblasDestroy(hipblas);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
     void run_linear(const hip_bfloat16* x, const HipLinear& w, hip_bfloat16* y_bf, float* y_f32,
-                    int T, bool apply_relu2 = false, bool out_fp32 = false) {
+                    int T, bool apply_relu2 = false, bool out_fp32 = false,
+                    int out_stride = 0, int out_col_off = 0,
+                    const hip_bfloat16* gate = nullptr, bool add_residual = false) {
+        const size_t w_elems = static_cast<size_t>(w.rows) * w.cols;
+        const bool can_hipblas = (T >= 16) && !out_fp32 && hipblas != nullptr &&
+                                 (w.fmt == Dory2WeightFormat::Bf16 || w_elems <= dequant_w_elems);
+        if (can_hipblas) {
+            const hip_bfloat16* w_bf = nullptr;
+            if (w.fmt == Dory2WeightFormat::Bf16) {
+                w_bf = static_cast<const hip_bfloat16*>(w.weight);
+            } else if (w.fmt == Dory2WeightFormat::MxFp8) {
+                dory2_rocm::dequant_mxfp8_to_bf16(static_cast<const uint8_t*>(w.weight), w.scale,
+                                                  dequant_w_buf, w.rows, w.cols, stream);
+                w_bf = dequant_w_buf;
+            } else {
+                dory2_rocm::dequant_nvfp4_to_bf16(static_cast<const uint8_t*>(w.weight), w.scale, w.scale2,
+                                                  dequant_w_buf, w.rows, w.cols, stream);
+                w_bf = dequant_w_buf;
+            }
+            const bool need_epilogue = (w.bias != nullptr) || apply_relu2 || (gate != nullptr) ||
+                                       add_residual || (out_stride > 0 && out_stride != w.rows) || (out_col_off != 0);
+            hip_bfloat16* gemm_out = need_epilogue ? gemm_tmp_buf : y_bf;
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            hipblas_check(hipblasGemmEx(
+                hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                w.rows, T, w.cols,
+                &alpha,
+                w_bf, HIP_R_16BF, w.cols,
+                x, HIP_R_16BF, w.cols,
+                &beta,
+                gemm_out, HIP_R_16BF, w.rows,
+                HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT), "hipblasGemmEx");
+            if (need_epilogue) {
+                dory2_rocm::linear_epilogue_bf16(gemm_tmp_buf, w.bias, gate, y_bf, y_f32,
+                                                 T, w.rows, out_stride, out_col_off,
+                                                 apply_relu2, out_fp32, add_residual, stream);
+            }
+            return;
+        }
         if (w.fmt == Dory2WeightFormat::Bf16) {
-            dory2_rocm::bf16_linear(x, static_cast<const hip_bfloat16*>(w.weight), w.bias, y_bf, y_f32,
-                                    T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_rocm::bf16_linear(x, static_cast<const hip_bfloat16*>(w.weight), w.bias, gate, y_bf, y_f32,
+                                    T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         } else if (w.fmt == Dory2WeightFormat::MxFp8) {
-            dory2_rocm::mxfp8_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.bias, y_bf, y_f32,
-                                     T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_rocm::mxfp8_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.bias, gate, y_bf, y_f32,
+                                     T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         } else {
-            dory2_rocm::nvfp4_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.scale2, w.bias, y_bf, y_f32,
-                                     T, w.rows, w.cols, apply_relu2, out_fp32, stream);
+            dory2_rocm::nvfp4_linear(x, static_cast<const uint8_t*>(w.weight), w.scale, w.scale2, w.bias, gate, y_bf, y_f32,
+                                     T, w.rows, w.cols, out_stride, out_col_off, apply_relu2, out_fp32, add_residual, stream);
         }
     }
 
     void run_layer(const Dory2Config& cfg, int layer_idx, int loop_idx, int cond_row,
-                   hip_bfloat16* x_buf, int T, int start_pos, int slot_id) {
+                   hip_bfloat16* x_buf, int T, int start_pos, const int32_t* d_pos,
+                   int slot_id, bool save_ckpt) {
         const HipLayer& ly = layers[static_cast<size_t>(layer_idx)];
         const int H = cfg.hidden_size;
         if (ly.has_cond && cond_row >= 0) {
             dory2_rocm::rmsnorm_film_bf16(x_buf, ly.norm_w, ly.cond_scale[static_cast<size_t>(cond_row)],
                                           ly.cond_shift[static_cast<size_t>(cond_row)], norm_buf, T, H, cfg.rms_norm_eps, stream);
             if (cfg.loop_adapter_rank > 0) {
-                run_linear(norm_buf, ly.adapter_down, adapter_buf, nullptr, T);
-                dory2_rocm::mul_vec_bf16(adapter_buf, ly.cond_adapter_gate[static_cast<size_t>(cond_row)], T, cfg.loop_adapter_rank, stream);
-                run_linear(adapter_buf, ly.adapter_up, branch_buf, nullptr, T);
-                dory2_rocm::add_bf16(norm_buf, branch_buf, norm_buf, T, H, stream);
+                run_linear(norm_buf, ly.adapter_down, adapter_buf, nullptr, T, false, false,
+                           0, 0, ly.cond_adapter_gate[static_cast<size_t>(cond_row)], false);
+                run_linear(adapter_buf, ly.adapter_up, norm_buf, nullptr, T, false, false,
+                           0, 0, nullptr, true);
             }
         } else {
             dory2_rocm::rmsnorm_bf16(x_buf, ly.norm_w, norm_buf, T, H, cfg.rms_norm_eps, stream);
         }
 
+        const hip_bfloat16* res_gate = (ly.has_cond && cond_row >= 0) ? ly.cond_gate[static_cast<size_t>(cond_row)] : nullptr;
+
         if (ly.kind == Dory2LayerType::Mlp) {
             run_linear(norm_buf, ly.up_proj, mlp_up_buf, nullptr, T, true, false);
-            run_linear(mlp_up_buf, ly.down_proj, branch_buf, nullptr, T);
+            run_linear(mlp_up_buf, ly.down_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else if (ly.kind == Dory2LayerType::FullAttention) {
             run_linear(norm_buf, ly.q_proj, attn_q_buf, nullptr, T);
             run_linear(norm_buf, ly.k_proj, attn_k_buf, nullptr, T);
             run_linear(norm_buf, ly.v_proj, attn_v_buf, nullptr, T);
             const int cidx = cfg.attn_cache_index(layer_idx, loop_idx);
-            hip_bfloat16* kc = slots[static_cast<size_t>(slot_id)].k_cache[static_cast<size_t>(cidx)];
-            hip_bfloat16* vc = slots[static_cast<size_t>(slot_id)].v_cache[static_cast<size_t>(cidx)];
-            dory2_rocm::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, T, cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
-            dory2_rocm::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, T, cfg.num_attention_heads, cfg.num_key_value_heads,
-                                 cfg.head_dim, start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
-            run_linear(attn_o_buf, ly.o_proj, branch_buf, nullptr, T);
+            const int32_t* bt = slots[static_cast<size_t>(slot_id)].block_table;
+            if (kv_fp8) {
+                uint8_t* kc = k_pool_fp8[static_cast<size_t>(cidx)];
+                uint8_t* vc = v_pool_fp8[static_cast<size_t>(cidx)];
+                float* ks = k_scale_pool[static_cast<size_t>(cidx)];
+                float* vs = v_scale_pool[static_cast<size_t>(cidx)];
+                dory2_rocm::kv_cache_write_fp8(attn_k_buf, attn_v_buf, kc, vc, ks, vs, bt, d_pos, T,
+                                               cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
+                dory2_rocm::gqa_attn_fp8(attn_q_buf, kc, vc, ks, vs, attn_o_buf, bt, d_pos,
+                                         attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
+                                         T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                         start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            } else {
+                hip_bfloat16* kc = k_pool[static_cast<size_t>(cidx)];
+                hip_bfloat16* vc = v_pool[static_cast<size_t>(cidx)];
+                dory2_rocm::kv_cache_write(attn_k_buf, attn_v_buf, kc, vc, bt, d_pos, T,
+                                           cfg.num_key_value_heads, cfg.head_dim, start_pos, stream);
+                dory2_rocm::gqa_attn(attn_q_buf, kc, vc, attn_o_buf, bt, d_pos,
+                                     attn_split_o_buf, attn_split_ml_buf, Impl::kMaxAttnSplits,
+                                     T, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
+                                     start_pos, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), stream);
+            }
+            run_linear(attn_o_buf, ly.o_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         } else {
+            const int m = cfg.linear_num_householder;
+            const int v_dim = m * cfg.value_dim();
+            const int k_dim = m * cfg.key_dim();
+            const int c_dim = cfg.conv_dim();
             run_linear(norm_buf, ly.z_proj, gdp_z_buf, nullptr, T);
-            run_linear(norm_buf, ly.v_proj, gdp_v_buf, nullptr, T);
-            run_linear(norm_buf, ly.k_proj, gdp_k_buf, nullptr, T);
-            run_linear(norm_buf, ly.q_proj, gdp_q_buf, nullptr, T);
+            run_linear(norm_buf, ly.v_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, 0);
+            run_linear(norm_buf, ly.k_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim);
+            run_linear(norm_buf, ly.q_proj, gdp_mixed_buf, nullptr, T, false, false, c_dim, v_dim + k_dim);
             run_linear(norm_buf, ly.b_proj, gdp_b_buf, nullptr, T);
             run_linear(norm_buf, ly.a_proj, gdp_a_buf, nullptr, T);
-            const int m = cfg.linear_num_householder;
-            dory2_rocm::concat_vkq_bf16(gdp_v_buf, gdp_k_buf, gdp_q_buf, gdp_mixed_buf, T,
-                                        m * cfg.value_dim(), m * cfg.key_dim(), cfg.key_dim(), stream);
             const int cidx = cfg.linear_cache_index(layer_idx, loop_idx);
+            hip_bfloat16* c_ckpt = (save_ckpt && T > 1) ? verify_conv_ckpt[static_cast<size_t>(cidx)] : nullptr;
+            float* s_ckpt = (save_ckpt && T > 1) ? verify_ssm_ckpt[static_cast<size_t>(cidx)] : nullptr;
             dory2_rocm::gdp_conv1d_silu(gdp_mixed_buf, ly.conv1d_w,
                                         slots[static_cast<size_t>(slot_id)].conv_state[static_cast<size_t>(cidx)],
-                                        gdp_conv_buf, T, cfg.conv_dim(), cfg.linear_conv_kernel_dim, stream);
+                                        gdp_conv_buf, c_ckpt, T, c_dim, cfg.linear_conv_kernel_dim, stream);
             dory2_rocm::gdp_recurrence(gdp_conv_buf, gdp_b_buf, gdp_a_buf, ly.A_log, ly.dt_bias,
                                        slots[static_cast<size_t>(slot_id)].ssm_state[static_cast<size_t>(cidx)],
-                                       gdp_core_buf, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
+                                       gdp_core_buf, s_ckpt, T, m, cfg.linear_num_key_heads, cfg.linear_num_value_heads,
                                        cfg.linear_key_head_dim, cfg.linear_value_head_dim, stream);
             dory2_rocm::gdp_gated_group_rmsnorm(gdp_core_buf, gdp_z_buf, ly.gdp_norm_w, gdp_norm_buf,
                                                 T, cfg.value_dim(), cfg.gated_norm_group_size(), cfg.rms_norm_eps, stream);
-            run_linear(gdp_norm_buf, ly.out_proj, branch_buf, nullptr, T);
-        }
-
-        if (ly.has_cond && cond_row >= 0) {
-            dory2_rocm::gated_residual_add_bf16(x_buf, branch_buf, ly.cond_gate[static_cast<size_t>(cond_row)], T, H, stream);
-        } else {
-            dory2_rocm::add_bf16(x_buf, branch_buf, x_buf, T, H, stream);
+            run_linear(gdp_norm_buf, ly.out_proj, x_buf, nullptr, T, false, false, 0, 0, res_gate, true);
         }
     }
 
-    void run_forward_chunk(const Dory2Config& cfg, const int32_t* h_tokens, int T, int start_pos,
-                           int slot_id, bool compute_logits, bool compute_argmax) {
+    void encode_forward_pass(const Dory2Config& cfg, const int32_t* d_ids, int T, int start_pos,
+                             const int32_t* d_pos, int slot_id, int K_loops,
+                             bool compute_logits, bool compute_argmax, bool all_rows, bool save_ckpt,
+                             float* logits_dst, int32_t* argmax_dst) {
         const int H = cfg.hidden_size;
-        const size_t h_bytes = static_cast<size_t>(T) * H * sizeof(hip_bfloat16);
-        hip_check(hipMemcpyAsync(ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "ids H2D");
-        dory2_rocm::embed_rows(ids_buf, embed_w, h_buf, T, H, stream);
+        dory2_rocm::embed_rows(d_ids, embed_w, h_buf, T, H, stream);
         for (int i = 0; i < cfg.n_input_layers; ++i) {
-            run_layer(cfg, i, 0, -1, h_buf, T, start_pos, slot_id);
+            run_layer(cfg, i, 0, -1, h_buf, T, start_pos, d_pos, slot_id, save_ckpt);
         }
-        hip_check(hipMemcpyAsync(input_h_buf, h_buf, h_bytes, hipMemcpyDeviceToDevice, stream), "copy input_h");
-        hip_check(hipMemcpyAsync(state_buf, h_buf, h_bytes, hipMemcpyDeviceToDevice, stream), "copy state");
+        dory2_rocm::copy2_bf16(h_buf, input_h_buf, state_buf, T, H, stream);
 
-        const int K = std::clamp(slots[static_cast<size_t>(slot_id)].num_loops, 1, cfg.n_recurrent_loops);
+        const int K = std::clamp(K_loops, 1, cfg.n_recurrent_loops);
         for (int loop = 0; loop < K; ++loop) {
             const int row = dory2_loop_table_row(K, loop);
-            dory2_rocm::add_bf16(state_buf, input_h_buf, loop_in_buf, T, H, stream);
             if (loop == 0) {
-                hip_check(hipMemcpyAsync(h_buf, loop_in_buf, h_bytes, hipMemcpyDeviceToDevice, stream), "copy loop0");
+                dory2_rocm::add_copy_bf16(state_buf, input_h_buf, loop_in_buf, h_buf, T, H, stream);
             } else {
+                dory2_rocm::add_bf16(state_buf, input_h_buf, loop_in_buf, T, H, stream);
                 dory2_rocm::seam_entry_bf16(loop_in_buf, input_h_buf, seam_entry_norm_w,
                                             seam_entry_scale[static_cast<size_t>(row)],
                                             seam_entry_shift[static_cast<size_t>(row)],
@@ -377,7 +479,7 @@ struct Dory2Model::Impl {
                                             h_buf, T, H, cfg.rms_norm_eps, stream);
             }
             for (int i = cfg.n_input_layers; i < cfg.n_input_layers + cfg.n_recurrent_layers; ++i) {
-                run_layer(cfg, i, loop, row, h_buf, T, start_pos, slot_id);
+                run_layer(cfg, i, loop, row, h_buf, T, start_pos, d_pos, slot_id, save_ckpt);
             }
             run_linear(loop_in_buf, state_update_proj, branch_buf, nullptr, T);
             dory2_rocm::state_update_exit_bf16(state_buf, h_buf, branch_buf, state_update_alpha,
@@ -386,13 +488,72 @@ struct Dory2Model::Impl {
 
         const int out_row = dory2_loop_table_row(K, K);
         for (int i = cfg.n_input_layers + cfg.n_recurrent_layers; i < cfg.num_hidden_layers; ++i) {
-            run_layer(cfg, i, 0, out_row, state_buf, T, start_pos, slot_id);
+            run_layer(cfg, i, 0, out_row, state_buf, T, start_pos, d_pos, slot_id, save_ckpt);
         }
         if (compute_logits || compute_argmax) {
-            dory2_rocm::rmsnorm_bf16(state_buf + static_cast<size_t>(T - 1) * H, norm_f_w, norm_buf, 1, H, cfg.rms_norm_eps, stream);
-            run_linear(norm_buf, lm_head, nullptr, logits_buf, 1, false, true);
-            if (compute_argmax) dory2_rocm::argmax_f32(logits_buf, out_id_buf, cfg.vocab_size, stream);
+            const int n_out = all_rows ? T : 1;
+            const hip_bfloat16* st_in = all_rows ? state_buf : (state_buf + static_cast<size_t>(T - 1) * H);
+            dory2_rocm::rmsnorm_bf16(st_in, norm_f_w, norm_buf, n_out, H, cfg.rms_norm_eps, stream);
+            run_linear(norm_buf, lm_head, nullptr, logits_dst, n_out, false, true);
+            if (compute_argmax) dory2_rocm::argmax_f32(logits_dst, argmax_dst, n_out, cfg.vocab_size, stream);
         }
+    }
+
+    void run_t1_graphed(const Dory2Config& cfg, int32_t token, int pos, int slot_id, int K_loops,
+                        bool compute_logits, bool compute_argmax) {
+        const int mode = (compute_argmax ? 1 : 0) | (compute_logits ? 2 : 0);
+        auto key = std::make_tuple(slot_id, K_loops, mode);
+        hip_check(hipMemcpyAsync(ids_buf, &token, sizeof(int32_t), hipMemcpyHostToDevice, stream), "id H2D");
+        hip_check(hipMemcpyAsync(d_pos_buf, &pos, sizeof(int32_t), hipMemcpyHostToDevice, stream), "pos H2D");
+        auto it = t1_graphs.find(key);
+        if (it == t1_graphs.end()) {
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed), "graph begin");
+            encode_forward_pass(cfg, ids_buf, 1, 0, d_pos_buf, slot_id, K_loops,
+                                compute_logits, compute_argmax, false, false, logits_buf, out_id_buf);
+            hip_check(hipStreamEndCapture(stream, &graph), "graph end");
+            hipGraphExec_t exec = nullptr;
+            hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
+            (void)hipGraphDestroy(graph);
+            t1_graphs[key] = exec;
+            it = t1_graphs.find(key);
+        }
+        hip_check(hipGraphLaunch(it->second, stream), "graph launch");
+        hip_check(hipStreamSynchronize(stream), "graph sync");
+    }
+
+    void run_verify_graphed(const Dory2Config& cfg, const int32_t* h_tokens, int T, int start_pos,
+                            int slot_id, int K_loops, bool compute_logits, bool compute_argmax) {
+        const int mode = (compute_argmax ? 1 : 0) | (compute_logits ? 2 : 0);
+        auto key = std::make_tuple(slot_id, K_loops, T, mode);
+        hip_check(hipMemcpyAsync(ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "vids H2D");
+        hip_check(hipMemcpyAsync(d_pos_buf, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream), "vpos H2D");
+        auto it = verify_graphs.find(key);
+        if (it == verify_graphs.end()) {
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed), "vgraph begin");
+            encode_forward_pass(cfg, ids_buf, T, 0, d_pos_buf, slot_id, K_loops,
+                                compute_logits, compute_argmax, true, true, verify_logits_buf, verify_out_ids_buf);
+            hip_check(hipStreamEndCapture(stream, &graph), "vgraph end");
+            hipGraphExec_t exec = nullptr;
+            hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "vgraph instantiate");
+            (void)hipGraphDestroy(graph);
+            verify_graphs[key] = exec;
+            it = verify_graphs.find(key);
+        }
+        hip_check(hipGraphLaunch(it->second, stream), "vgraph launch");
+    }
+
+    void run_forward_chunk(const Dory2Config& cfg, const int32_t* h_tokens, int T, int start_pos,
+                           int slot_id, bool compute_logits, bool compute_argmax) {
+        const int K = std::clamp(slots[static_cast<size_t>(slot_id)].num_loops, 1, cfg.n_recurrent_loops);
+        if (T == 1) {
+            run_t1_graphed(cfg, h_tokens[0], start_pos, slot_id, K, compute_logits, compute_argmax);
+            return;
+        }
+        hip_check(hipMemcpyAsync(ids_buf, h_tokens, static_cast<size_t>(T) * sizeof(int32_t), hipMemcpyHostToDevice, stream), "ids H2D");
+        encode_forward_pass(cfg, ids_buf, T, start_pos, nullptr, slot_id, K,
+                            compute_logits, compute_argmax, false, false, logits_buf, out_id_buf);
         hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize");
     }
 };
@@ -414,11 +575,13 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     max_chunk = std::max(1, chunk);
     max_slots = std::max(1, n_slots);
     max_batch_tokens = max_chunk;
-    max_blocks_per_seq = (max_seq_len + 15) / 16;
+    max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_kv_blocks = max_slots * max_blocks_per_seq;
-    num_snapshots = 0;
+    num_snapshots = 32;
 
     hip_check(hipStreamCreate(&impl->stream), "hipStreamCreate");
+    hipblas_check(hipblasCreate(&impl->hipblas), "hipblasCreate");
+    hipblas_check(hipblasSetStream(impl->hipblas, impl->stream), "hipblasSetStream");
     {
         int dev = 0;
         hipDeviceProp_t prop{};
@@ -580,23 +743,44 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
     }
 
+    impl->kv_fp8 = kv_fp8;
     const int n_attn_c = cfg.num_full_attn_caches();
     const int n_lin_c = cfg.num_linear_attn_caches();
-    const size_t kv_bytes = static_cast<size_t>(max_seq_len) * cfg.num_key_value_heads * cfg.head_dim * sizeof(hip_bfloat16);
     impl->conv_state_bytes = static_cast<size_t>(cfg.conv_dim()) * (cfg.linear_conv_kernel_dim - 1) * sizeof(hip_bfloat16);
     impl->ssm_state_bytes = static_cast<size_t>(cfg.linear_num_value_heads) * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
-    impl->kv_bytes_total = static_cast<size_t>(max_slots) * static_cast<size_t>(n_attn_c) * 2u * kv_bytes;
+
+    if (kv_fp8) {
+        const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+        const size_t pool_scale_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * sizeof(float);
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * (pool_kv_bytes + pool_scale_bytes);
+        impl->k_pool_fp8.resize(static_cast<size_t>(n_attn_c));
+        impl->v_pool_fp8.resize(static_cast<size_t>(n_attn_c));
+        impl->k_scale_pool.resize(static_cast<size_t>(n_attn_c));
+        impl->v_scale_pool.resize(static_cast<size_t>(n_attn_c));
+        for (int c = 0; c < n_attn_c; ++c) {
+            impl->k_pool_fp8[static_cast<size_t>(c)] = static_cast<uint8_t*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->v_pool_fp8[static_cast<size_t>(c)] = static_cast<uint8_t*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->k_scale_pool[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(pool_scale_bytes));
+            impl->v_scale_pool[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(pool_scale_bytes));
+        }
+    } else {
+        const size_t pool_kv_bytes = static_cast<size_t>(num_kv_blocks) * 64u * cfg.num_key_value_heads * cfg.head_dim * sizeof(hip_bfloat16);
+        impl->kv_bytes_total = static_cast<size_t>(n_attn_c) * 2u * pool_kv_bytes;
+        impl->k_pool.resize(static_cast<size_t>(n_attn_c));
+        impl->v_pool.resize(static_cast<size_t>(n_attn_c));
+        for (int c = 0; c < n_attn_c; ++c) {
+            impl->k_pool[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+            impl->v_pool[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(impl->arena.alloc_uninit(pool_kv_bytes));
+        }
+    }
 
     impl->slots.resize(static_cast<size_t>(max_slots));
+    std::vector<int32_t> bt_init(static_cast<size_t>(max_blocks_per_seq));
     for (int s = 0; s < max_slots; ++s) {
         HipSlotCache& sc = impl->slots[static_cast<size_t>(s)];
         sc.num_loops = default_num_loops();
-        sc.k_cache.resize(static_cast<size_t>(n_attn_c));
-        sc.v_cache.resize(static_cast<size_t>(n_attn_c));
-        for (int c = 0; c < n_attn_c; ++c) {
-            sc.k_cache[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(impl->arena.alloc(kv_bytes));
-            sc.v_cache[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(impl->arena.alloc(kv_bytes));
-        }
+        for (int b = 0; b < max_blocks_per_seq; ++b) bt_init[static_cast<size_t>(b)] = s * max_blocks_per_seq + b;
+        sc.block_table = static_cast<int32_t*>(impl->arena.upload(bt_init.data(), bt_init.size() * sizeof(int32_t)));
         sc.conv_state.resize(static_cast<size_t>(n_lin_c));
         sc.ssm_state.resize(static_cast<size_t>(n_lin_c));
         for (int c = 0; c < n_lin_c; ++c) {
@@ -605,8 +789,33 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         }
     }
 
+    if (self_spec) {
+        impl->draft_backup_conv.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->draft_backup_ssm.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->verify_conv_ckpt.resize(static_cast<size_t>(n_lin_c), nullptr);
+        impl->verify_ssm_ckpt.resize(static_cast<size_t>(n_lin_c), nullptr);
+        for (int c = 0; c < n_lin_c; ++c) {
+            impl->draft_backup_conv[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(impl->arena.alloc_uninit(impl->conv_state_bytes));
+            impl->draft_backup_ssm[static_cast<size_t>(c)] = static_cast<float*>(impl->arena.alloc_uninit(impl->ssm_state_bytes));
+            impl->verify_conv_ckpt[static_cast<size_t>(c)] = static_cast<hip_bfloat16*>(
+                impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft) * impl->conv_state_bytes));
+            impl->verify_ssm_ckpt[static_cast<size_t>(c)] = static_cast<float*>(
+                impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft) * impl->ssm_state_bytes));
+        }
+        impl->verify_logits_buf = static_cast<float*>(
+            impl->arena.alloc_uninit(static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * cfg.vocab_size * sizeof(float)));
+        impl->verify_out_ids_buf = static_cast<int32_t*>(
+            impl->arena.alloc(static_cast<size_t>(Impl::kMaxSelfSpecDraft + 1) * sizeof(int32_t)));
+    }
+
     const size_t Tmax = static_cast<size_t>(max_chunk);
+    const size_t max_out_dim = static_cast<size_t>(std::max({cfg.intermediate_size, cfg.conv_dim(), H}));
+    impl->dequant_w_elems = static_cast<size_t>(std::max(cfg.intermediate_size, cfg.linear_num_householder * cfg.value_dim())) * H;
+    impl->dequant_w_buf = static_cast<hip_bfloat16*>(impl->arena.alloc_uninit(impl->dequant_w_elems * sizeof(hip_bfloat16)));
+    impl->gemm_tmp_buf = static_cast<hip_bfloat16*>(impl->arena.alloc_uninit(Tmax * max_out_dim * sizeof(hip_bfloat16)));
+
     impl->ids_buf = static_cast<int32_t*>(impl->arena.alloc(Tmax * sizeof(int32_t)));
+    impl->d_pos_buf = static_cast<int32_t*>(impl->arena.alloc(sizeof(int32_t)));
     impl->out_id_buf = static_cast<int32_t*>(impl->arena.alloc(sizeof(int32_t)));
     impl->h_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * H * sizeof(hip_bfloat16)));
     impl->input_h_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * H * sizeof(hip_bfloat16)));
@@ -620,10 +829,11 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->attn_k_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(hip_bfloat16)));
     impl->attn_v_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_key_value_heads * cfg.head_dim * sizeof(hip_bfloat16)));
     impl->attn_o_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.num_attention_heads * cfg.head_dim * sizeof(hip_bfloat16)));
+    impl->attn_split_o_buf = static_cast<float*>(impl->arena.alloc_uninit(
+        static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * cfg.head_dim * sizeof(float)));
+    impl->attn_split_ml_buf = static_cast<float*>(impl->arena.alloc_uninit(
+        static_cast<size_t>(Impl::kMaxSplitKT) * cfg.num_attention_heads * Impl::kMaxAttnSplits * 2u * sizeof(float)));
     impl->gdp_z_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.value_dim() * sizeof(hip_bfloat16)));
-    impl->gdp_v_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.value_dim() * sizeof(hip_bfloat16)));
-    impl->gdp_k_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.key_dim() * sizeof(hip_bfloat16)));
-    impl->gdp_q_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.key_dim() * sizeof(hip_bfloat16)));
     impl->gdp_b_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_householder * cfg.linear_num_value_heads * sizeof(hip_bfloat16)));
     impl->gdp_a_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.linear_num_value_heads * sizeof(hip_bfloat16)));
     impl->gdp_mixed_buf = static_cast<hip_bfloat16*>(impl->arena.alloc(Tmax * cfg.conv_dim() * sizeof(hip_bfloat16)));
@@ -633,13 +843,15 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
     impl->logits_buf = static_cast<float*>(impl->arena.alloc(static_cast<size_t>(cfg.vocab_size) * sizeof(float)));
 
     model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (ROCm) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s\n",
+    fprintf(stderr, "[warpgrid] Loaded Dory2.0-4B (ROCm) in %.2fs: layers=%d (%d+%d+%d) loops=%d kv_mode=%s kv_dtype=%s caches=(attn:%d,gdp:%d) slots=%d max_seq=%d quant=%s self_spec=%s\n",
             model_load_s, cfg.num_hidden_layers, cfg.n_input_layers, cfg.n_recurrent_layers, cfg.n_output_layers,
             default_num_loops(),
             cfg.kv_cache_mode == Dory2KvCacheMode::PerLoop ? "per_loop" : "last_loop",
+            kv_fp8 ? "fp8" : "bf16",
             cfg.num_full_attn_caches(), cfg.num_linear_attn_caches(),
             max_slots, max_seq_len,
-            cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16");
+            cfg.has_per_tensor_quantization ? "nvfp4+mxfp8" : "bf16",
+            self_spec ? "on" : "off");
 }
 
 void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
@@ -647,7 +859,7 @@ void Dory2Model::fill_runtime_profile(RuntimeProfile& p) const {
     cfg.fill_runtime_profile(
         p, impl->kv_bytes_total, model_load_s,
         impl->gpu_name, impl->vram_total_mib, impl->unified_memory,
-        num_snapshots);
+        num_snapshots, impl->kv_fp8);
 }
 
 void Dory2Model::reset_cache(int slot_id) {
@@ -658,6 +870,13 @@ void Dory2Model::reset_cache(int slot_id) {
     hip_check(hipStreamSynchronize(impl->stream), "reset sync");
 }
 
+void Dory2Model::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size()) || !blocks || num_blocks <= 0) return;
+    int n = std::min(num_blocks, max_blocks_per_seq);
+    hip_check(hipMemcpyAsync(impl->slots[static_cast<size_t>(slot_id)].block_table, blocks,
+                             static_cast<size_t>(n) * sizeof(int32_t), hipMemcpyHostToDevice, impl->stream), "bt H2D");
+}
+
 void Dory2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size()) || snap_id < 0) return;
     if (snap_id >= static_cast<int>(impl->snapshots.size())) impl->snapshots.resize(static_cast<size_t>(snap_id + 1));
@@ -665,6 +884,7 @@ void Dory2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     HipSnapshot& dst = impl->snapshots[static_cast<size_t>(snap_id)];
     dst.conv_bytes.resize(sc.conv_state.size());
     dst.ssm_bytes.resize(sc.ssm_state.size());
+    hip_check(hipStreamSynchronize(impl->stream), "save snap sync");
     for (size_t i = 0; i < sc.conv_state.size(); ++i) {
         dst.conv_bytes[i].resize(impl->conv_state_bytes);
         hip_check(hipMemcpy(dst.conv_bytes[i].data(), sc.conv_state[i], impl->conv_state_bytes, hipMemcpyDeviceToHost), "save conv");
@@ -683,11 +903,175 @@ void Dory2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (!src.valid) return;
     HipSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
     for (size_t i = 0; i < sc.conv_state.size() && i < src.conv_bytes.size(); ++i) {
-        hip_check(hipMemcpy(sc.conv_state[i], src.conv_bytes[i].data(), src.conv_bytes[i].size(), hipMemcpyHostToDevice), "restore conv");
+        hip_check(hipMemcpyAsync(sc.conv_state[i], src.conv_bytes[i].data(), src.conv_bytes[i].size(), hipMemcpyHostToDevice, impl->stream), "restore conv");
     }
     for (size_t i = 0; i < sc.ssm_state.size() && i < src.ssm_bytes.size(); ++i) {
-        hip_check(hipMemcpy(sc.ssm_state[i], src.ssm_bytes[i].data(), src.ssm_bytes[i].size(), hipMemcpyHostToDevice), "restore ssm");
+        hip_check(hipMemcpyAsync(sc.ssm_state[i], src.ssm_bytes[i].data(), src.ssm_bytes[i].size(), hipMemcpyHostToDevice, impl->stream), "restore ssm");
     }
+    hip_check(hipStreamSynchronize(impl->stream), "restore snap sync");
+}
+
+void Dory2Model::rollback_conv_states(int accepted_len, int slot_id) {
+    if (!self_spec || slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return;
+    if (accepted_len <= 0 || accepted_len >= impl->last_verify_T) return;
+    const int ck_idx = accepted_len - 1;
+    HipSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    const int K = std::clamp(impl->last_verify_K, 1, cfg.n_recurrent_loops);
+    const size_t c_elems = impl->conv_state_bytes / sizeof(hip_bfloat16);
+    const size_t s_elems = impl->ssm_state_bytes / sizeof(float);
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int loops = (i >= cfg.n_input_layers && i < cfg.n_input_layers + cfg.n_recurrent_layers) ? K : 1;
+        for (int lp = 0; lp < loops; ++lp) {
+            const int cidx = cfg.linear_cache_index(i, lp);
+            hip_check(hipMemcpyAsync(sc.conv_state[static_cast<size_t>(cidx)],
+                                     impl->verify_conv_ckpt[static_cast<size_t>(cidx)] + static_cast<size_t>(ck_idx) * c_elems,
+                                     impl->conv_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "rollback conv");
+            hip_check(hipMemcpyAsync(sc.ssm_state[static_cast<size_t>(cidx)],
+                                     impl->verify_ssm_ckpt[static_cast<size_t>(cidx)] + static_cast<size_t>(ck_idx) * s_elems,
+                                     impl->ssm_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "rollback ssm");
+        }
+    }
+    hip_check(hipStreamSynchronize(impl->stream), "rollback sync");
+}
+
+int Dory2Model::draft_tokens_adaptive(
+    int32_t anchor_tok, int anchor_pos, int max_draft, int32_t* h_out_drafts, int slot_id) {
+    if (!self_spec || !h_out_drafts || max_draft <= 0) return 0;
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) return 0;
+    HipSlotCache& sc = impl->slots[static_cast<size_t>(slot_id)];
+    if (sc.num_loops <= 1) return 0;
+    const int k = std::min(max_draft, Impl::kMaxSelfSpecDraft);
+    if (anchor_pos + k >= max_seq_len) return 0;
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int cidx = cfg.linear_cache_index(i, 0);
+        hip_check(hipMemcpyAsync(impl->draft_backup_conv[static_cast<size_t>(cidx)], sc.conv_state[static_cast<size_t>(cidx)],
+                                 impl->conv_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "draft save conv");
+        hip_check(hipMemcpyAsync(impl->draft_backup_ssm[static_cast<size_t>(cidx)], sc.ssm_state[static_cast<size_t>(cidx)],
+                                 impl->ssm_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "draft save ssm");
+    }
+
+    int32_t cur = anchor_tok;
+    for (int j = 0; j < k; ++j) {
+        impl->run_t1_graphed(cfg, cur, anchor_pos + j, slot_id, 1, false, true);
+        hip_check(hipMemcpy(&cur, impl->out_id_buf, sizeof(int32_t), hipMemcpyDeviceToHost), "draft D2H");
+        h_out_drafts[j] = cur;
+    }
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.layer_types[static_cast<size_t>(i)] != Dory2LayerType::LinearAttention) continue;
+        const int cidx = cfg.linear_cache_index(i, 0);
+        hip_check(hipMemcpyAsync(sc.conv_state[static_cast<size_t>(cidx)], impl->draft_backup_conv[static_cast<size_t>(cidx)],
+                                 impl->conv_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "draft restore conv");
+        hip_check(hipMemcpyAsync(sc.ssm_state[static_cast<size_t>(cidx)], impl->draft_backup_ssm[static_cast<size_t>(cidx)],
+                                 impl->ssm_state_bytes, hipMemcpyDeviceToDevice, impl->stream), "draft restore ssm");
+    }
+    hip_check(hipStreamSynchronize(impl->stream), "draft restore sync");
+    return k;
+}
+
+void Dory2Model::forward_verify_greedy(
+    const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    if (T <= 0 || !h_tokens || !h_out_tokens) return;
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) {
+        throw std::invalid_argument("forward_verify_greedy: invalid slot_id");
+    }
+    if (T == 1) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, start_pos, slot_id);
+        impl->last_verify_T = 1;
+        impl->last_verify_K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+        return;
+    }
+    if (!self_spec || !impl->verify_logits_buf || !impl->verify_out_ids_buf) {
+        throw std::runtime_error("forward_verify_greedy requires self_spec mode");
+    }
+    if (T > Impl::kMaxSelfSpecDraft + 1 || T > max_chunk) {
+        throw std::invalid_argument("forward_verify_greedy: T exceeds verify scratch capacity");
+    }
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    impl->run_verify_graphed(cfg, h_tokens, T, start_pos, slot_id, K, false, true);
+    hip_check(hipMemcpyAsync(h_out_tokens, impl->verify_out_ids_buf, static_cast<size_t>(T) * sizeof(int32_t), hipMemcpyDeviceToHost, impl->stream), "vout D2H");
+    hip_check(hipStreamSynchronize(impl->stream), "verify sync");
+}
+
+SpecVerifyResult Dory2Model::forward_verify_sampled(
+    const int32_t* h_tokens, int T, int start_pos,
+    float temperature, float top_p, std::mt19937& rng,
+    const ThinkingBudgetTracker* think_tracker, int top_k,
+    const std::vector<std::vector<std::pair<double, int32_t>>>* draft_q,
+    float min_p, const DryRepetitionTracker* dry_tracker, int slot_id) {
+    (void)draft_q;
+    SpecVerifyResult res{};
+    if (T <= 0 || !h_tokens) return res;
+    if (slot_id < 0 || slot_id >= static_cast<int>(impl->slots.size())) {
+        throw std::invalid_argument("forward_verify_sampled: invalid slot_id");
+    }
+    if (!self_spec || !impl->verify_logits_buf || !impl->verify_out_ids_buf) {
+        throw std::runtime_error("forward_verify_sampled requires self_spec mode");
+    }
+    if (T > Impl::kMaxSelfSpecDraft + 1 || T > max_chunk) {
+        throw std::invalid_argument("forward_verify_sampled: T exceeds verify scratch capacity");
+    }
+    const int K = impl->slots[static_cast<size_t>(slot_id)].num_loops;
+    impl->last_verify_T = T;
+    impl->last_verify_K = K;
+    const int V = cfg.vocab_size;
+    std::vector<float> all_logits(static_cast<size_t>(T) * V);
+    impl->run_verify_graphed(cfg, h_tokens, T, start_pos, slot_id, K, true, false);
+    hip_check(hipMemcpyAsync(all_logits.data(), impl->verify_logits_buf, all_logits.size() * sizeof(float), hipMemcpyDeviceToHost, impl->stream), "svlog D2H");
+    hip_check(hipStreamSynchronize(impl->stream), "sverify sync");
+
+    std::vector<float> row(static_cast<size_t>(V));
+    ThinkingBudgetTracker local_think;
+    const bool use_think = (think_tracker != nullptr);
+    if (use_think) local_think = *think_tracker;
+    int acc = 0;
+    for (int i = 0; i < T - 1; ++i) {
+        std::memcpy(row.data(), all_logits.data() + static_cast<size_t>(i) * V, static_cast<size_t>(V) * sizeof(float));
+        int32_t bias_tok = -1;
+        float bias = 0.0f;
+        if (use_think) {
+            bias_tok = local_think.end_message_id;
+            bias = local_think.end_message_bias();
+        }
+        std::vector<std::pair<int32_t, float>> penalties;
+        if (dry_tracker && dry_tracker->enabled()) {
+            dry_tracker->compute_penalties(h_tokens + 1, i, penalties);
+        }
+        const int32_t sampled = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+            ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                           penalties.empty() ? nullptr : &penalties)
+            : argmax_token(row.data(), V);
+        if (sampled == h_tokens[i + 1]) {
+            acc++;
+            if (use_think) local_think.on_token(sampled);
+        } else {
+            res.accepted = acc;
+            res.next_token = sampled;
+            return res;
+        }
+    }
+    std::memcpy(row.data(), all_logits.data() + static_cast<size_t>(T - 1) * V, static_cast<size_t>(V) * sizeof(float));
+    int32_t bias_tok = -1;
+    float bias = 0.0f;
+    if (use_think) {
+        bias_tok = local_think.end_message_id;
+        bias = local_think.end_message_bias();
+    }
+    std::vector<std::pair<int32_t, float>> penalties;
+    if (dry_tracker && dry_tracker->enabled()) {
+        dry_tracker->compute_penalties(h_tokens + 1, T - 1, penalties);
+    }
+    res.accepted = acc;
+    res.next_token = (temperature > 0.0f || bias_tok >= 0 || !penalties.empty())
+        ? sample_token(row.data(), V, temperature, top_p, rng, 0.0f, bias_tok, bias, top_k, min_p,
+                       penalties.empty() ? nullptr : &penalties)
+        : argmax_token(row.data(), V);
+    return res;
 }
 
 int32_t Dory2Model::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
