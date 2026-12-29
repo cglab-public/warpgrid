@@ -795,6 +795,31 @@ __global__ void k_exl3_splitk_reduce(const float* __restrict__ sk_buf, float* __
     reinterpret_cast<float4*>(y)[i4] = acc;
 }
 
+__global__ void k_exl3_splitk_reduce_bf16(const float* __restrict__ sk_buf, __nv_bfloat16* __restrict__ y_bf16,
+                                          uint32_t elems, uint32_t sk) {
+    uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t e4 = elems >> 2;
+    if (i4 >= e4) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0; s < sk; ++s) {
+        float4 v = reinterpret_cast<const float4*>(sk_buf + (size_t)s * elems)[i4];
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    }
+    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(y_bf16) + i4 * 2u;
+    dst[0] = __floats2bfloat162_rn(acc.x, acc.y);
+    dst[1] = __floats2bfloat162_rn(acc.z, acc.w);
+}
+
+__global__ void k_exl3_f32_to_bf16_vec4(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, uint32_t elems) {
+    uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t e4 = elems >> 2;
+    if (i4 >= e4) return;
+    float4 v = reinterpret_cast<const float4*>(src)[i4];
+    __nv_bfloat162* d = reinterpret_cast<__nv_bfloat162*>(dst) + i4 * 2u;
+    d[0] = __floats2bfloat162_rn(v.x, v.y);
+    d[1] = __floats2bfloat162_rn(v.z, v.w);
+}
+
 __global__ void k_exl3_splitk_reduce_dual(const float* __restrict__ sk_a, float* __restrict__ ya, uint32_t ea,
                                           const float* __restrict__ sk_b, float* __restrict__ yb, uint32_t eb,
                                           uint32_t sk) {
@@ -892,7 +917,7 @@ __global__ void k_exl3_splitk_reduce_swiglu(const float* __restrict__ sk_g, cons
 
 inline uint32_t pick_split_k(uint32_t n_blocks, uint32_t m_blocks, uint32_t tiles_k) {
     uint32_t base_blocks = n_blocks * m_blocks;
-    if (base_blocks >= 48u || tiles_k < 16u) return 1u;
+    if (base_blocks >= 96u || tiles_k < 16u) return 1u;
     uint32_t target = 192u;
     uint32_t sk = (target + base_blocks - 1u) / base_blocks;
     uint32_t max_sk = (base_blocks <= 32u && tiles_k >= 128u) ? 8u : 4u;
@@ -3143,7 +3168,8 @@ void launch_exl3_dual_dense_from_xh_f16(const uint16_t* xh_a_f16, const uint16_t
 
 template <int BITS>
 static void dispatch_gemv_from_bf16_m1_mma(const __half* xh_f16, const uint32_t* trellis, const uint16_t* svh,
-                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major);
+                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major,
+                                           uint16_t* y_bf16 = nullptr);
 
 void launch_exl3_gemv(const float* x, const uint8_t* trellis,
                       const uint16_t* suh_f16, const uint16_t* svh_f16,
@@ -3209,20 +3235,66 @@ void launch_exl3_gemv(const float* x, const uint8_t* trellis,
 
 template <int BITS>
 static void dispatch_gemv_from_bf16_m1_mma(const __half* xh_f16, const uint32_t* trellis, const uint16_t* svh,
-                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major) {
+                                           float* y, uint32_t N, uint32_t K, cudaStream_t stream, bool n_major,
+                                           uint16_t* y_bf16) {
     uint32_t n_blocks = N / 128u;
     uint32_t tiles_k = K / 16u;
-    uint32_t sk = (n_blocks >= 40u) ? 1u : pick_split_k(n_blocks, 1u, tiles_k);
+    uint32_t sk = pick_split_k(n_blocks, 1u, tiles_k);
     if (sk > 1u) {
         float* sk_buf = splitk_scratch(stream).ensure((size_t)sk * N);
         cuda_quant::quant_h128_dense_4w_ksplit_kernel<Exl3TrellisDecoder<BITS>, true><<<dim3(n_blocks, 1u, sk), 128, 0, stream>>>(
             xh_f16, trellis, svh, sk_buf, 1u, N, K, sk, n_major);
         uint32_t e4 = N >> 2;
-        k_exl3_splitk_reduce<<<(e4 + 255u) / 256u, 256, 0, stream>>>(sk_buf, y, N, sk);
+        if (y_bf16) {
+            k_exl3_splitk_reduce_bf16<<<(e4 + 255u) / 256u, 256, 0, stream>>>(sk_buf, reinterpret_cast<__nv_bfloat16*>(y_bf16), N, sk);
+        } else {
+            k_exl3_splitk_reduce<<<(e4 + 255u) / 256u, 256, 0, stream>>>(sk_buf, y, N, sk);
+        }
     } else {
         cuda_quant::quant_h128_dense_4w_ksplit_kernel<Exl3TrellisDecoder<BITS>, false><<<dim3(n_blocks, 1u, 1u), 128, 0, stream>>>(
             xh_f16, trellis, svh, y, 1u, N, K, 1u, n_major);
+        if (y_bf16) {
+            uint32_t e4 = N >> 2;
+            k_exl3_f32_to_bf16_vec4<<<(e4 + 255u) / 256u, 256, 0, stream>>>(y, reinterpret_cast<__nv_bfloat16*>(y_bf16), N);
+        }
     }
+}
+
+void launch_exl3_gemv_bf16_to_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
+                                   const uint16_t* suh_f16, const uint16_t* svh_f16,
+                                   float* xh_scratch, float* y_f32_scratch, uint16_t* y_bf16,
+                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
+                                   cudaStream_t stream, bool n_major) {
+    if (M == 0u || N == 0u || K == 0u) return;
+    if ((N & 127u) != 0u || (K & 127u) != 0u) {
+        throw std::runtime_error("EXL3 GEMV requires N and K divisible by 128");
+    }
+    if (M == 1u && (K / 16u) >= 16u) {
+        const uint32_t* tp = reinterpret_cast<const uint32_t*>(trellis);
+        __half* xh_f16 = reinterpret_cast<__half*>(xh_scratch);
+        cuda_quant::launch_hadamard128_scale_pre<true, true>(x_bf16, suh_f16, xh_f16, 1u, K, stream);
+        switch (bits) {
+            case 2: dispatch_gemv_from_bf16_m1_mma<2>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 3: dispatch_gemv_from_bf16_m1_mma<3>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 4: dispatch_gemv_from_bf16_m1_mma<4>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 5: dispatch_gemv_from_bf16_m1_mma<5>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 6: dispatch_gemv_from_bf16_m1_mma<6>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 7: dispatch_gemv_from_bf16_m1_mma<7>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 8: dispatch_gemv_from_bf16_m1_mma<8>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 9: dispatch_gemv_from_bf16_m1_mma<9>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 10: dispatch_gemv_from_bf16_m1_mma<10>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 11: dispatch_gemv_from_bf16_m1_mma<11>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 12: dispatch_gemv_from_bf16_m1_mma<12>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 13: dispatch_gemv_from_bf16_m1_mma<13>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 14: dispatch_gemv_from_bf16_m1_mma<14>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 15: dispatch_gemv_from_bf16_m1_mma<15>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            case 16: dispatch_gemv_from_bf16_m1_mma<16>(xh_f16, tp, svh_f16, y_f32_scratch, N, K, stream, n_major, y_bf16); return;
+            default: throw std::runtime_error("Unsupported EXL3 bitrate: " + std::to_string(bits));
+        }
+    }
+    launch_exl3_gemv_from_bf16(x_bf16, trellis, suh_f16, svh_f16, xh_scratch, y_f32_scratch, M, N, K, bits, stream, n_major);
+    uint32_t e4 = (M * N) >> 2;
+    k_exl3_f32_to_bf16_vec4<<<(e4 + 255u) / 256u, 256, 0, stream>>>(y_f32_scratch, reinterpret_cast<__nv_bfloat16*>(y_bf16), M * N);
 }
 
 void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
@@ -4375,6 +4447,34 @@ __global__ void k_exl3_moe_down_reduce_f32(
     *reinterpret_cast<float4*>(dst) = acc;
 }
 
+__global__ void k_exl3_moe_down_reduce_bf16(
+    const float* __restrict__ partial,
+    const int32_t* __restrict__ topk_ids,
+    __nv_bfloat16* __restrict__ out_bf16,
+    uint32_t T, uint32_t top_k, uint32_t N,
+    uint32_t e_start, uint32_t e_count,
+    uint32_t split_k, uint32_t stride_rows) {
+    uint32_t col4 = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t tok = blockIdx.y;
+    uint32_t col = col4 << 2;
+    if (tok >= T || col >= N) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        uint32_t sl = tok * top_k + k;
+        int32_t e = topk_ids[sl];
+        if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
+            for (uint32_t s = 0u; s < split_k; ++s) {
+                float4 v = *reinterpret_cast<const float4*>(
+                    partial + ((size_t)s * stride_rows + sl) * N + col);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+        }
+    }
+    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out_bf16 + (size_t)tok * N + col);
+    dst[0] = __floats2bfloat162_rn(acc.x, acc.y);
+    dst[1] = __floats2bfloat162_rn(acc.z, acc.w);
+}
+
 __global__ void k_exl3_moe_down_reduce_slots_f32(
     const float* __restrict__ partial,
     const int32_t* __restrict__ topk_ids,
@@ -4463,9 +4563,46 @@ __global__ void k_exl3_moe_group_slots(const int32_t* __restrict__ topk_ids,
                                        int32_t* __restrict__ out_tile_a,
                                        int32_t* __restrict__ out_tile_m,
                                        uint32_t tile_m_step = 64u) {
+    uint32_t tid = threadIdx.x;
+    if (slots <= 32u && out_num_tiles == nullptr) {
+        if (tid == 0u) {
+            int32_t s_le[32];
+            int32_t s_sl[32];
+            uint32_t n = 0u;
+            for (uint32_t s = 0u; s < slots; ++s) {
+                int32_t e = topk_ids[s];
+                if (e >= (int32_t)e_start && e < (int32_t)(e_start + e_count)) {
+                    int32_t le = e - (int32_t)e_start;
+                    uint32_t pos = n;
+                    while (pos > 0u && s_le[pos - 1u] > le) {
+                        s_le[pos] = s_le[pos - 1u];
+                        s_sl[pos] = s_sl[pos - 1u];
+                        --pos;
+                    }
+                    s_le[pos] = le;
+                    s_sl[pos] = (int32_t)s;
+                    ++n;
+                }
+            }
+            int32_t na = 0;
+            uint32_t i = 0u;
+            while (i < n) {
+                int32_t le = s_le[i];
+                out_active_exps[na] = le;
+                out_exp_offsets[na] = (int32_t)i;
+                while (i < n && s_le[i] == le) {
+                    out_sorted_slots[i] = s_sl[i];
+                    ++i;
+                }
+                ++na;
+            }
+            out_exp_offsets[na] = (int32_t)n;
+            out_num_active[0] = na;
+        }
+        return;
+    }
     __shared__ int32_t counts[512];
     __shared__ int32_t write_pos[512];
-    uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < e_count; e += blockDim.x) counts[e] = 0;
     __syncthreads();
 
@@ -6004,6 +6141,203 @@ __global__ __launch_bounds__(512, 2) void k_exl3_moe_down_fat64(
                 atomicAdd(&oh[2], r2);
                 atomicAdd(&oh[3], r3);
             }
+        }
+    };
+
+    #pragma unroll
+    for (int mb = 0; mb < 4; ++mb) {
+        int32_t sub_m = min(16, chunk_m - mb * 16);
+        if (sub_m > 0) {
+            if (valid_warp) {
+                *reinterpret_cast<float2*>(&smem_u.epi[gid][n_off + tid * 2u]) = make_float2(c[mb][0], c[mb][1]);
+                *reinterpret_cast<float2*>(&smem_u.epi[gid][n_off + 8u + tid * 2u]) = make_float2(c[mb][4], c[mb][5]);
+            }
+            __syncthreads();
+            if (valid_warp && (int32_t)w_local < sub_m) {
+                int32_t sl = sl_smem[mb * 16 + (int32_t)w_local];
+                uint32_t tok = (uint32_t)sl / top_k;
+                float gw = topk_w[sl];
+                float4 v = *reinterpret_cast<const float4*>(&smem_u.epi[w_local][epi_col]);
+                warp_fwht128_f4(v.x, v.y, v.z, v.w, (int)lane);
+                accum_out(tok, gw * v.x * ds0, gw * v.y * ds1, gw * v.z * ds2, gw * v.w * ds3);
+            }
+            if (sub_m > 8 || (mb < 3 && (mb + 1) * 16 < chunk_m)) {
+                __syncthreads();
+            }
+            if (sub_m > 8) {
+                if (valid_warp) {
+                    *reinterpret_cast<float2*>(&smem_u.epi[gid][n_off + tid * 2u]) = make_float2(c[mb][2], c[mb][3]);
+                    *reinterpret_cast<float2*>(&smem_u.epi[gid][n_off + 8u + tid * 2u]) = make_float2(c[mb][6], c[mb][7]);
+                }
+                __syncthreads();
+                uint32_t rm = w_local + 8u;
+                if (valid_warp && (int32_t)rm < sub_m) {
+                    int32_t sl = sl_smem[mb * 16 + (int32_t)rm];
+                    uint32_t tok = (uint32_t)sl / top_k;
+                    float gw = topk_w[sl];
+                    float4 v = *reinterpret_cast<const float4*>(&smem_u.epi[w_local][epi_col]);
+                    warp_fwht128_f4(v.x, v.y, v.z, v.w, (int)lane);
+                    accum_out(tok, gw * v.x * ds0, gw * v.y * ds1, gw * v.z * ds2, gw * v.w * ds3);
+                }
+                if (mb < 3 && (mb + 1) * 16 < chunk_m) {
+                    __syncthreads();
+                }
+            }
+        }
+    }
+}
+
+template <int BITS>
+__device__ __forceinline__ void exl3_moe_down_fat64_mixed_kloop_dispatch(
+    const __half* __restrict__ xh,
+    const uint32_t* __restrict__ d_ptr,
+    uint16_t (&a_smem)[2][64][32],
+    uint32_t (&b_smem_raw)[2][2 * 16 * 16 * 4],
+    float (&c)[4][8],
+    int active_m16,
+    uint32_t warp, uint32_t lane, bool valid_warp,
+    bool do_a, uint32_t lr, uint32_t lc_chunk, uint32_t swiz_chunk, int32_t lsl,
+    uint32_t tn_base, uint32_t tiles_n, uint32_t tiles_k, uint32_t valid_n_tiles, uint32_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto& b_smem = *reinterpret_cast<uint32_t (*)[2][2 * 16 * BITS * 4]>(b_smem_raw);
+    uint32_t valid_b_int4_1k = valid_n_tiles * (uint32_t)BITS;
+    if (active_m16 == 1) {
+        exl3_moe_down_fat64_kloop<BITS, 1, 2>(xh, d_ptr, a_smem, b_smem, c,
+            warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_b_int4_1k, K);
+    } else if (active_m16 == 2) {
+        exl3_moe_down_fat64_kloop<BITS, 2, 2>(xh, d_ptr, a_smem, b_smem, c,
+            warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_b_int4_1k, K);
+    } else if (active_m16 == 3) {
+        exl3_moe_down_fat64_kloop<BITS, 3, 2>(xh, d_ptr, a_smem, b_smem, c,
+            warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_b_int4_1k, K);
+    } else {
+        exl3_moe_down_fat64_kloop<BITS, 4, 2>(xh, d_ptr, a_smem, b_smem, c,
+            warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_b_int4_1k, K);
+    }
+#else
+    (void)xh; (void)d_ptr; (void)a_smem; (void)b_smem_raw; (void)c; (void)active_m16;
+    (void)warp; (void)lane; (void)valid_warp; (void)do_a; (void)lr; (void)lc_chunk;
+    (void)swiz_chunk; (void)lsl; (void)tn_base; (void)tiles_n; (void)tiles_k; (void)valid_n_tiles; (void)K;
+#endif
+}
+
+template <bool SORTED_XH = true>
+__global__ __launch_bounds__(512, 2) void k_exl3_moe_down_fat64_mixed(
+    const __half* __restrict__ xh,
+    const uint8_t* __restrict__ d_bytes, const uint16_t* __restrict__ d_svh,
+    const uint8_t* __restrict__ exp_bits_x2, const uint64_t* __restrict__ exp_offsets_b,
+    const float* __restrict__ topk_w,
+    const int32_t* __restrict__ num_tiles,
+    const int32_t* __restrict__ tile_a,
+    const int32_t* __restrict__ tile_m,
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_slots,
+    float* __restrict__ out_hidden,
+    uint32_t top_k, uint32_t N, uint32_t K,
+    const uint32_t* __restrict__ exp_inter = nullptr,
+    bool direct_store = false) {
+    uint32_t n_blk = blockIdx.x;
+    uint32_t tile_id = blockIdx.y;
+    if ((int32_t)tile_id >= num_tiles[0]) return;
+
+    uint32_t a_idx = (uint32_t)tile_a[tile_id];
+    int32_t m_base = tile_m[tile_id];
+    uint32_t le = (uint32_t)active_exps[a_idx];
+    uint32_t e_K = exp_inter ? exp_inter[le] : K;
+
+    uint32_t tiles_n = N >> 4;
+    uint32_t tiles_k = e_K >> 4;
+    uint32_t tn_base = n_blk * 16u;
+    if (tn_base >= tiles_n) return;
+
+    int32_t s_begin = exp_offsets[a_idx];
+    int32_t s_end = exp_offsets[a_idx + 1u];
+    int32_t M_e = s_end - s_begin;
+    int32_t chunk_m = min(64, M_e - m_base);
+    if (chunk_m <= 0) return;
+
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t tn = tn_base + warp;
+    bool valid_warp = (tn < tiles_n);
+
+    const uint32_t bx2 = (uint32_t)exp_bits_x2[le];
+    const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(d_bytes + (size_t)exp_offsets_b[le]);
+    uint32_t gid = lane >> 2;
+    uint32_t tid = lane & 3u;
+    uint32_t valid_n_tiles = min(16u, tiles_n - tn_base);
+
+    __shared__ int32_t sl_smem[64];
+    __shared__ union {
+        struct {
+            alignas(16) uint16_t a_smem[2][64][32];
+            alignas(16) uint32_t b_smem[2][2 * 16 * 16 * 4];
+        } main;
+        alignas(16) float epi[8][256];
+    } smem_u;
+
+    if (threadIdx.x < 64u) {
+        sl_smem[threadIdx.x] = ((int32_t)threadIdx.x < chunk_m) ? sorted_slots[s_begin + m_base + (int32_t)threadIdx.x] : -1;
+    }
+    __syncthreads();
+
+    float c[4][8];
+    #pragma unroll
+    for (int mb = 0; mb < 4; ++mb) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) c[mb][j] = 0.0f;
+    }
+
+    bool do_a = (threadIdx.x < 256u);
+    uint32_t lr = (threadIdx.x & 255u) >> 2;
+    uint32_t lc_chunk = threadIdx.x & 3u;
+    uint32_t swiz_chunk = lc_chunk ^ ((lr >> 1) & 3u);
+    int32_t lsl = do_a ? (SORTED_XH ? (((int32_t)lr < chunk_m) ? (s_begin + m_base + (int32_t)lr) : -1) : sl_smem[lr]) : -1;
+    int active_m16 = (chunk_m + 15) >> 4;
+
+    switch (bx2) {
+        case 2u:  exl3_moe_down_fat64_mixed_kloop_dispatch<2>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 3u:  exl3_moe_down_fat64_mixed_kloop_dispatch<3>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 4u:  exl3_moe_down_fat64_mixed_kloop_dispatch<4>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 5u:  exl3_moe_down_fat64_mixed_kloop_dispatch<5>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 6u:  exl3_moe_down_fat64_mixed_kloop_dispatch<6>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 7u:  exl3_moe_down_fat64_mixed_kloop_dispatch<7>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 8u:  exl3_moe_down_fat64_mixed_kloop_dispatch<8>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 9u:  exl3_moe_down_fat64_mixed_kloop_dispatch<9>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 10u: exl3_moe_down_fat64_mixed_kloop_dispatch<10>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 11u: exl3_moe_down_fat64_mixed_kloop_dispatch<11>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 12u: exl3_moe_down_fat64_mixed_kloop_dispatch<12>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 13u: exl3_moe_down_fat64_mixed_kloop_dispatch<13>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 14u: exl3_moe_down_fat64_mixed_kloop_dispatch<14>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 15u: exl3_moe_down_fat64_mixed_kloop_dispatch<15>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        case 16u: exl3_moe_down_fat64_mixed_kloop_dispatch<16>(xh, d_ptr, smem_u.main.a_smem, smem_u.main.b_smem, c, active_m16, warp, lane, valid_warp, do_a, lr, lc_chunk, swiz_chunk, lsl, tn_base, tiles_n, tiles_k, valid_n_tiles, K); break;
+        default: return;
+    }
+
+    uint32_t half_n = warp >> 3;
+    uint32_t w_local = warp & 7u;
+    uint32_t n_off = warp * 16u;
+    uint32_t idx = lane * 4u;
+    uint32_t epi_col = half_n * 128u + idx;
+    uint32_t n0 = (n_blk * 2u + half_n) * 128u + idx;
+    float ds0 = 0.0f, ds1 = 0.0f, ds2 = 0.0f, ds3 = 0.0f;
+    if (valid_warp) {
+        uint64_t dbits = *reinterpret_cast<const uint64_t*>(d_svh + (size_t)le * N + n0);
+        float2 df0 = __half22float2(*reinterpret_cast<const half2*>(&dbits));
+        float2 df1 = __half22float2(*(reinterpret_cast<const half2*>(&dbits) + 1));
+        ds0 = df0.x; ds1 = df0.y; ds2 = df1.x; ds3 = df1.y;
+    }
+
+    auto accum_out = [&](uint32_t tok, float r0, float r1, float r2, float r3) {
+        float* oh = out_hidden + (size_t)tok * N + n0;
+        if (direct_store) {
+            *reinterpret_cast<float4*>(oh) = make_float4(r0, r1, r2, r3);
+        } else {
+            atomicAdd(&oh[0], r0);
+            atomicAdd(&oh[1], r1);
+            atomicAdd(&oh[2], r2);
+            atomicAdd(&oh[3], r3);
         }
     };
 
@@ -9749,7 +10083,8 @@ void launch_exl3_moe_down_accum(const float* act,
                                 const Exl3ParitySplit* parity,
                                 bool unreduced_slots,
                                 const uint8_t* d_exp_bits_x2, const uint64_t* d_exp_offsets,
-                                const uint32_t* d_exp_inter, const uint64_t* d_exp_inter_offsets) {
+                                const uint32_t* d_exp_inter, const uint64_t* d_exp_inter_offsets,
+                                uint16_t* out_hidden_bf16) {
     if (T == 0u || top_k == 0u || N == 0u || K == 0u || e_count == 0u) return;
     const bool var_inter = (d_exp_inter != nullptr);
     const bool mixed = (d_exp_bits_x2 != nullptr && d_exp_offsets != nullptr) || var_inter;
@@ -9805,7 +10140,7 @@ void launch_exl3_moe_down_accum(const float* act,
         if (!reuse_group_meta) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
             k_exl3_moe_group_slots<<<1, 256, 0, stream>>>(topk_ids, slots, e_start, e_count, d_na, d_ae, d_off, d_sl,
-                                                          (!mixed && T > 32u) ? d_nt : nullptr, (!mixed && T > 32u) ? d_ta : nullptr, (!mixed && T > 32u) ? d_tm : nullptr, tile_m_step);
+                                                          (T > 32u) ? d_nt : nullptr, (T > 32u) ? d_ta : nullptr, (T > 32u) ? d_tm : nullptr, tile_m_step);
         } else if (rebuild_tiles_only && !mixed && act_is_sorted) {
             moe_group_scratch().last_tile_m_step = tile_m_step;
             k_exl3_moe_rebuild_tiles<<<1, 1, 0, stream>>>(d_na, d_off, d_nt, d_ta, d_tm, tile_m_step);
@@ -9815,7 +10150,47 @@ void launch_exl3_moe_down_accum(const float* act,
                                          moe_group_scratch().last_out_act_ptr == act &&
                                          moe_group_scratch().last_out_act_stream == stream &&
                                          moe_group_scratch().last_out_act_sorted;
-            uint32_t sk = (!var_inter && T <= 4u && (K >> 4) >= 16u) ? 2u : 1u;
+            if (T > 32u && tile_m_step == 64u) {
+                auto det = plan_exl3_moe_down_det(T, top_k, N, 1u, false, false, unreduced_slots, 256ull << 20);
+                float* det_buf = det.use_det_partial
+                    ? static_cast<float*>(moe_group_scratch().try_ensure_down_partial_prefill(det.need_bytes, stream))
+                    : nullptr;
+                const bool use_det = (det_buf != nullptr);
+                if (!use_det && out_hidden_bf16) {
+                    cudaMemsetAsync(out_hidden, 0, (size_t)T * N * sizeof(float), stream);
+                }
+                float* kernel_out = use_det ? det_buf : out_hidden;
+                uint32_t kernel_topk = use_det ? 1u : out_top_k;
+                dim3 grid((N + 255u) / 256u, max_tiles, 1u);
+                if (mixed_xh_sorted) {
+                    k_exl3_moe_down_fat64_mixed<true><<<grid, 512, 0, stream>>>(
+                        xh_f16, down_trellis, down_svh, d_exp_bits_x2, d_exp_offsets,
+                        topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl,
+                        kernel_out, kernel_topk, N, K, d_exp_inter, use_det);
+                } else {
+                    k_exl3_moe_down_fat64_mixed<false><<<grid, 512, 0, stream>>>(
+                        xh_f16, down_trellis, down_svh, d_exp_bits_x2, d_exp_offsets,
+                        topk_w, d_nt, d_ta, d_tm, d_ae, d_off, d_sl,
+                        kernel_out, kernel_topk, N, K, d_exp_inter, use_det);
+                }
+                if (use_det) {
+                    if (unreduced_slots) {
+                        k_exl3_moe_down_reduce_slots_f32<<<dim3((N / 4u + 127u) / 128u, slots, 1u), 128, 0, stream>>>(
+                            det_buf, topk_ids, out_hidden, slots, N, e_start, e_count, 1u, det.stride_rows);
+                    } else if (out_hidden_bf16) {
+                        k_exl3_moe_down_reduce_bf16<<<dim3((N / 4u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
+                            det_buf, topk_ids, reinterpret_cast<__nv_bfloat16*>(out_hidden_bf16), T, top_k, N, e_start, e_count, 1u, det.stride_rows);
+                    } else {
+                        k_exl3_moe_down_reduce_f32<<<dim3((N / 4u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
+                            det_buf, topk_ids, out_hidden, T, top_k, N, e_start, e_count, 1u, det.stride_rows, false);
+                    }
+                } else if (out_hidden_bf16) {
+                    uint32_t e4 = (T * N) >> 2;
+                    k_exl3_f32_to_bf16_vec4<<<(e4 + 255u) / 256u, 256, 0, stream>>>(out_hidden, reinterpret_cast<__nv_bfloat16*>(out_hidden_bf16), T * N);
+                }
+                return;
+            }
+            uint32_t sk = (T <= 4u && (K >> 4) >= 16u) ? 2u : 1u;
             dim3 grid(n_blocks, max_act, sk);
             auto det = plan_exl3_moe_down_det(T, top_k, N, sk, false, false, unreduced_slots, 256ull << 20);
             float* det_buf = nullptr;
@@ -9823,6 +10198,9 @@ void launch_exl3_moe_down_accum(const float* act,
                 det_buf = (T <= 32u)
                     ? moe_group_scratch().ensure_down_partial_decode(det.need_bytes / sizeof(float), N, stream)
                     : static_cast<float*>(moe_group_scratch().try_ensure_down_partial_prefill(det.need_bytes, stream));
+            }
+            if (!det_buf && out_hidden_bf16) {
+                cudaMemsetAsync(out_hidden, 0, (size_t)T * N * sizeof(float), stream);
             }
             uint32_t partial_stride = det_buf ? det.stride_rows : 0u;
             k_exl3_moe_down_4w_ksplit_mixed<<<grid, 128, 0, stream>>>(
@@ -9833,10 +10211,16 @@ void launch_exl3_moe_down_accum(const float* act,
                 if (unreduced_slots) {
                     k_exl3_moe_down_reduce_slots_f32<<<dim3((N / 4u + 127u) / 128u, slots, 1u), 128, 0, stream>>>(
                         det_buf, topk_ids, out_hidden, slots, N, e_start, e_count, sk, det.stride_rows);
+                } else if (out_hidden_bf16) {
+                    k_exl3_moe_down_reduce_bf16<<<dim3((N / 4u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
+                        det_buf, topk_ids, reinterpret_cast<__nv_bfloat16*>(out_hidden_bf16), T, top_k, N, e_start, e_count, sk, det.stride_rows);
                 } else {
                     k_exl3_moe_down_reduce_f32<<<dim3((N / 4u + 127u) / 128u, T, 1u), 128, 0, stream>>>(
                         det_buf, topk_ids, out_hidden, T, top_k, N, e_start, e_count, sk, det.stride_rows, false);
                 }
+            } else if (out_hidden_bf16) {
+                uint32_t e4 = (T * N) >> 2;
+                k_exl3_f32_to_bf16_vec4<<<(e4 + 255u) / 256u, 256, 0, stream>>>(out_hidden, reinterpret_cast<__nv_bfloat16*>(out_hidden_bf16), T * N);
             }
             return;
         }

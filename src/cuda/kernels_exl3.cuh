@@ -54,6 +54,12 @@ void launch_exl3_gemv_from_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
                                 uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
                                 cudaStream_t stream, bool n_major = false);
 
+void launch_exl3_gemv_bf16_to_bf16(const uint16_t* x_bf16, const uint8_t* trellis,
+                                   const uint16_t* suh_f16, const uint16_t* svh_f16,
+                                   float* xh_scratch, float* y_f32_scratch, uint16_t* y_bf16,
+                                   uint32_t M, uint32_t N, uint32_t K, uint32_t bits,
+                                   cudaStream_t stream, bool n_major = false);
+
 void preallocate_exl3_scratch(size_t splitk_elems, size_t moe_meta_elems, cudaStream_t stream);
 
 void launch_exl3_gemv_from_xh_f16(const uint16_t* xh_f16, const uint8_t* trellis,
@@ -219,7 +225,8 @@ void launch_exl3_moe_down_accum(const float* act,
                                 const Exl3ParitySplit* parity = nullptr,
                                 bool unreduced_slots = false,
                                 const uint8_t* d_exp_bits_x2 = nullptr, const uint64_t* d_exp_offsets = nullptr,
-                                const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr);
+                                const uint32_t* d_exp_inter = nullptr, const uint64_t* d_exp_inter_offsets = nullptr,
+                                uint16_t* out_hidden_bf16 = nullptr);
 
 // Prefill fast path (T > 32, e_count <= 512): accumulates weighted MoE down directly into BF16 out_hidden via BF16x2 atomicAdd.
 void launch_exl3_moe_down_accum_bf16(const float* act,

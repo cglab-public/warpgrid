@@ -1,5 +1,6 @@
 #include "models/nemochonk/cuda/dflash2.cuh"
 #include "cuda/kernels_exl3.cuh"
+#include "exl3_format.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include <algorithm>
 #include <cstdio>
@@ -135,8 +136,8 @@ void NemoChonkDFlash2Cuda::load(
         }
         hot_vocab = nemochonk_dflash2_tp_hot_vocab_size(vocab_size, vocab_local, req_hot);
         if (has_exl3_lm) {
-            if (target_lm_exl3_n_major && hot_vocab >= 16) {
-                hot_vocab = (hot_vocab / 16) * 16;
+            if (hot_vocab >= 128 && hot_vocab < target_vocab_local) {
+                hot_vocab = (hot_vocab / 128) * 128;
             } else {
                 hot_vocab = target_vocab_local;
             }
@@ -342,6 +343,21 @@ void NemoChonkDFlash2Cuda::load(
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)cfg.block_size * (size_t)hot_vocab));
     if (has_exl3_lm) {
         d_exl3_xh = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)cfg.block_size * (size_t)cfg.hidden_size));
+        if (!target_lm_exl3_n_major && hot_vocab < target_vocab_local) {
+            const size_t tile_bytes = (size_t)exl3_tile_bytes((uint32_t)target_lm_exl3_bits);
+            const size_t tk_cnt = (size_t)(cfg.hidden_size / 16);
+            const size_t hot_row_b = (size_t)(hot_vocab / 16) * tile_bytes;
+            const size_t full_row_b = (size_t)(target_vocab_local / 16) * tile_bytes;
+            uint8_t* hot_trellis = reinterpret_cast<uint8_t*>(engine.gpu_alloc(tk_cnt * hot_row_b));
+            cudaError_t ce = cudaMemcpy2D(
+                hot_trellis, hot_row_b,
+                target_lm_exl3_trellis, full_row_b,
+                hot_row_b, tk_cnt, cudaMemcpyDeviceToDevice);
+            if (ce != cudaSuccess) {
+                throw std::runtime_error(std::string("NemoChonk DFlash2 EXL3 hot_vocab slice failed: ") + cudaGetErrorString(ce));
+            }
+            target_lm_exl3_trellis = hot_trellis;
+        }
     }
     if (tp_size > 1) {
         const size_t topk_elems = (size_t)cfg.block_size * (size_t)std::max(16, cfg.selector_top_k);

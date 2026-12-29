@@ -4329,7 +4329,10 @@ void NemoChonkModel::run_moe_routed_experts(
                 e_start_use, e_count_use, stream);
             return;
         }
-        nc_cuda_check(cudaMemsetAsync(d_y_lat_f32, 0, (size_t)T * (size_t)cfg.moe.expert_latent_dim * sizeof(float), stream), "exl3_moe_zero_ylat");
+        const bool direct_bf16 = (bw.exp_w2_mixed || bw.exp_var_inter);
+        if (!direct_bf16) {
+            nc_cuda_check(cudaMemsetAsync(d_y_lat_f32, 0, (size_t)T * (size_t)cfg.moe.expert_latent_dim * sizeof(float), stream), "exl3_moe_zero_ylat");
+        }
         cuda_exl3::launch_exl3_moe_down_accum(
             reinterpret_cast<const float*>(d_moe_inter),
             bw.exp_w2_trellis, bw.exp_w2_suh, bw.exp_w2_svh,
@@ -4341,8 +4344,11 @@ void NemoChonkModel::run_moe_routed_experts(
             (uint32_t)e_start_use, (uint32_t)e_count_use,
             stream, true, true, nullptr, nullptr, false,
             bw.d_exp_w2_bits_x2, bw.d_exp_w2_offsets,
-            bw.d_exp_inter, bw.d_exp_inter_offsets);
-        launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
+            bw.d_exp_inter, bw.d_exp_inter_offsets,
+            direct_bf16 ? reinterpret_cast<uint16_t*>(d_y_lat) : nullptr);
+        if (!direct_bf16) {
+            launch_nemochonk_f32_to_bf16(d_y_lat_f32, d_y_lat, T * cfg.moe.expert_latent_dim, stream);
+        }
         return;
     }
     if (bw.exp_w1 == nullptr) {
@@ -4525,10 +4531,10 @@ void NemoChonkModel::linear_proj(int T, const __nv_bfloat16* x, const NemoChonkL
                 (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits, stream, false, W.exl3_n_major);
             return;
         }
-        cuda_exl3::launch_exl3_gemv_from_bf16(
+        cuda_exl3::launch_exl3_gemv_bf16_to_bf16(
             reinterpret_cast<const uint16_t*>(x), W.exl3_trellis, W.exl3_suh, W.exl3_svh,
-            d_exl3_xh, d_exl3_y_f32, (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits, stream, W.exl3_n_major);
-        launch_nemochonk_f32_to_bf16(d_exl3_y_f32, y, T * W.rows, stream);
+            d_exl3_xh, d_exl3_y_f32, reinterpret_cast<uint16_t*>(y),
+            (uint32_t)T, (uint32_t)W.rows, (uint32_t)W.cols, W.exl3_bits, stream, W.exl3_n_major);
         return;
     }
     if (W.is_mxfp8()) {
