@@ -3,6 +3,7 @@
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/kvqsa.hpp"
 #include "models/muse_glimmer/sampled_dispatch_policy.hpp"
 #include "models/muse_glimmer/vision.hpp"
 #include "models/muse_glimmer/cuda/dflash2.hpp"
@@ -55,11 +56,20 @@ struct MuseGlimmerLayerWeightsCuda {
     MuseGlimmerNvfp4Weight mlp_gate_proj;
     MuseGlimmerNvfp4Weight mlp_up_proj;
     MuseGlimmerNvfp4Weight mlp_down_proj;
+
+    bool has_kvqsa = false;
+    __nv_bfloat16* kvqsa_q_proj = nullptr;
+    __nv_bfloat16* kvqsa_k_proj = nullptr;
+    __nv_bfloat16* kvqsa_q_norm = nullptr;
+    __nv_bfloat16* kvqsa_k_norm = nullptr;
 };
 
 struct MuseGlimmerSlotCacheCuda {
     std::vector<__nv_bfloat16*> k_caches;
     std::vector<__nv_bfloat16*> v_caches;
+    std::vector<__nv_bfloat16*> kvqsa_k_tails;
+    std::vector<__nv_bfloat16*> kvqsa_blk_caches;
+    std::vector<__nv_bfloat16*> kvqsa_tail_snaps;
 };
 
 struct MuseGlimmerVisionLinearCuda {
@@ -165,6 +175,14 @@ public:
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
     bool disable_vision = false;
+    KvqsaConfig kvqsa_cfg;
+    bool kvqsa_loaded_ = false;
+    int kvqsa_max_blocks_ = 0;
+    std::vector<bool> kvqsa_snap_valid_;
+    __nv_bfloat16* d_kvqsa_q = nullptr;
+    __nv_bfloat16* d_kvqsa_k = nullptr;
+    float* d_kvqsa_scores = nullptr;
+    int32_t* d_kvqsa_sel = nullptr;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -278,7 +296,7 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 1024, int n_slots = 4) override;
     void reset_cache(int slot_id = 0) override;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
-    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
+    int inplace_prefix_max_truncate() const { return kvqsa_cfg.enabled() ? 0 : inplace_max_trunc_; }
     size_t kv_bytes_allocated() const { return kv_bytes_total_; }
     void fill_runtime_profile(RuntimeProfile& p) const;
 
@@ -457,6 +475,7 @@ private:
         ForwardBatchVerifyGreedy = 12,
         ForwardVerifySampled = 13,
         ForwardBatchVerifySampled = 14,
+        RollbackConv = 15,
         SetSlotVision = 15,
         ClearSlotVision = 16,
     };

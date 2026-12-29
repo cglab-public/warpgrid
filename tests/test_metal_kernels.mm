@@ -10326,6 +10326,7 @@ static void test_qwen4_verify_rollback_snapshots_parity() {
 
 #include "test_hy4_flash_metal.inc"
 #include "test_dory2_metal.inc"
+#include "test_muse_glimmer_kvqsa_metal.inc"
 #include "test_hy4_flash_vision_metal.inc"
 
 int main() {
@@ -20162,6 +20163,7 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
             }
         });
         dory2_metal_test::run_all();
+        muse_glimmer_kvqsa_metal_test::run_all();
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

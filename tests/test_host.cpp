@@ -19007,6 +19007,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_fitq.inc"
 #include "test_glm_loop.inc"
 #include "test_dory2.inc"
+#include "test_muse_glimmer_kvqsa.inc"
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
@@ -48266,6 +48267,11 @@ int main(int argc, char** argv) {
     run_test("treestack_qwen4_memory_budget_16_nodes", treestack_gumbo_tests::test_treestack_qwen4_memory_budget_16_nodes);
     run_test("treestack_invalid_trees_rejected", treestack_gumbo_tests::test_treestack_invalid_trees_rejected);
     run_test("gumbo_metal_rocm_host_tree_selection_and_verify_parity", treestack_gumbo_tests::test_gumbo_metal_rocm_host_tree_selection_and_verify_parity);
+    run_test("muse_glimmer_kvqsa_config_thresholds_and_bounds", muse_glimmer_kvqsa_tests::test_config_thresholds_and_bounds);
+    run_test("muse_glimmer_kvqsa_loader_roundtrip_and_validation", muse_glimmer_kvqsa_tests::test_loader_roundtrip_and_validation);
+    run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
+    run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
+    run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

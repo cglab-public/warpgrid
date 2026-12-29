@@ -1692,6 +1692,9 @@ int main(int argc, char** argv) {
     std::string draft_vocab_file;
     std::string draft_pca_head_path;
     std::string dflash2_dir;
+    std::string kvqsa_dir;
+    int kvqsa_topk = 2048;
+    int kvqsa_pin_recent = 0;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
     if (const char* ev = std::getenv("WARPGRID_MTP_DRAFT_VOCAB")) {
@@ -1856,6 +1859,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--draft-pca-head" && i + 1 < argc) draft_pca_head_path = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
+        else if (a == "--kvqsa-dir" && i + 1 < argc) kvqsa_dir = argv[++i];
+        else if (a == "--kvqsa-topk" && i + 1 < argc) kvqsa_topk = std::max(4, std::atoi(argv[++i]));
+        else if (a == "--kvqsa-pin-recent" && i + 1 < argc) kvqsa_pin_recent = std::max(0, std::atoi(argv[++i]));
         else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
         else if (a == "--mtp-draft-vocab" && i + 1 < argc) mtp_draft_vocab = std::max(0, std::stoi(argv[++i]));
         else if (a == "--dflash2-tree") dflash2_tree = true;
@@ -4334,6 +4340,9 @@ int main(int argc, char** argv) {
             mgmodel.tp_rank = tp_rank;
             mgmodel.tp_master = tp_master;
             mgmodel.disable_vision = disable_vision;
+            mgmodel.kvqsa_cfg.dir = kvqsa_dir;
+            mgmodel.kvqsa_cfg.top_k = kvqsa_topk;
+            mgmodel.kvqsa_cfg.pin_recent = kvqsa_pin_recent;
             const auto mg_opts = ink::resolve_muse_glimmer_dispatch(
                 ink::active_dispatch_backend(), max_chunk, max_chunk_explicit,
                 bench_mode, bench_prefill, draft_k, dflash2_dir, spec_ngram, no_graph,

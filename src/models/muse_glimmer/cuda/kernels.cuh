@@ -279,4 +279,69 @@ void launch_mg_rdma_wait_add_bf16(
     uint32_t* ctrl_abort,
     cudaStream_t stream);
 
+void launch_mg_kvqsa_q_norm(
+    __nv_bfloat16* q_idx,
+    const __nv_bfloat16* q_norm_w,
+    int T,
+    int idx_heads,
+    int idx_dim,
+    float eps,
+    cudaStream_t stream);
+
+void launch_mg_kvqsa_k_compress(
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* k_norm_w,
+    __nv_bfloat16* k_tail,
+    __nv_bfloat16* blk_cache,
+    __nv_bfloat16* tail_snaps,
+    int T,
+    int start_pos,
+    int idx_dim,
+    int compress_ratio,
+    int max_blocks,
+    float eps,
+    bool save_snaps,
+    cudaStream_t stream);
+
+void launch_mg_kvqsa_score_blocks(
+    const __nv_bfloat16* q_idx,
+    const __nv_bfloat16* blk_cache,
+    float* scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int n_pin,
+    cudaStream_t stream);
+
+void launch_mg_kvqsa_topk_blocks(
+    const float* scores,
+    int32_t* selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    cudaStream_t stream);
+
+void launch_mg_attn_gated_sparse(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* k_cache,
+    const __nv_bfloat16* v_cache,
+    const int32_t* sel_blocks,
+    __nv_bfloat16* out,
+    int T,
+    int start_pos,
+    int Hq,
+    int Hkv,
+    int HD,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    cudaStream_t stream);
+
 }

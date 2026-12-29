@@ -2,6 +2,7 @@
 #include "elastic_decode.hpp"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/kvqsa.hpp"
 #include "ngram_drafter.hpp"
 #include "pp_comm.hpp"
 #include "pp_wan_scheduler.hpp"
@@ -28,6 +29,7 @@ public:
     std::string tp_master;
     bool spec_ngram = false;
     bool disable_vision = false;
+    KvqsaConfig kvqsa_cfg;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -53,7 +55,7 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 4) override;
     void reset_cache(int slot_id = 0) override;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
-    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
+    int inplace_prefix_max_truncate() const { return kvqsa_cfg.enabled() ? 0 : inplace_max_trunc_; }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
 

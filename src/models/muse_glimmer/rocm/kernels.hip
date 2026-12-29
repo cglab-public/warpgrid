@@ -3619,4 +3619,379 @@ void launch_mg_add_inplace(
         dst, src, n);
 }
 
+__global__ void mg_kvqsa_q_norm_kernel(
+    __hip_bfloat16* __restrict__ q_idx,
+    const __hip_bfloat16* __restrict__ q_norm_w,
+    int T,
+    int idx_heads,
+    int idx_dim,
+    float eps) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    if (t >= T || h >= idx_heads || d >= idx_dim) return;
+    const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(idx_heads) + static_cast<size_t>(h)) *
+                        static_cast<size_t>(idx_dim);
+    const float v = __bfloat162float(q_idx[base + d]);
+    __shared__ float sh[128];
+    sh[d] = v * v;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (d < s && d + s < idx_dim) sh[d] += sh[d + s];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] / static_cast<float>(idx_dim) + eps);
+    q_idx[base + d] = __float2bfloat16(v * inv * __bfloat162float(q_norm_w[d]));
+}
+
+__global__ void mg_kvqsa_k_compress_kernel(
+    const __hip_bfloat16* __restrict__ k_raw,
+    const __hip_bfloat16* __restrict__ k_norm_w,
+    __hip_bfloat16* __restrict__ k_tail,
+    __hip_bfloat16* __restrict__ blk_cache,
+    __hip_bfloat16* __restrict__ tail_snaps,
+    int T,
+    int start_pos,
+    int idx_dim,
+    int compress_ratio,
+    int max_blocks,
+    float eps,
+    int save_snaps) {
+    const int d = threadIdx.x;
+    if (d >= idx_dim) return;
+    __shared__ float sh[128];
+    for (int t = 0; t < T; ++t) {
+        const int pos = start_pos + t;
+        const int r_slot = pos % compress_ratio;
+        k_tail[static_cast<size_t>(r_slot) * static_cast<size_t>(idx_dim) + d] =
+            k_raw[static_cast<size_t>(t) * static_cast<size_t>(idx_dim) + d];
+        __syncthreads();
+        if (save_snaps != 0 && tail_snaps != nullptr && t < 16) {
+            const size_t snap_base = static_cast<size_t>(t) * static_cast<size_t>(compress_ratio) *
+                                     static_cast<size_t>(idx_dim);
+            for (int r = 0; r < compress_ratio; ++r) {
+                tail_snaps[snap_base + static_cast<size_t>(r) * static_cast<size_t>(idx_dim) + d] =
+                    k_tail[static_cast<size_t>(r) * static_cast<size_t>(idx_dim) + d];
+            }
+        }
+        if (r_slot == compress_ratio - 1) {
+            float sum = 0.0f;
+            for (int r = 0; r < compress_ratio; ++r) {
+                sum += __bfloat162float(k_tail[static_cast<size_t>(r) * static_cast<size_t>(idx_dim) + d]);
+            }
+            const float mean_v = sum / static_cast<float>(compress_ratio);
+            sh[d] = mean_v * mean_v;
+            __syncthreads();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (d < s && d + s < idx_dim) sh[d] += sh[d + s];
+                __syncthreads();
+            }
+            const float inv = rsqrtf(sh[0] / static_cast<float>(idx_dim) + eps);
+            const int blk = pos / compress_ratio;
+            if (blk < max_blocks) {
+                blk_cache[static_cast<size_t>(blk) * static_cast<size_t>(idx_dim) + d] =
+                    __float2bfloat16(mean_v * inv * __bfloat162float(k_norm_w[d]));
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void mg_kvqsa_score_blocks_kernel(
+    const __hip_bfloat16* __restrict__ q_idx,
+    const __hip_bfloat16* __restrict__ blk_cache,
+    float* __restrict__ scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int n_pin) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T || b >= max_pin0) return;
+    const int pos = start_pos + t;
+    const int own = pos / compress_ratio;
+    const int pin0 = (own > n_pin) ? (own - n_pin) : 0;
+    if (b >= pin0) {
+        scores[static_cast<size_t>(t) * static_cast<size_t>(max_pin0) + b] = -FLT_MAX;
+        return;
+    }
+    const __hip_bfloat16* bk = blk_cache + static_cast<size_t>(b) * static_cast<size_t>(idx_dim);
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        const __hip_bfloat16* qh = q_idx + (static_cast<size_t>(t) * static_cast<size_t>(idx_heads) + h) *
+                                   static_cast<size_t>(idx_dim);
+        float dot = 0.0f;
+        for (int d = 0; d < idx_dim; ++d) {
+            dot += __bfloat162float(qh[d]) * __bfloat162float(bk[d]);
+        }
+        if (dot > 0.0f) total += dot;
+    }
+    scores[static_cast<size_t>(t) * static_cast<size_t>(max_pin0) + b] = total;
+}
+
+__global__ void mg_kvqsa_topk_blocks_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int compress_ratio,
+    int n_sel,
+    int n_pin) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+    const int pos = start_pos + t;
+    const int own = pos / compress_ratio;
+    const int pin0 = (own > n_pin) ? (own - n_pin) : 0;
+    int32_t* out = selected_blocks + static_cast<size_t>(t) * static_cast<size_t>(n_sel);
+
+    if (pin0 <= n_sel) {
+        for (int i = tid; i < n_sel; i += blockDim.x) {
+            out[i] = (i < pin0) ? i : -1;
+        }
+        return;
+    }
+
+    const float* row = scores + static_cast<size_t>(t) * static_cast<size_t>(max_pin0);
+    __shared__ float s_val[256];
+    __shared__ int s_cnt[256];
+
+    float lmin = FLT_MAX;
+    float lmax = -FLT_MAX;
+    for (int b = tid; b < pin0; b += blockDim.x) {
+        const float v = row[b];
+        if (v < lmin) lmin = v;
+        if (v > lmax) lmax = v;
+    }
+    s_val[tid] = lmin;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_val[tid + s] < s_val[tid]) s_val[tid] = s_val[tid + s];
+        __syncthreads();
+    }
+    float lo = s_val[0];
+    __syncthreads();
+    s_val[tid] = lmax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && s_val[tid + s] > s_val[tid]) s_val[tid] = s_val[tid + s];
+        __syncthreads();
+    }
+    float hi = s_val[0];
+    __syncthreads();
+
+    for (int it = 0; it < 24; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        int c = 0;
+        for (int b = tid; b < pin0; b += blockDim.x) {
+            if (row[b] >= mid) ++c;
+        }
+        s_cnt[tid] = c;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            __syncthreads();
+        }
+        if (s_cnt[0] >= n_sel) lo = mid;
+        else hi = mid;
+        __syncthreads();
+    }
+    const float thresh = lo;
+
+    __shared__ int s_wp;
+    if (tid == 0) s_wp = 0;
+    __syncthreads();
+    for (int b = tid; b < pin0; b += blockDim.x) {
+        if (row[b] > thresh) {
+            const int wp = atomicAdd(&s_wp, 1);
+            if (wp < n_sel) out[wp] = b;
+        }
+    }
+    __syncthreads();
+    if (s_wp < n_sel) {
+        for (int b = tid; b < pin0; b += blockDim.x) {
+            if (row[b] == thresh) {
+                const int wp = atomicAdd(&s_wp, 1);
+                if (wp < n_sel) out[wp] = b;
+            }
+        }
+    }
+    __syncthreads();
+    if (s_wp < n_sel) {
+        for (int b = tid; b < pin0; b += blockDim.x) {
+            if (row[b] < thresh) {
+                const int wp = atomicAdd(&s_wp, 1);
+                if (wp < n_sel) out[wp] = b;
+            }
+        }
+    }
+}
+
+__global__ void mg_attn_gated_sparse_kernel(
+    const __hip_bfloat16* __restrict__ q,
+    const __hip_bfloat16* __restrict__ gate,
+    const __hip_bfloat16* __restrict__ k_cache,
+    const __hip_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ sel_blocks,
+    __hip_bfloat16* __restrict__ out,
+    int T,
+    int start_pos,
+    int Hq,
+    int Hkv,
+    int HD,
+    int compress_ratio,
+    int n_sel,
+    int n_pin) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= Hq || t >= T) return;
+    const int tid = threadIdx.x;
+    const int pos = start_pos + t;
+    const int own = pos / compress_ratio;
+    const int pin0 = (own > n_pin) ? (own - n_pin) : 0;
+    const int eff_sel = (pin0 < n_sel) ? pin0 : n_sel;
+    const int eff_pin = own - pin0;
+    const int total_blocks = eff_sel + eff_pin + 1;
+
+    const int kv_head = h / (Hq / Hkv);
+    const size_t q_off = (static_cast<size_t>(t) * static_cast<size_t>(Hq) + h) * static_cast<size_t>(HD);
+    const int32_t* row_sel = sel_blocks + static_cast<size_t>(t) * static_cast<size_t>(n_sel);
+
+    const float scale = rsqrtf(static_cast<float>(HD));
+    const float qv = __bfloat162float(q[q_off + tid]) * scale;
+    __shared__ float s_dot[128];
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float o_v = 0.0f;
+
+    for (int bi = 0; bi < total_blocks; ++bi) {
+        int32_t blk_i = own;
+        if (bi < eff_sel) blk_i = row_sel[bi];
+        else if (bi < eff_sel + eff_pin) blk_i = pin0 + (bi - eff_sel);
+        if (blk_i < 0) continue;
+        const int tok0 = blk_i * compress_ratio;
+        const int tok_end = ((pos + 1) < (tok0 + compress_ratio)) ? (pos + 1) : (tok0 + compress_ratio);
+        for (int k = tok0; k < tok_end; ++k) {
+            const size_t off = (static_cast<size_t>(k) * static_cast<size_t>(Hkv) + kv_head) *
+                               static_cast<size_t>(HD);
+            s_dot[tid] = qv * __bfloat162float(k_cache[off + tid]);
+            __syncthreads();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (tid < s) s_dot[tid] += s_dot[tid + s];
+                __syncthreads();
+            }
+            const float dot = s_dot[0];
+            const float m_new = fmaxf(m_w, dot);
+            const float alpha = (m_w > -1e30f) ? expf(m_w - m_new) : 0.0f;
+            const float pv = expf(dot - m_new);
+            l_w = l_w * alpha + pv;
+            o_v = o_v * alpha + pv * __bfloat162float(v_cache[off + tid]);
+            m_w = m_new;
+            __syncthreads();
+        }
+    }
+
+    const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+    const float gv = __bfloat162float(gate[q_off + tid]);
+    const float sig = 1.0f / (1.0f + expf(-gv));
+    out[q_off + tid] = __float2bfloat16((o_v * inv_l) * sig);
+}
+
+void launch_mg_kvqsa_q_norm(
+    __hip_bfloat16* q_idx,
+    const __hip_bfloat16* q_norm_w,
+    int T,
+    int idx_heads,
+    int idx_dim,
+    float eps,
+    hipStream_t stream) {
+    if (T <= 0 || idx_heads <= 0 || idx_dim <= 0) return;
+    hipLaunchKernelGGL(
+        mg_kvqsa_q_norm_kernel, dim3(T, idx_heads), dim3(idx_dim), 0, stream,
+        q_idx, q_norm_w, T, idx_heads, idx_dim, eps);
+}
+
+void launch_mg_kvqsa_k_compress(
+    const __hip_bfloat16* k_raw,
+    const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* k_tail,
+    __hip_bfloat16* blk_cache,
+    __hip_bfloat16* tail_snaps,
+    int T,
+    int start_pos,
+    int idx_dim,
+    int compress_ratio,
+    int max_blocks,
+    float eps,
+    bool save_snaps,
+    hipStream_t stream) {
+    if (T <= 0 || idx_dim <= 0 || compress_ratio <= 0) return;
+    hipLaunchKernelGGL(
+        mg_kvqsa_k_compress_kernel, dim3(1), dim3(idx_dim), 0, stream,
+        k_raw, k_norm_w, k_tail, blk_cache, tail_snaps,
+        T, start_pos, idx_dim, compress_ratio, max_blocks, eps, save_snaps ? 1 : 0);
+}
+
+void launch_mg_kvqsa_score_blocks(
+    const __hip_bfloat16* q_idx,
+    const __hip_bfloat16* blk_cache,
+    float* scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int n_pin,
+    hipStream_t stream) {
+    if (T <= 0 || max_pin0 <= 0) return;
+    hipLaunchKernelGGL(
+        mg_kvqsa_score_blocks_kernel, dim3((max_pin0 + 127) / 128, T), dim3(128), 0, stream,
+        q_idx, blk_cache, scores, T, start_pos, max_pin0, idx_heads, idx_dim, compress_ratio, n_pin);
+}
+
+void launch_mg_kvqsa_topk_blocks(
+    const float* scores,
+    int32_t* selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    hipStream_t stream) {
+    if (T <= 0 || n_sel <= 0) return;
+    hipLaunchKernelGGL(
+        mg_kvqsa_topk_blocks_kernel, dim3(T), dim3(256), 0, stream,
+        scores, selected_blocks, T, start_pos, max_pin0, compress_ratio, n_sel, n_pin);
+}
+
+void launch_mg_attn_gated_sparse(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache,
+    const __hip_bfloat16* v_cache,
+    const int32_t* sel_blocks,
+    __hip_bfloat16* out,
+    int T,
+    int start_pos,
+    int Hq,
+    int Hkv,
+    int HD,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    hipStream_t stream) {
+    if (T <= 0 || Hq <= 0 || HD != 128) return;
+    hipLaunchKernelGGL(
+        mg_attn_gated_sparse_kernel, dim3(Hq, T), dim3(128), 0, stream,
+        q, gate, k_cache, v_cache, sel_blocks, out,
+        T, start_pos, Hq, Hkv, HD, compress_ratio, n_sel, n_pin);
+}
+
 }

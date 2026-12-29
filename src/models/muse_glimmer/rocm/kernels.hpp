@@ -200,4 +200,69 @@ void launch_mg_add_inplace(
     int n,
     hipStream_t stream);
 
+void launch_mg_kvqsa_q_norm(
+    __hip_bfloat16* q_idx,
+    const __hip_bfloat16* q_norm_w,
+    int T,
+    int idx_heads,
+    int idx_dim,
+    float eps,
+    hipStream_t stream);
+
+void launch_mg_kvqsa_k_compress(
+    const __hip_bfloat16* k_raw,
+    const __hip_bfloat16* k_norm_w,
+    __hip_bfloat16* k_tail,
+    __hip_bfloat16* blk_cache,
+    __hip_bfloat16* tail_snaps,
+    int T,
+    int start_pos,
+    int idx_dim,
+    int compress_ratio,
+    int max_blocks,
+    float eps,
+    bool save_snaps,
+    hipStream_t stream);
+
+void launch_mg_kvqsa_score_blocks(
+    const __hip_bfloat16* q_idx,
+    const __hip_bfloat16* blk_cache,
+    float* scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int n_pin,
+    hipStream_t stream);
+
+void launch_mg_kvqsa_topk_blocks(
+    const float* scores,
+    int32_t* selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    hipStream_t stream);
+
+void launch_mg_attn_gated_sparse(
+    const __hip_bfloat16* q,
+    const __hip_bfloat16* gate,
+    const __hip_bfloat16* k_cache,
+    const __hip_bfloat16* v_cache,
+    const int32_t* sel_blocks,
+    __hip_bfloat16* out,
+    int T,
+    int start_pos,
+    int Hq,
+    int Hkv,
+    int HD,
+    int compress_ratio,
+    int n_sel,
+    int n_pin,
+    hipStream_t stream);
+
 }

@@ -3422,3 +3422,368 @@ kernel void mg_vis_splice_image_rows_bf16(
     hidden[ulong(p.dst_row + r) * ulong(p.D) + ulong(d)] =
         img_embeds[ulong(p.src_row + r) * ulong(p.D) + ulong(d)];
 }
+
+struct MgKvqsaNormParams {
+    uint T;
+    uint idx_heads;
+    uint idx_dim;
+    float eps;
+};
+
+struct MgKvqsaCompressParams {
+    uint T;
+    uint start_pos;
+    uint idx_dim;
+    uint compress_ratio;
+    uint slot_id;
+    uint max_blocks;
+    float eps;
+    uint save_snaps;
+};
+
+struct MgKvqsaScoreParams {
+    uint T;
+    uint start_pos;
+    uint max_pin0;
+    uint idx_heads;
+    uint idx_dim;
+    uint compress_ratio;
+    uint n_pin;
+    uint slot_id;
+    uint max_blocks;
+};
+
+struct MgKvqsaTopkParams {
+    uint T;
+    uint start_pos;
+    uint max_pin0;
+    uint compress_ratio;
+    uint n_sel;
+    uint n_pin;
+};
+
+struct MgAttnSparseSplitKParams {
+    uint T;
+    uint start_pos;
+    uint Hq;
+    uint Hkv;
+    uint HD;
+    uint kv_cap;
+    uint slot_id;
+    ulong slot_stride;
+    uint num_splits;
+    uint compress_ratio;
+    uint n_sel;
+    uint n_pin;
+};
+
+kernel void mg_kvqsa_q_norm(
+    device bfloat* q_idx              [[buffer(0)]],
+    device const bfloat* q_norm_w     [[buffer(1)]],
+    constant MgKvqsaNormParams& p     [[buffer(2)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint d                            [[thread_index_in_threadgroup]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    uint t = tgid.x;
+    uint h = tgid.y;
+    if (t >= p.T || h >= p.idx_heads || d >= p.idx_dim) return;
+    ulong base = (ulong(t) * ulong(p.idx_heads) + ulong(h)) * ulong(p.idx_dim);
+    float v = float(q_idx[base + ulong(d)]);
+    float s_sg = simd_sum(v * v);
+    threadgroup float sh[4];
+    if (lane == 0u) sh[sg_id] = s_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = sh[0] + sh[1] + sh[2] + sh[3];
+    float inv = rsqrt(ss / float(p.idx_dim) + p.eps);
+    q_idx[base + ulong(d)] = bfloat(v * inv * float(q_norm_w[d]));
+}
+
+kernel void mg_kvqsa_k_compress(
+    device const bfloat* k_raw        [[buffer(0)]],
+    device const bfloat* k_norm_w     [[buffer(1)]],
+    device bfloat* k_tail             [[buffer(2)]],
+    device bfloat* blk_cache          [[buffer(3)]],
+    device bfloat* tail_snaps         [[buffer(4)]],
+    constant MgKvqsaCompressParams& p [[buffer(5)]],
+    uint d                            [[thread_index_in_threadgroup]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    if (d >= p.idx_dim) return;
+    ulong tail_base = ulong(p.slot_id) * ulong(p.compress_ratio) * ulong(p.idx_dim);
+    ulong blk_base = ulong(p.slot_id) * ulong(p.max_blocks) * ulong(p.idx_dim);
+    device bfloat* slot_tail = k_tail + tail_base;
+    device bfloat* slot_blk = blk_cache + blk_base;
+    threadgroup float sh[4];
+
+    for (uint t = 0u; t < p.T; ++t) {
+        uint pos = p.start_pos + t;
+        uint r_slot = pos % p.compress_ratio;
+        slot_tail[ulong(r_slot) * ulong(p.idx_dim) + ulong(d)] =
+            k_raw[ulong(t) * ulong(p.idx_dim) + ulong(d)];
+        threadgroup_barrier(mem_flags::mem_device);
+        if (p.save_snaps != 0u && t < 16u) {
+            ulong snap_off = (ulong(t) * ulong(p.compress_ratio)) * ulong(p.idx_dim);
+            for (uint r = 0u; r < p.compress_ratio; ++r) {
+                tail_snaps[snap_off + ulong(r) * ulong(p.idx_dim) + ulong(d)] =
+                    slot_tail[ulong(r) * ulong(p.idx_dim) + ulong(d)];
+            }
+        }
+        if (r_slot == p.compress_ratio - 1u) {
+            float sum = 0.0f;
+            for (uint r = 0u; r < p.compress_ratio; ++r) {
+                sum += float(slot_tail[ulong(r) * ulong(p.idx_dim) + ulong(d)]);
+            }
+            float mean_v = sum / float(p.compress_ratio);
+            float s_sg = simd_sum(mean_v * mean_v);
+            if (lane == 0u) sh[sg_id] = s_sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float ss = sh[0] + sh[1] + sh[2] + sh[3];
+            float inv = rsqrt(ss / float(p.idx_dim) + p.eps);
+            uint blk = pos / p.compress_ratio;
+            if (blk < p.max_blocks) {
+                slot_blk[ulong(blk) * ulong(p.idx_dim) + ulong(d)] =
+                    bfloat(mean_v * inv * float(k_norm_w[d]));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+kernel void mg_kvqsa_score_blocks(
+    device const bfloat* q_idx        [[buffer(0)]],
+    device const bfloat* blk_cache    [[buffer(1)]],
+    device float* scores              [[buffer(2)]],
+    constant MgKvqsaScoreParams& p    [[buffer(3)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint b = gid.x;
+    uint t = gid.y;
+    if (t >= p.T || b >= p.max_pin0) return;
+    uint pos = p.start_pos + t;
+    uint own = pos / p.compress_ratio;
+    uint pin0 = (own > p.n_pin) ? (own - p.n_pin) : 0u;
+    if (b >= pin0) {
+        scores[ulong(t) * ulong(p.max_pin0) + ulong(b)] = -FLT_MAX;
+        return;
+    }
+    ulong blk_base = (ulong(p.slot_id) * ulong(p.max_blocks) + ulong(b)) * ulong(p.idx_dim);
+    device const bfloat4* bk4 = reinterpret_cast<device const bfloat4*>(blk_cache + blk_base);
+    uint d4 = p.idx_dim >> 2u;
+    float total = 0.0f;
+    for (uint h = 0u; h < p.idx_heads; ++h) {
+        ulong q_base = (ulong(t) * ulong(p.idx_heads) + ulong(h)) * ulong(p.idx_dim);
+        device const bfloat4* q4 = reinterpret_cast<device const bfloat4*>(q_idx + q_base);
+        float dsum = 0.0f;
+        for (uint i = 0u; i < d4; ++i) {
+            dsum += dot(float4(q4[i]), float4(bk4[i]));
+        }
+        if (dsum > 0.0f) total += dsum;
+    }
+    scores[ulong(t) * ulong(p.max_pin0) + ulong(b)] = total;
+}
+
+kernel void mg_kvqsa_topk_blocks(
+    device const float* scores        [[buffer(0)]],
+    device int32_t* selected_blocks   [[buffer(1)]],
+    constant MgKvqsaTopkParams& p     [[buffer(2)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tg_size                      [[threads_per_threadgroup]])
+{
+    uint t = tgid;
+    if (t >= p.T) return;
+    uint pos = p.start_pos + t;
+    uint own = pos / p.compress_ratio;
+    uint pin0 = (own > p.n_pin) ? (own - p.n_pin) : 0u;
+    device int32_t* out = selected_blocks + ulong(t) * ulong(p.n_sel);
+
+    if (pin0 <= p.n_sel) {
+        for (uint i = tid; i < p.n_sel; i += tg_size) {
+            out[i] = (i < pin0) ? int32_t(i) : -1;
+        }
+        return;
+    }
+
+    device const float* row = scores + ulong(t) * ulong(p.max_pin0);
+    threadgroup float s_val[256];
+    threadgroup uint s_cnt[256];
+
+    float lmin = FLT_MAX;
+    float lmax = -FLT_MAX;
+    for (uint b = tid; b < pin0; b += tg_size) {
+        float v = row[b];
+        lmin = min(lmin, v);
+        lmax = max(lmax, v);
+    }
+    s_val[tid] = lmin;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_val[tid] = min(s_val[tid], s_val[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float lo = s_val[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_val[tid] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_val[tid] = max(s_val[tid], s_val[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float hi = s_val[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint it = 0u; it < 24u; ++it) {
+        float mid = 0.5f * (lo + hi);
+        uint c = 0u;
+        for (uint b = tid; b < pin0; b += tg_size) {
+            if (row[b] >= mid) ++c;
+        }
+        s_cnt[tid] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (s_cnt[0] >= p.n_sel) lo = mid;
+        else hi = mid;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float thresh = lo;
+
+    threadgroup atomic_uint s_wp;
+    if (tid == 0u) atomic_store_explicit(&s_wp, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < pin0; b += tg_size) {
+        if (row[b] > thresh) {
+            uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+            if (wp < p.n_sel) out[wp] = int32_t(b);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&s_wp, memory_order_relaxed) < p.n_sel) {
+        for (uint b = tid; b < pin0; b += tg_size) {
+            if (row[b] == thresh) {
+                uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+                if (wp < p.n_sel) out[wp] = int32_t(b);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&s_wp, memory_order_relaxed) < p.n_sel) {
+        for (uint b = tid; b < pin0; b += tg_size) {
+            if (row[b] < thresh) {
+                uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+                if (wp < p.n_sel) out[wp] = int32_t(b);
+            }
+        }
+    }
+}
+
+kernel void mg_attn_gated_sparse_decode_splitk(
+    device const bfloat* q             [[buffer(0)]],
+    device const bfloat* k_cache       [[buffer(1)]],
+    device const bfloat* v_cache       [[buffer(2)]],
+    device const int32_t* sel_blocks   [[buffer(3)]],
+    device float* sk_m                 [[buffer(4)]],
+    device float* sk_l                 [[buffer(5)]],
+    device float* sk_o                 [[buffer(6)]],
+    constant MgAttnSparseSplitKParams& p [[buffer(7)]],
+    uint3 tgid                         [[threadgroup_position_in_grid]],
+    uint sg_id                         [[simdgroup_index_in_threadgroup]],
+    uint lane                          [[thread_index_in_simdgroup]],
+    uint3 tpg3                         [[threads_per_threadgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    uint s = tgid.z;
+    if (h >= p.Hq || t >= p.T || s >= p.num_splits) return;
+
+    uint pos = p.start_pos + t;
+    uint own = pos / p.compress_ratio;
+    uint pin0 = (own > p.n_pin) ? (own - p.n_pin) : 0u;
+    uint eff_sel = min(pin0, p.n_sel);
+    uint eff_pin = own - pin0;
+    uint total_blocks = eff_sel + eff_pin + 1u;
+    uint chunk = (total_blocks + p.num_splits - 1u) / p.num_splits;
+    uint b_start = s * chunk;
+    uint b_end = min(total_blocks, b_start + chunk);
+
+    ulong out_idx = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(s);
+    if (b_start >= b_end) {
+        if (sg_id == 0u && lane == 0u) {
+            sk_m[out_idx] = -FLT_MAX;
+            sk_l[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    uint kv_head = h / (p.Hq / p.Hkv);
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    device const bfloat* kc = k_cache + base_slot;
+    device const bfloat* vc = v_cache + base_slot;
+    device const int32_t* row_sel = sel_blocks + ulong(t) * ulong(p.n_sel);
+
+    float scale2 = rsqrt(float(p.HD)) * 1.4426950408889634f;
+    uint n_sgs = tpg3.x >> 5u;
+    float4 q_reg = float4(reinterpret_cast<device const bfloat4*>(q + q_off)[lane]) * scale2;
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float4 o_reg = float4(0.0f);
+
+    for (uint bi = b_start + sg_id; bi < b_end; bi += n_sgs) {
+        int32_t blk_i = int32_t(own);
+        if (bi < eff_sel) {
+            blk_i = row_sel[bi];
+        } else if (bi < eff_sel + eff_pin) {
+            blk_i = int32_t(pin0 + (bi - eff_sel));
+        }
+        if (blk_i < 0) continue;
+        uint tok0 = uint(blk_i) * p.compress_ratio;
+        uint tok_end = min(pos + 1u, tok0 + p.compress_ratio);
+        for (uint k = tok0; k < tok_end; ++k) {
+            ulong off = (ulong(k) * ulong(p.Hkv) + ulong(kv_head)) * ulong(p.HD);
+            float4 kv = float4(reinterpret_cast<device const bfloat4*>(kc + off)[lane]);
+            float dot_v = simd_sum(dot(q_reg, kv));
+            float m_new = max(m_w, dot_v);
+            float alpha = (m_w > -1e30f) ? exp2(m_w - m_new) : 0.0f;
+            float pv = exp2(dot_v - m_new);
+            l_w = l_w * alpha + pv;
+            float4 vv = float4(reinterpret_cast<device const bfloat4*>(vc + off)[lane]);
+            o_reg = fma(float4(pv), vv, o_reg * alpha);
+            m_w = m_new;
+        }
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float sh_o[4 * 128];
+    if (lane == 0u) {
+        sh_m[sg_id] = m_w;
+        sh_l[sg_id] = l_w;
+    }
+    reinterpret_cast<threadgroup float4*>(sh_o)[sg_id * 32u + lane] = o_reg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float m_all = -FLT_MAX;
+        for (uint w = 0u; w < n_sgs; ++w) m_all = max(m_all, sh_m[w]);
+        float l_all = 0.0f;
+        float4 o_all = float4(0.0f);
+        for (uint w = 0u; w < n_sgs; ++w) {
+            if (sh_l[w] > 0.0f) {
+                float fac = exp2(sh_m[w] - m_all);
+                l_all += sh_l[w] * fac;
+                o_all = fma(float4(fac), reinterpret_cast<threadgroup float4*>(sh_o)[w * 32u + lane], o_all);
+            }
+        }
+        if (lane == 0u) {
+            sk_m[out_idx] = m_all;
+            sk_l[out_idx] = l_all;
+        }
+        reinterpret_cast<device float4*>(sk_o + out_idx * ulong(p.HD))[lane] = o_all;
+    }
+}
