@@ -291,6 +291,7 @@ public:
     std::string rank_cache_dir;
     std::string mtp_model_dir;
     std::string eagle3_path;
+    std::string draft_pca_head_path;
     int mtp_draft_vocab = -1;
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
@@ -304,6 +305,17 @@ public:
 
     cublasHandle_t cublas = nullptr;
     cudaStream_t stream = nullptr;
+    cudaStream_t moe_stream = nullptr;
+    cublasHandle_t moe_cublas = nullptr;
+    cudaEvent_t moe_fork_ev = nullptr;
+    cudaEvent_t moe_join_ev = nullptr;
+    bool dual_stream_moe = false;
+    int common_prefix_pages = 0;
+    __nv_bfloat16* d_mtp_pca_u = nullptr;
+    __nv_bfloat16* d_mtp_pca_v = nullptr;
+    __nv_bfloat16* d_mtp_pca_tmp = nullptr;
+    int mtp_pca_rank = 0;
+    int mtp_pca_rows = 0;
     int cold_fd = -1;
     std::string cold_file_path;
     std::vector<uint8_t> cold_stage_buf;
@@ -615,7 +627,7 @@ public:
                                    const std::vector<int32_t>& prompt_ids, int32_t image_token_id);
     bool vision_pixtral_preprocess() const { return true; }
     int vision_longest_edge() const { return cfg.vision.max_image_size > 0 ? cfg.vision.max_image_size : cfg.vision.image_size; }
-    void set_common_prefix_pages(int) {}
+    void set_common_prefix_pages(int pages) { common_prefix_pages = (pages >= 8) ? pages : 0; }
     void set_next_forward_is_prefill(bool) {}
     void set_prefill_tail_remaining(int) {}
     void spec_seed_history(int slot_id, const std::vector<int32_t>& toks) {
@@ -732,12 +744,17 @@ private:
     bool resolve_cold_slots(NemoChonkBlockWeights& bw, int tok_offset, int T_sub);
     void run_cold_moe_prefill(NemoChonkBlockWeights& bw, int T);
     void run_moe_routed_experts(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap = true, int e_start_override = -1, int e_count_override = -1);
+    void run_moe_routed_experts_on(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold, bool record_reap, int e_start_override, int e_count_override, cudaStream_t st);
+    bool can_use_dual_stream_moe(const NemoChonkBlockWeights& bw, int T, bool pool_early_routed) const;
+    void launch_dual_stream_shortcut_moe(NemoChonkBlockWeights& bw, int T, bool allow_prefill_cold);
     void maybe_quantize_mtp_nvfp4(NemoChonkLinearWeight& W);
     void copy_local_reap_profile(ReapProfileBuffer& out, bool reset);
     void allreduce_bf16(__nv_bfloat16* dev_buf, size_t count);
     void check_rdma_ok() const;
     void linear_proj(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y);
+    void linear_proj_on(int T, const __nv_bfloat16* x, const NemoChonkLinearWeight& W, __nv_bfloat16* y, cudaStream_t st, cublasHandle_t cb);
     void linear_bf16_to_f32(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K);
+    void linear_bf16_to_f32_on(int T, const __nv_bfloat16* x, const __nv_bfloat16* W, float* y, int N, int K, cudaStream_t st, cublasHandle_t cb);
     void lm_head_proj(int T, const __nv_bfloat16* x, float* y);
     void mtp_draft_lm_head_proj(int T, const __nv_bfloat16* x, float* y);
     void run_mtp_draft_argmax(const __nv_bfloat16* x, int32_t* d_out_tok);

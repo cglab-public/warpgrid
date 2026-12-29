@@ -490,7 +490,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
         return a.lexically_normal().string();
     };
     auto is_path_flag = [](const std::string& f) {
-        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" || f == "--eagle3" ||
+        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--draft-pca-head" || f == "--dflash2" || f == "--eagle3" ||
                f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
@@ -1686,6 +1686,7 @@ int main(int argc, char** argv) {
     std::string draft_model_path;
     bool spec_ngram = false;
     std::string draft_vocab_file;
+    std::string draft_pca_head_path;
     std::string dflash2_dir;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
@@ -1848,6 +1849,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
+        else if (a == "--draft-pca-head" && i + 1 < argc) draft_pca_head_path = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
         else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
         else if (a == "--mtp-draft-vocab" && i + 1 < argc) mtp_draft_vocab = std::max(0, std::stoi(argv[++i]));
@@ -2394,6 +2396,7 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --draft-pca-head <p>   Rank-r PCA draft lm_head (.safetensors/.wgpca, NemoChonk CUDA)\n"
                     "  --eagle3 <file>        EAGLE3-3Tap safetensors overlay for NemoChonk MTP\n"
                     "  --mtp-draft-vocab <N>  Quantized MTP draft shortlist vocab size (default 65536, 0=full)\n"
                     "  --dflash2-tree         Enable Tree-DFlash2 speculative verification (NemoChonk CUDA)\n"
@@ -4073,6 +4076,9 @@ int main(int argc, char** argv) {
             nmodel.mtp_model_dir = nc_opts.mtp_model_dir;
 #endif
             nmodel.eagle3_path = eagle3_path;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            nmodel.draft_pca_head_path = draft_pca_head_path;
+#endif
             nmodel.mtp_draft_vocab = mtp_draft_vocab;
             nmodel.draft_k = nc_opts.draft_k;
             nmodel.dflash2_tree = dflash2_tree;

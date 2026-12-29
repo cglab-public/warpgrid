@@ -83,6 +83,7 @@ inline const std::unordered_map<std::string, ConfigKeyKind>& config_key_schema()
         {"draft-k", ConfigKeyKind::Value},
         {"draft-model", ConfigKeyKind::Value},
         {"draft-vocab-file", ConfigKeyKind::Value},
+        {"draft-pca-head", ConfigKeyKind::Value},
         {"dflash2", ConfigKeyKind::Value},
         {"eagle3", ConfigKeyKind::Value},
         {"mtp-draft-vocab", ConfigKeyKind::Value},

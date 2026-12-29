@@ -70,7 +70,8 @@ void launch_nemochonk_indexer_score_topk(
     const uint32_t* d_tree_ancestor_mask = nullptr,
     const int32_t* block_tables = nullptr,
     int block_table_stride = 0,
-    int num_kv_blocks = 0);
+    int num_kv_blocks = 0,
+    int common_prefix_pages = 0);
 
 void launch_nemochonk_kv_fp8_cache_write(
     const __nv_bfloat16* k,

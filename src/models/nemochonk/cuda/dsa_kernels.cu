@@ -332,6 +332,185 @@ __global__ void nemochonk_indexer_score_warp_kernel(
     }
 }
 
+template <int kMaxHeads>
+__global__ void nemochonk_indexer_score_grouped_warp_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_scaled,
+    const uint8_t* __restrict__ k_cache,
+    float* __restrict__ score_scratch,
+    int Tt,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int n_heads,
+    int topk,
+    int max_seq_len,
+    const int32_t* __restrict__ d_slots,
+    const int32_t* __restrict__ block_tables,
+    int block_table_stride,
+    int num_kv_blocks,
+    int common_prefix_pages) {
+    constexpr int kGroupRows = 4;
+    const int group_t0 = blockIdx.y * kGroupRows;
+    const int g_cnt = (Tt - group_t0 < kGroupRows) ? (Tt - group_t0) : kGroupRows;
+    if (g_cnt <= 0) return;
+
+    __shared__ float s_q[kGroupRows][kMaxHeads][128];
+    __shared__ float s_w[kGroupRows][kMaxHeads];
+    __shared__ int s_scan_len[kGroupRows];
+    __shared__ int s_active[kGroupRows];
+    __shared__ int s_max_scan_len;
+    __shared__ int s_any_active;
+
+    if (threadIdx.x == 0) {
+        int base_pos = d_pos ? d_pos[0] : start_pos;
+        int max_sl = 0;
+        int any_act = 0;
+        for (int g = 0; g < g_cnt; ++g) {
+            int t = group_t0 + g;
+            if (d_slots && d_slots[t] < 0) {
+                s_active[g] = 0;
+                s_scan_len[g] = 0;
+                continue;
+            }
+            int pos = (d_slots && d_pos) ? d_pos[t] : (base_pos + t);
+            int sl = pos + 1;
+            int act = (sl > topk) ? 1 : 0;
+            s_active[g] = act;
+            s_scan_len[g] = sl;
+            if (act) {
+                any_act = 1;
+                if (sl > max_sl) max_sl = sl;
+            }
+        }
+        s_max_scan_len = max_sl;
+        s_any_active = any_act;
+    }
+    __syncthreads();
+
+    if (!s_any_active) return;
+
+    const int total_q = n_heads * 128;
+    for (int g = 0; g < g_cnt; ++g) {
+        if (!s_active[g]) continue;
+        int t = group_t0 + g;
+        const uint8_t* q_base = q_fp8 + (int64_t)t * n_heads * 128;
+        const float* w_base = w_scaled + (int64_t)t * n_heads;
+        for (int idx = threadIdx.x; idx < total_q; idx += blockDim.x) {
+            int h = idx >> 7;
+            int c = idx & 127;
+            s_q[g][h][c] = dsa_fp8_e4m3_to_f32(q_base[idx]);
+        }
+        if (threadIdx.x < n_heads) {
+            s_w[g][threadIdx.x] = w_base[threadIdx.x];
+        }
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int max_sl = s_max_scan_len;
+
+    const int32_t* bts[kGroupRows];
+    #pragma unroll
+    for (int g = 0; g < kGroupRows; ++g) {
+        bts[g] = (g < g_cnt && s_active[g])
+            ? nc_block_table_for(block_tables, block_table_stride, d_slots, group_t0 + g)
+            : nullptr;
+    }
+
+    for (int blk = blockIdx.x; blk * 16 < max_sl; blk += gridDim.x) {
+        const int page = blk >> 2;
+        int32_t shared_phys = -1;
+        if (page < common_prefix_pages && page < block_table_stride) {
+            bool all_same = true;
+            for (int g = 0; g < g_cnt; ++g) {
+                if (!s_active[g]) continue;
+                int32_t p = bts[g] ? bts[g][page] : -1;
+                if (p < 0 || p >= num_kv_blocks) {
+                    all_same = false;
+                    break;
+                }
+                if (shared_phys < 0) {
+                    shared_phys = p;
+                } else if (p != shared_phys) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (!all_same) shared_phys = -1;
+        }
+
+        const int j_base = blk * 16 + warp;
+        if (shared_phys >= 0) {
+            const uint8_t* page_base = k_cache + (int64_t)shared_phys * kNemoChonkKvBlockSize * kNemoChonkIndexerRowBytes;
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int j = j_base + step * 4;
+                if (j >= max_sl) break;
+                const uint8_t* k_row = page_base + (int64_t)(j & 63) * kNemoChonkIndexerRowBytes;
+                uint32_t k_pack = *reinterpret_cast<const uint32_t*>(k_row + lane * 4);
+                float k0 = dsa_fp8_e4m3_to_f32((uint8_t)(k_pack & 0xFFu));
+                float k1 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 8) & 0xFFu));
+                float k2 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 16) & 0xFFu));
+                float k3 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 24) & 0xFFu));
+                float s_k = *reinterpret_cast<const float*>(k_row + 128);
+
+                #pragma unroll
+                for (int g = 0; g < kGroupRows; ++g) {
+                    if (g >= g_cnt || !s_active[g] || j >= s_scan_len[g]) continue;
+                    float total = 0.0f;
+                    for (int h = 0; h < n_heads; ++h) {
+                        const float* qh = s_q[g][h] + lane * 4;
+                        float dot = fmaf(qh[0], k0, fmaf(qh[1], k1, fmaf(qh[2], k2, qh[3] * k3)));
+                        float val = dsa_warp_sum(dot) * s_k;
+                        if (val > 0.0f) {
+                            total = fmaf(s_w[g][h], val, total);
+                        }
+                    }
+                    if (lane == 0) {
+                        score_scratch[(int64_t)(group_t0 + g) * max_seq_len + j] = total;
+                    }
+                }
+            }
+        } else {
+            for (int g = 0; g < g_cnt; ++g) {
+                if (!s_active[g]) continue;
+                const int sl = s_scan_len[g];
+                const int32_t* bt = bts[g];
+                #pragma unroll
+                for (int step = 0; step < 4; ++step) {
+                    const int j = j_base + step * 4;
+                    if (j >= sl) break;
+                    const uint8_t* k_row = nc_cache_row(k_cache, bt, j, kNemoChonkIndexerRowBytes, block_table_stride, num_kv_blocks);
+                    if (!k_row) {
+                        if (lane == 0) score_scratch[(int64_t)(group_t0 + g) * max_seq_len + j] = -1e30f;
+                        continue;
+                    }
+                    uint32_t k_pack = *reinterpret_cast<const uint32_t*>(k_row + lane * 4);
+                    float k0 = dsa_fp8_e4m3_to_f32((uint8_t)(k_pack & 0xFFu));
+                    float k1 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 8) & 0xFFu));
+                    float k2 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 16) & 0xFFu));
+                    float k3 = dsa_fp8_e4m3_to_f32((uint8_t)((k_pack >> 24) & 0xFFu));
+                    float s_k = *reinterpret_cast<const float*>(k_row + 128);
+
+                    float total = 0.0f;
+                    for (int h = 0; h < n_heads; ++h) {
+                        const float* qh = s_q[g][h] + lane * 4;
+                        float dot = fmaf(qh[0], k0, fmaf(qh[1], k1, fmaf(qh[2], k2, qh[3] * k3)));
+                        float val = dsa_warp_sum(dot) * s_k;
+                        if (val > 0.0f) {
+                            total = fmaf(s_w[g][h], val, total);
+                        }
+                    }
+                    if (lane == 0) {
+                        score_scratch[(int64_t)(group_t0 + g) * max_seq_len + j] = total;
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void nemochonk_indexer_score_kernel(
     const uint8_t* __restrict__ q_fp8,
     const float* __restrict__ w_scaled,
@@ -1161,13 +1340,12 @@ void launch_nemochonk_indexer_score_topk(
     const uint32_t* d_tree_ancestor_mask,
     const int32_t* block_tables,
     int block_table_stride,
-    int num_kv_blocks) {
+    int num_kv_blocks,
+    int common_prefix_pages) {
     nc_check_block_table_args(block_tables, num_kv_blocks);
     if (d_pos && score_rows > 0 && T > score_rows) {
         throw std::runtime_error("nemochonk DSA: per-position verify needs score_rows >= T");
     }
-    // Tiling offsets d_pos/d_slots by t0, which is only valid when they are per-row arrays.
-    // The verify/tree paths pass a single position, so never tile those (their T is tiny anyway).
     const int rows = d_pos ? T : ((score_rows > 0) ? score_rows : T);
     const int kMaxIndexerScoreBlocks = 1024;
     for (int t0 = 0; t0 < T; t0 += rows) {
@@ -1184,10 +1362,25 @@ void launch_nemochonk_indexer_score_topk(
             if (head_dim == 128 && n_heads > 0 && n_heads <= 16) {
                 int gx = (max_pos + 31) / 32;
                 if (gx > kMaxIndexerScoreBlocks) gx = kMaxIndexerScoreBlocks;
-                dim3 score_grid(gx, Tt);
-                nemochonk_indexer_score_warp_kernel<<<score_grid, 128, 0, stream>>>(
-                    q_t, w_t, k_cache, score_scratch, start_t, pos_t, n_heads, topk, max_seq_len,
-                    k_cache_ptrs, slots_t, mask_t, block_tables, block_table_stride, num_kv_blocks);
+                if (Tt >= 2 && block_tables != nullptr && common_prefix_pages >= 8 && mask_t == nullptr) {
+                    int gx_grp = (max_pos + 15) / 16;
+                    if (gx_grp > kMaxIndexerScoreBlocks) gx_grp = kMaxIndexerScoreBlocks;
+                    dim3 score_grid(gx_grp, (Tt + 3) / 4);
+                    if (n_heads <= 4) {
+                        nemochonk_indexer_score_grouped_warp_kernel<4><<<score_grid, 128, 0, stream>>>(
+                            q_t, w_t, k_cache, score_scratch, Tt, start_t, pos_t, n_heads, topk, max_seq_len,
+                            slots_t, block_tables, block_table_stride, num_kv_blocks, common_prefix_pages);
+                    } else {
+                        nemochonk_indexer_score_grouped_warp_kernel<16><<<score_grid, 128, 0, stream>>>(
+                            q_t, w_t, k_cache, score_scratch, Tt, start_t, pos_t, n_heads, topk, max_seq_len,
+                            slots_t, block_tables, block_table_stride, num_kv_blocks, common_prefix_pages);
+                    }
+                } else {
+                    dim3 score_grid(gx, Tt);
+                    nemochonk_indexer_score_warp_kernel<<<score_grid, 128, 0, stream>>>(
+                        q_t, w_t, k_cache, score_scratch, start_t, pos_t, n_heads, topk, max_seq_len,
+                        k_cache_ptrs, slots_t, mask_t, block_tables, block_table_stride, num_kv_blocks);
+                }
             } else {
                 int gx = (max_pos + 127) / 128;
                 if (gx > kMaxIndexerScoreBlocks) gx = kMaxIndexerScoreBlocks;

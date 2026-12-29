@@ -19022,6 +19022,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_openai_sampling_parity.inc"
 #include "test_nemochonk_paged_kv.inc"
 #include "test_jinja_template.inc"
+#include "test_nemochonk_pca_and_dsa.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -48142,6 +48143,7 @@ int main(int argc, char** argv) {
     run_test("jinja_golden_chatml_and_llama3", jinja_template_tests::test_jinja_golden_chatml_and_llama3);
     run_test("jinja_golden_dory2_multiturn_tools", jinja_template_tests::test_jinja_golden_dory2_multiturn_tools);
     run_test("jinja_tokenizer_autodiscovery_and_config_flag", jinja_template_tests::test_jinja_tokenizer_autodiscovery_and_config_flag);
+    run_test("nemochonk_pca_lm_head_loader_and_config", test_nemochonk_pca_lm_head_loader_and_config);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

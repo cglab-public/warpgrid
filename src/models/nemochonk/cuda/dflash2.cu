@@ -2,6 +2,7 @@
 #include "cuda/kernels_exl3.cuh"
 #include "exl3_format.hpp"
 #include "models/inkling/cuda/kernels.cuh"
+#include "pca_lm_head.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -37,8 +38,51 @@ void NemoChonkDFlash2Cuda::linear_proj(
     engine.bf16_linear(X, W_bf16, Y, M, N, K);
 }
 
+void launch_nemochonk_pca_lm_head_f32(
+    cublasHandle_t cublas,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* u_bf16,
+    const __nv_bfloat16* v_bf16,
+    __nv_bfloat16* tmp_bf16,
+    float* y_f32,
+    int M,
+    int H,
+    int V,
+    int r) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasStatus_t s1 = cublasGemmEx(
+        cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        r, M, H,
+        &alpha,
+        u_bf16, CUDA_R_16BF, r,
+        x, CUDA_R_16BF, H,
+        &beta,
+        tmp_bf16, CUDA_R_16BF, r,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (s1 != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("NemoChonk PCA lm_head U cuBLAS error: " + std::to_string((int)s1));
+    }
+    cublasStatus_t s2 = cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        V, M, r,
+        &alpha,
+        v_bf16, CUDA_R_16BF, r,
+        tmp_bf16, CUDA_R_16BF, r,
+        &beta,
+        y_f32, CUDA_R_32F, V,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (s2 != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("NemoChonk PCA lm_head V cuBLAS error: " + std::to_string((int)s2));
+    }
+}
+
 void NemoChonkDFlash2Cuda::lm_head_f32(const __nv_bfloat16* X, float* Y, int M, cudaStream_t st) {
     const int D = cfg.hidden_size;
+    if (pca_rank > 0 && d_pca_u && d_pca_v && d_pca_tmp) {
+        launch_nemochonk_pca_lm_head_f32(cublas, X, d_pca_u, d_pca_v, d_pca_tmp, Y, M, D, hot_vocab, pca_rank);
+        return;
+    }
     if (target_lm_exl3_trellis) {
         cuda_exl3::launch_exl3_gemv_from_bf16(
             reinterpret_cast<const uint16_t*>(X), target_lm_exl3_trellis, target_lm_exl3_suh, target_lm_exl3_svh,
@@ -96,7 +140,8 @@ void NemoChonkDFlash2Cuda::load(
     int vocab_start,
     bool draft_nvfp4,
     std::function<void(__nv_bfloat16*, size_t, cudaStream_t)> allreduce_bf16_fn,
-    std::function<void(const float*, float*, size_t, cudaStream_t)> in_allgather_f32_fn) {
+    std::function<void(const float*, float*, size_t, cudaStream_t)> in_allgather_f32_fn,
+    const std::string& draft_pca_head_path) {
     target_lm_bf16 = lm_bf16;
     target_lm_fp8 = lm_fp8;
     target_lm_scale_f32 = lm_scale_f32;
@@ -341,6 +386,28 @@ void NemoChonkDFlash2Cuda::load(
     use_cuda_graph = engine.use_cuda_graph;
 
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)cfg.block_size * (size_t)hot_vocab));
+    d_pca_u = nullptr;
+    d_pca_v = nullptr;
+    d_pca_tmp = nullptr;
+    pca_rank = 0;
+    if (!draft_pca_head_path.empty()) {
+        auto pca = load_pca_lm_head(draft_pca_head_path, cfg.hidden_size, target_vocab_size);
+        pca_rank = pca.rank;
+        const size_t u_bytes = (size_t)cfg.hidden_size * (size_t)pca_rank * sizeof(uint16_t);
+        const size_t v_slice_elems = (size_t)hot_vocab * (size_t)pca_rank;
+        const size_t v_slice_bytes = v_slice_elems * sizeof(uint16_t);
+        const size_t v_off_elems = (size_t)target_vocab_start * (size_t)pca_rank;
+        if (v_off_elems + v_slice_elems > pca.v_bf16.size()) {
+            throw std::runtime_error("NemoChonk DFlash2 PCA lm_head: vocab slice out of range");
+        }
+        d_pca_u = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(u_bytes));
+        d_pca_v = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc(v_slice_bytes));
+        d_pca_tmp = reinterpret_cast<__nv_bfloat16*>(engine.gpu_alloc((size_t)cfg.block_size * (size_t)pca_rank * sizeof(__nv_bfloat16)));
+        if (cudaMemcpy(d_pca_u, pca.u_bf16.data(), u_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_pca_v, pca.v_bf16.data() + v_off_elems, v_slice_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            throw std::runtime_error("NemoChonk DFlash2 PCA lm_head: cudaMemcpy failed");
+        }
+    }
     if (has_exl3_lm) {
         d_exl3_xh = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)cfg.block_size * (size_t)cfg.hidden_size));
         if (!target_lm_exl3_n_major && hot_vocab < target_vocab_local) {
@@ -369,8 +436,8 @@ void NemoChonkDFlash2Cuda::load(
 
     loaded = true;
     fprintf(stderr,
-            "[warpgrid] NemoChonk DFlash2 CUDA loaded (rank=%d/%d, nvfp4=%d, %d layers, D=%d, I=%d/%d, H=%d/%d, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
-            tp_rank, tp_size, use_nvfp4 ? 1 : 0, cfg.num_layers, cfg.hidden_size,
+            "[warpgrid] NemoChonk DFlash2 CUDA loaded (rank=%d/%d, nvfp4=%d, pca_rank=%d, %d layers, D=%d, I=%d/%d, H=%d/%d, block=%d, mask=%d, conv_k=%d, top_k=%d, hot_vocab=%d, swa_srv=%d)\n",
+            tp_rank, tp_size, use_nvfp4 ? 1 : 0, pca_rank, cfg.num_layers, cfg.hidden_size,
             engine.tp_plan.inter_local, cfg.intermediate_size,
             engine.tp_plan.n_q_heads_local, engine.tp_plan.n_kv_heads_local,
             cfg.block_size, cfg.mask_token_id, cfg.conv_kernel_size, cfg.selector_top_k, hot_vocab, swa_window);

@@ -96,6 +96,18 @@ inline void launch_ncdf_topk(
     dflash2_cuda::launch_topk_f32(logits, top_vals, top_ids, nullptr, M, V, K, stream);
 }
 
+void launch_nemochonk_pca_lm_head_f32(
+    cublasHandle_t cublas,
+    const __nv_bfloat16* x,
+    const __nv_bfloat16* u_bf16,
+    const __nv_bfloat16* v_bf16,
+    __nv_bfloat16* tmp_bf16,
+    float* y_f32,
+    int M,
+    int H,
+    int V,
+    int r);
+
 class NemoChonkDFlash2Cuda {
 public:
     DFlash2CudaEngine engine;
@@ -133,6 +145,10 @@ public:
 
     float* d_logits_f32 = nullptr;
     float* d_exl3_xh = nullptr;
+    __nv_bfloat16* d_pca_u = nullptr;
+    __nv_bfloat16* d_pca_v = nullptr;
+    __nv_bfloat16* d_pca_tmp = nullptr;
+    int pca_rank = 0;
     float* d_local_top_v = nullptr;
     int32_t* d_local_top_i = nullptr;
     float* d_topk_send_f32 = nullptr;
@@ -165,7 +181,8 @@ public:
               int vocab_start = 0,
               bool draft_nvfp4 = false,
               std::function<void(__nv_bfloat16*, size_t, cudaStream_t)> allreduce_bf16_fn = nullptr,
-              std::function<void(const float*, float*, size_t, cudaStream_t)> in_allgather_f32_fn = nullptr);
+              std::function<void(const float*, float*, size_t, cudaStream_t)> in_allgather_f32_fn = nullptr,
+              const std::string& draft_pca_head_path = "");
 
     void reset_slot(int slot_id);
     void store_context_kv(const __nv_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);
