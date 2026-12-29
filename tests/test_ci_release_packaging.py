@@ -51,7 +51,8 @@ class MacosCiOptimizationTest(unittest.TestCase):
     def test_macos_jobs_have_explicit_timeouts(self):
         jobs = self.ci["jobs"]
         self.assertGreaterEqual(jobs["macos-host"].get("timeout-minutes", 0), 25)
-        self.assertGreaterEqual(jobs["macos-coverage"].get("timeout-minutes", 0), 25)
+        self.assertGreaterEqual(jobs["macos-coverage"].get("timeout-minutes", 0), 35)
+        self.assertGreaterEqual(jobs["linux-asan"].get("timeout-minutes", 0), 45)
 
     def test_macos_jobs_enable_ccache_and_parallel_make(self):
         jobs = self.ci["jobs"]
@@ -64,7 +65,8 @@ class MacosCiOptimizationTest(unittest.TestCase):
                     any(u.startswith("actions/cache@") for u in uses),
                     f"{name} must configure actions/cache for ccache",
                 )
-                self.assertIn("ccache", cmds)
+                self.assertIn("ccache clang++", cmds)
+                self.assertNotIn("xcrun --find", cmds)
                 self.assertIn("hw.ncpu", cmds)
 
     def test_macos_coverage_serializes_after_macos_host(self):

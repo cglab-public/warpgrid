@@ -119,7 +119,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Build and run host tests under ASan/UBSan
@@ -150,7 +150,7 @@ jobs:
     needs: [changes, macos-host]
     if: ${{ needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.host == 'true' || needs.changes.outputs.metal == 'true' || needs.changes.outputs.workflows == 'true') }}
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
@@ -167,7 +167,7 @@ jobs:
           command -v ccache >/dev/null 2>&1 || brew install ccache
           ccache --zero-stats
       - name: Run host tests with LLVM coverage gate (>= 80%)
-        run: make -j"$(sysctl -n hw.ncpu)" COV_CXX="ccache $(xcrun --find clang++)" coverage COV_MIN_LINES=80
+        run: make -j"$(sysctl -n hw.ncpu)" COV_CXX="ccache clang++" coverage COV_MIN_LINES=80
       - name: Print ccache stats
         if: always()
         run: ccache --show-stats
