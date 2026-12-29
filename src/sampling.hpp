@@ -578,8 +578,10 @@ struct DFlash2SelectParams {
     int32_t use_gumbo = 0;
 };
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDACC__)
 #define WARPGRID_GUMBO_HD __host__ __device__ __forceinline__
+#elif defined(__HIPCC__)
+#define WARPGRID_GUMBO_HD __host__ __device__ inline __attribute__((always_inline))
 #else
 #define WARPGRID_GUMBO_HD inline
 #endif
