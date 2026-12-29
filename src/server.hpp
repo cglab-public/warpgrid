@@ -631,7 +631,7 @@ class OpenAIServer : public HttpServerBase {
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
                 if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
-                if (r->cancelled.load(std::memory_order_relaxed)) {
+                if (r->check_cancelled()) {
                     // No rescue here: prefill never started, so r->pos is still 0.
                     finish_active_at(idx);
                     continue;
@@ -932,7 +932,7 @@ class OpenAIServer : public HttpServerBase {
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
-                if (r->cancelled.load(std::memory_order_relaxed)) {
+                if (r->check_cancelled()) {
                     rescue_prefill_checkpoint(r);
                     finish_active_at(idx);
                     continue;
@@ -2203,7 +2203,7 @@ class OpenAIServer : public HttpServerBase {
                 }
                 for (int k = (int)batch_idx.size() - 1; k >= 0; --k) {
                     auto& r = active[batch_idx[k]];
-                    if (r->cancelled.load(std::memory_order_relaxed)) {
+                    if (r->check_cancelled()) {
                         finish_active_at(batch_idx[k]);
                         batch_idx.erase(batch_idx.begin() + k);
                         for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
@@ -2336,7 +2336,7 @@ class OpenAIServer : public HttpServerBase {
                         const int64_t ltag = (r->num_loops > 0) ? (static_cast<int64_t>(r->num_loops) << 32) : 0;
                         slot_inplace_toks[r->slot_id].push_back(static_cast<int64_t>(h_toks[b]) ^ ltag);
                     }
-                    if (r->cancelled) {
+                    if (r->check_cancelled()) {
                         r->mark_done();
                         release_slot(r->slot_id);
                         active.erase(active.begin() + (ptrdiff_t)ai);
@@ -2542,6 +2542,13 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
         auto st = std::make_shared<RequestState>();
+        st->client_fd.store(fd, std::memory_order_relaxed);
+        struct ClientFdGuard {
+            std::shared_ptr<RequestState> req;
+            ~ClientFdGuard() {
+                if (req) req->client_fd.store(kInvalidSocket, std::memory_order_relaxed);
+            }
+        } client_fd_guard{st};
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         st->num_loops = requested_loops;
         auto sp = parse_sampling_params(
@@ -3100,12 +3107,13 @@ class OpenAIServer : public HttpServerBase {
         ChannelRepetitionLoopDetector loop_detector;
         double ttft_ms = 0.0;
         bool got_first = false;
+        const int poll_ms = (ka_ms > 0) ? std::min(ka_ms, kClientDisconnectPollMs) : kClientDisconnectPollMs;
         while (client_ok) {
             int32_t tid = -1;
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                woke = st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms),
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(poll_ms),
                                        [&]() { return !st->tokens.empty() || st->finished; });
                 if (woke) {
                     if (st->tokens.empty()) break;
@@ -3114,8 +3122,16 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
             if (!woke) {
-                client_ok = maybe_keepalive();
+                if (is_socket_write_broken(fd)) {
+                    client_ok = false;
+                } else {
+                    client_ok = maybe_keepalive();
+                }
                 continue;
+            }
+            if (!stream && is_socket_write_broken(fd)) {
+                client_ok = false;
+                break;
             }
             if (!got_first) {
                 got_first = true;
@@ -3465,7 +3481,7 @@ class OpenAIServer : public HttpServerBase {
             }
         };
 
-        if (!client_ok) {
+        if (!client_ok || st->client_disconnected.load(std::memory_order_relaxed)) {
             st->cancelled.store(true, std::memory_order_relaxed);
             sched_cv_.notify_one();
             st->wait_until_finished(stop_worker_);
@@ -3633,6 +3649,13 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
         auto st = std::make_shared<RequestState>();
+        st->client_fd.store(fd, std::memory_order_relaxed);
+        struct ClientFdGuard {
+            std::shared_ptr<RequestState> req;
+            ~ClientFdGuard() {
+                if (req) req->client_fd.store(kInvalidSocket, std::memory_order_relaxed);
+            }
+        } client_fd_guard{st};
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         st->num_loops = requested_loops;
         auto sp = parse_sampling_params(
@@ -3708,22 +3731,27 @@ class OpenAIServer : public HttpServerBase {
             return ok;
         };
 
+        const int cmpl_poll_ms = (ka_ms > 0) ? std::min(ka_ms, kClientDisconnectPollMs) : kClientDisconnectPollMs;
         while (client_ok && !stop_triggered) {
             std::deque<int32_t> batch;
             bool is_done = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                if (ka_ms > 0 && stream) {
-                    st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms), [&]() {
-                        return !st->tokens.empty() || st->finished;
-                    });
-                } else {
-                    st->cv.wait(lk, [&]() { return !st->tokens.empty() || st->finished; });
-                }
+                st->cv.wait_for(lk, std::chrono::milliseconds(cmpl_poll_ms), [&]() {
+                    return !st->tokens.empty() || st->finished;
+                });
                 batch.swap(st->tokens);
                 is_done = st->finished;
             }
+            if (batch.empty() && !is_done && is_socket_write_broken(fd)) {
+                client_ok = false;
+                break;
+            }
             for (int32_t tid : batch) {
+                if (!stream && is_socket_write_broken(fd)) {
+                    client_ok = false;
+                    break;
+                }
                 if (!got_first_tok) {
                     got_first_tok = true;
                     ttft_ms = std::chrono::duration<double, std::milli>(
@@ -3795,7 +3823,7 @@ class OpenAIServer : public HttpServerBase {
             }
         };
 
-        if (!client_ok) {
+        if (!client_ok || st->client_disconnected.load(std::memory_order_relaxed)) {
             st->cancelled.store(true, std::memory_order_relaxed);
             sched_cv_.notify_one();
             st->wait_until_finished(stop_worker_);

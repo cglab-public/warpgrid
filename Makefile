@@ -6,13 +6,13 @@ _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
 COMMON_HDRS := src/anthropic_api.hpp src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/nemochonk/config.hpp src/models/nemochonk/mtp_shortlist.hpp src/models/ergo/hicache.hpp src/models/muse_glimmer/config.hpp src/models/glm_loop/config.hpp src/models/glm_loop/reference.hpp src/models/hy4_flash/config.hpp src/models/hy4_flash/batch_plan.hpp src/models/hy4_flash/dfly_config.hpp src/models/hy4_flash/dfly_reference.hpp src/models/hy4_flash/reference.hpp src/models/dory2/config.hpp src/models/dory2/reference.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp src/metal/gguf_metal.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/edit_copy_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/vision.hpp src/models/muse_glimmer/vision.hpp
-COMMON_HDRS += src/expert_offload.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/cuda/exl3_moe_det.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/reap_profile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp src/fitq_format.hpp src/fitq2_format.hpp src/fitq2_loader.hpp src/fitq_loader.hpp src/ct_int4_format.hpp src/models/qwen4/fitq_weights.hpp src/dflash2/config.hpp src/dspark_sampled_chain.hpp src/elastic_decode.hpp src/warplink_ws.hpp src/pp_comm.hpp src/pp_wan_scheduler.hpp src/ha_proxy.hpp src/dsml_stream.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp
+COMMON_HDRS += src/expert_offload.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/cuda/exl3_moe_det.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/reap_profile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp src/fitq_format.hpp src/fitq2_format.hpp src/fitq2_loader.hpp src/fitq_loader.hpp src/ct_int4_format.hpp src/models/qwen4/fitq_weights.hpp src/dflash2/config.hpp src/dspark_sampled_chain.hpp src/elastic_decode.hpp src/warplink_ws.hpp src/pp_comm.hpp src/pp_wan_scheduler.hpp src/ha_proxy.hpp src/dsml_stream.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp src/config_file.hpp src/metal/metallib_decompress.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
 CXXFLAGS := -O3 -std=c++20 -Isrc -Wall -Wno-unused-function -DWARPGRID_METAL
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
-LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread
+LDFLAGS := -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread -lz
 
 HAS_METAL_CLI := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && echo 1 || echo 0)
 HAS_METAL4 := $(shell echo '' | xcrun -sdk macosx metal -x metal -std=metal4.0 -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
@@ -24,6 +24,7 @@ ifeq ($(HAS_METAL_CLI),1)
 CXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 OBJCXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
 METAL_EMBED_HDR := src/metal/kernels_metallib_embed.hpp
+METAL_EMBED_OBJ := src/metal/kernels_metallib_data.o
 
 src/metal/inkling_kernels.air: src/models/inkling/metal/kernels.metal src/metal/kernel_primitives.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/inkling/metal/kernels.metal -o src/metal/inkling_kernels.air
@@ -58,10 +59,17 @@ src/metal/dory2_kernels.air: src/models/dory2/metal/kernels.metal
 src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/dory2_kernels.air
 	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/dory2_kernels.air -o src/metal/kernels.metallib
 
-src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
-	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
+src/metal/kernels_metallib_data.cpp: src/metal/kernels.metallib
+	python3 -c "import zlib; raw=open('src/metal/kernels.metallib','rb').read(); comp=zlib.compress(raw,9); f=open('src/metal/kernels_metallib_data.cpp.tmp','w'); f.write('extern const unsigned char kMetalLibZlibBytes[] = {\n'); [f.write(','.join(str(b) for b in comp[i:i+24])+',\n') for i in range(0,len(comp),24)]; f.write('};\nextern const unsigned int kMetalLibZlibLen = %d;\nextern const unsigned int kMetalLibRawLen = %d;\n' % (len(comp), len(raw))); f.close()" && mv src/metal/kernels_metallib_data.cpp.tmp src/metal/kernels_metallib_data.cpp
+
+src/metal/kernels_metallib_embed.hpp: src/metal/kernels_metallib_data.cpp
+	printf '$(_HASH)pragma once\n$(_HASH)include "metal/metallib_decompress.hpp"\nextern const unsigned char kMetalLibZlibBytes[];\nextern const unsigned int kMetalLibZlibLen;\nextern const unsigned int kMetalLibRawLen;\n' > src/metal/kernels_metallib_embed.hpp
+
+src/metal/kernels_metallib_data.o: src/metal/kernels_metallib_data.cpp
+	$(CXX) $(CXXFLAGS) -c src/metal/kernels_metallib_data.cpp -o src/metal/kernels_metallib_data.o
 else
 METAL_EMBED_HDR := src/metal/kernels_source_embed.hpp
+METAL_EMBED_OBJ :=
 
 src/metal/kernels_source_embed.hpp: src/metal/kernel_primitives.metal src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal src/models/hy4_flash/metal/kernels.metal src/models/dory2/metal/kernels.metal
 	cat src/metal/kernel_primitives.metal src/models/inkling/metal/kernels.metal src/models/qwen4/metal/kernels.metal src/metal/quant_skeleton.metal src/metal/exl3_kernels.metal src/metal/fitq_kernels.metal src/metal/gguf_kernels.metal src/metal/deepseek_v41_kernels.metal src/models/muse_glimmer/metal/kernels.metal src/models/nemochonk/metal/kernels.metal src/models/hy4_flash/metal/kernels.metal src/models/dory2/metal/kernels.metal | sed -e '/^#include "quant_skeleton\.metal"$$/d' -e '/^#include "\.\.\/\.\.\/\.\.\/metal\/kernel_primitives\.metal"$$/d' | xxd -i | sed -e '1s/^/static const unsigned char kMetalSourceBytes[] = {\n/' -e '$$s/$$/\n};\nstatic const unsigned int kMetalSourceLen = sizeof(kMetalSourceBytes);/' > src/metal/kernels_source_embed.hpp
@@ -94,25 +102,25 @@ src/metal/deepseek_v41_metal.o: src/metal/deepseek_v41_metal.mm src/metal/deepse
 src/metal/gguf_metal.o: src/metal/gguf_metal.mm src/metal/gguf_metal.hpp $(METAL_EMBED_HDR) src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp
 	$(CXX) $(OBJCXXFLAGS) -c src/metal/gguf_metal.mm -o src/metal/gguf_metal.o
 
-$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o
-	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o -o $(TARGET) $(LDFLAGS)
+$(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o $(METAL_EMBED_OBJ)
+	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o $(METAL_EMBED_OBJ) -o $(TARGET) $(LDFLAGS)
 
 tests/test_host: CXXFLAGS += $(if $(filter arm64,$(shell uname -m)),$(ARM_HOST_SIMD))
 tests/test_host: tests/test_host.cpp tests/hy4_chat_golden.hpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_dory2.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
-	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
+	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host -lz
 
-tests/test_metal_kernels: tests/test_metal_kernels.mm tests/test_hy4_flash_metal.inc tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_vision_metal.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp tests/test_dory2_metal.inc src/models/dory2/reference.hpp src/models/hy4_flash/vision.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/dfly_reference.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
-	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
+tests/test_metal_kernels: tests/test_metal_kernels.mm tests/test_hy4_flash_metal.inc tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_vision_metal.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp tests/test_dory2_metal.inc src/models/dory2/reference.hpp src/models/hy4_flash/vision.hpp src/models/hy4_flash/fitq2_layout.hpp src/models/hy4_flash/reference.hpp src/models/hy4_flash/dfly_reference.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR) $(METAL_EMBED_OBJ)
+	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm $(METAL_EMBED_OBJ) -o tests/test_metal_kernels $(LDFLAGS)
 
-tests/test_hy4_flash_metal_live: tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o $(COMMON_HDRS)
-	$(CXX) $(OBJCXXFLAGS) tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o -o tests/test_hy4_flash_metal_live $(LDFLAGS)
+tests/test_hy4_flash_metal_live: tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o $(METAL_EMBED_OBJ) $(COMMON_HDRS)
+	$(CXX) $(OBJCXXFLAGS) tests/test_hy4_flash_metal_live.mm src/models/hy4_flash/metal/model.o $(METAL_EMBED_OBJ) -o tests/test_hy4_flash_metal_live $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
 	./tests/test_host
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/dory2_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels tests/test_hy4_flash_metal_live
+	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/models/hy4_flash/metal/model.o src/models/dory2/metal/model.o src/metal/deepseek_v41_metal.o src/metal/gguf_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/fitq_kernels.air src/metal/gguf_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/hy4_flash_kernels.air src/metal/dory2_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_metallib_data.cpp src/metal/kernels_metallib_data.o src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels tests/test_hy4_flash_metal_live
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
@@ -477,8 +485,8 @@ ifneq ($(findstring -mavx2,$(VULKAN_CXXFLAGS)),)
 VULKAN_CXXFLAGS += -Wa,-muse-unaligned-vector-move
 endif
 endif
-NOCUDA_HDRS := src/anthropic_api.hpp src/auth.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp src/fitq_format.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/edit_copy_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp src/reap_profile.hpp
-NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+NOCUDA_HDRS := src/anthropic_api.hpp src/auth.hpp src/config_file.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp src/fitq_format.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/edit_copy_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp src/reap_profile.hpp
+NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),-lz,-ldl))
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
 ifeq ($(VULKAN),1)
@@ -536,7 +544,7 @@ ANDROID_CXX := $(ANDROID_TOOLCHAIN_BIN)/$(ANDROID_TRIPLE)$(ANDROID_API)-clang++
 ANDROID_JNI_TARGET := libwarpgrid_android.so
 ANDROID_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA -DWARPGRID_ANDROID $(ANDROID_SIMD_FLAGS)
 ANDROID_LDFLAGS := -static-libstdc++ -llog -ldl -s
-ANDROID_HDRS := src/auth.hpp src/auto_optimize.hpp src/expert_pool.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/android/litert_npu_plugin.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/edit_copy_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp src/reap_profile.hpp
+ANDROID_HDRS := src/auth.hpp src/config_file.hpp src/auto_optimize.hpp src/expert_pool.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/android/litert_npu_plugin.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/gguf_arm64_tile.hpp src/gguf_sme2_stream.hpp src/simd_activation.hpp src/draft_cost_gate.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/edit_copy_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/chat_template_registry.hpp src/model_config_loader.hpp src/speculative_driver.hpp src/model_backend.hpp src/server_runner.hpp src/reap_profile.hpp
 
 ifeq ($(VULKAN),1)
 ANDROID_CXXFLAGS += -DWARPGRID_VULKAN -DWARPGRID_DLOPEN_VULKAN
@@ -565,7 +573,7 @@ clean-android:
 .PHONY: android-all clean-android
 endif
 
-tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_rocm_load.inc src/models/hy4_flash/rocm/load_checks.hpp tests/test_chat_template_registry.inc tests/test_model_config_loader.inc tests/test_speculative_driver.inc tests/test_main_dispatch.inc src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp src/models/nemochonk/metal/model.hpp src/models/muse_glimmer/metal/model.hpp src/models/hy4_flash/metal/model.hpp
+tests/test_host tests/test_host_asan tests/test_host_cov test-nocuda: tests/test_hy4_flash_rocm_load.inc src/models/hy4_flash/rocm/load_checks.hpp tests/test_chat_template_registry.inc tests/test_model_config_loader.inc tests/test_speculative_driver.inc tests/test_main_dispatch.inc tests/test_v1_server_hardening.inc src/models/inkling/metal/model.hpp src/models/qwen4/metal/model.hpp src/models/nemochonk/metal/model.hpp src/models/muse_glimmer/metal/model.hpp src/models/hy4_flash/metal/model.hpp
 
 test-host: tests/test_host
 	./tests/test_host
@@ -573,7 +581,7 @@ test-host: tests/test_host
 ASAN_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
 ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
-ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),-lz,-ldl))
 
 tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(ASAN_CXX) $(ASAN_CXXFLAGS) tests/test_host.cpp -o tests/test_host_asan $(ASAN_LDLIBS)
@@ -587,7 +595,7 @@ COV_PROFDATA ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-profdata,llvm-profda
 COV_LLVM_COV ?= $(if $(filter Darwin,$(UNAME_S)),xcrun llvm-cov,llvm-cov)
 COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
-COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
+COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),-lz,-ldl))
 
 tests/test_host_cov: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)

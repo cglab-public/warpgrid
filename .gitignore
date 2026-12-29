@@ -8,6 +8,7 @@ libwarpgrid_android.so
 *.air
 *.metallib
 src/metal/kernels_metallib_embed.hpp
+src/metal/kernels_metallib_data.cpp
 src/metal/kernels_source_embed.hpp
 src/version_stamp.hpp
 src/version_stamp.hpp.tmp

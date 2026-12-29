@@ -429,7 +429,7 @@ inline bool is_socket_write_broken(socket_t fd) {
     pfd.events = POLLOUT;
     int rc = ::poll(&pfd, 1, 0);
     if (rc <= 0) return false;
-    return (pfd.revents & (POLLERR | POLLNVAL)) != 0;
+    return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
 #endif
 }
 

@@ -1045,7 +1045,7 @@ void Dory2Model::load(const std::string& model_path, int max_seq, int chunk, int
         impl->unified_memory = true;
         NSError* err = nil;
 #ifdef WARPGRID_METAL_PRECOMPILED
-        dispatch_data_t data = dispatch_data_create(kMetalLibBytes, kMetalLibLen, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        dispatch_data_t data = ink::metal::create_metallib_dispatch_data(kMetalLibZlibBytes, kMetalLibZlibLen, kMetalLibRawLen);
         impl->library = [impl->device newLibraryWithData:data error:&err];
 #else
         NSString* src = [[NSString alloc] initWithBytes:kMetalSourceBytes length:kMetalSourceLen encoding:NSUTF8StringEncoding];

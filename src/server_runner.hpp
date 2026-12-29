@@ -139,6 +139,7 @@ struct ServerLaunchConfig {
     int loop_tool_threshold = 3;
     int default_top_k = 0;
     int default_reserve_answer_tokens = 256;
+    int drain_timeout_ms = kDefaultDrainTimeoutMs;
     PrefillScoutConfig scout_cfg;
 
     void apply_sampling_defaults(
@@ -165,6 +166,9 @@ inline void run_openai_server(
         cfg.dashboard, cfg.dashboard_cors_origin, cfg.loop_action, cfg.loop_nudge,
         cfg.loop_tool_threshold, cfg.default_top_k, cfg.default_reserve_answer_tokens);
     server.set_bind_host(cfg.bind_host);
+    if constexpr (requires(ServerT& s, int ms) { s.set_drain_timeout_ms(ms); }) {
+        server.set_drain_timeout_ms(cfg.drain_timeout_ms);
+    }
     server.set_model_display_name(resolve_dashboard_model_name(
         cfg.served_name, cfg.served_name_explicit, cfg.model_dir));
     server.set_prefill_scout(cfg.scout_cfg);

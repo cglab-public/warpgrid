@@ -1,3 +1,4 @@
+#include "config_file.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/glm_loop/config.hpp"
 #include "models/hy4_flash/config.hpp"
@@ -106,6 +107,7 @@ struct GenericRunOptions {
     bool served_name_explicit = false;
     std::string bind_host = "127.0.0.1";
     int port = 8888;
+    int drain_timeout_ms = ink::kDefaultDrainTimeoutMs;
     int max_seq = 32768;
     int max_chunk = 512;
     int max_slots = 8;
@@ -432,6 +434,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         scfg.model_dir = o.model_path;
         scfg.bind_host = o.bind_host;
         scfg.port = o.port;
+        scfg.drain_timeout_ms = o.drain_timeout_ms;
         scfg.otlp_endpoint = o.otlp_endpoint;
         scfg.api_key = o.api_key;
         scfg.default_temp = o.default_temp;
@@ -549,6 +552,28 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
     bool follow = false;
     int tail_n = 50;
     int start_timeout_ms = 30000;
+    std::vector<std::string> lc_expanded_args;
+    std::vector<char*> lc_expanded_argv;
+    if (cmd == "start") {
+        std::vector<char*> tmp_argv;
+        tmp_argv.reserve(static_cast<size_t>(argc) + 1);
+        char prog[] = "warpgrid";
+        tmp_argv.push_back(prog);
+        for (int i = 0; i < argc; ++i) tmp_argv.push_back(argv[i]);
+        std::string lc_cfg_path;
+        bool lc_print = false;
+        std::string lc_err;
+        if (!ink::expand_config_argv(static_cast<int>(tmp_argv.size()), tmp_argv.data(),
+                                     lc_expanded_args, lc_cfg_path, lc_print, lc_err)) {
+            fprintf(stderr, "Error: %s\n", lc_err.c_str());
+            return 1;
+        }
+        for (size_t i = 1; i < lc_expanded_args.size(); ++i) {
+            lc_expanded_argv.push_back(lc_expanded_args[i].data());
+        }
+        argc = static_cast<int>(lc_expanded_argv.size());
+        argv = lc_expanded_argv.data();
+    }
     std::string api_key;
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
@@ -696,7 +721,18 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             return 1;
         }
         ink::terminate_pid(pid, false);
-        for (int i = 0; i < 50; ++i) {
+        int stop_drain_ms = ink::kDefaultDrainTimeoutMs;
+        for (size_t i = 0; i + 1 < argv_state.size(); ++i) {
+            if (argv_state[i] == "--drain-timeout-ms") {
+                char* endp = nullptr;
+                long v = std::strtol(argv_state[i + 1].c_str(), &endp, 10);
+                if (endp && *endp == '\0' && v >= 0 && v <= 600000) {
+                    stop_drain_ms = static_cast<int>(v);
+                }
+            }
+        }
+        const int stop_ticks = std::max(50, (stop_drain_ms + 2000) / 100);
+        for (int i = 0; i < stop_ticks; ++i) {
             if (!ink::pid_alive(pid)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -1552,10 +1588,26 @@ int main(int argc, char** argv) {
             return run_lifecycle(cmd, argc - 2, argv + 2);
         }
     }
+    std::vector<std::string> expanded_args;
+    std::vector<char*> expanded_argv;
+    std::string config_file_path;
+    bool print_config_only = false;
+    {
+        std::string cfg_err;
+        if (!ink::expand_config_argv(argc, argv, expanded_args, config_file_path, print_config_only, cfg_err)) {
+            fprintf(stderr, "Error: %s\n", cfg_err.c_str());
+            return 1;
+        }
+        expanded_argv.reserve(expanded_args.size());
+        for (auto& s : expanded_args) expanded_argv.push_back(s.data());
+        argc = static_cast<int>(expanded_argv.size());
+        argv = expanded_argv.data();
+    }
     std::string model_dir;
     std::string served_name = "Inkling-2-Mini";
     std::string bind_host = "127.0.0.1";
     int port = 8888;
+    int drain_timeout_ms = ink::kDefaultDrainTimeoutMs;
     int max_seq = 32768;
     int max_chunk = 512;
     int max_slots = 8;
@@ -1741,6 +1793,19 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+        else if (a == "--drain-timeout-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --drain-timeout-ms requires an integer in [0, 600000]\n");
+                return 1;
+            }
+            char* endp = nullptr;
+            long v = std::strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || v < 0 || v > 600000) {
+                fprintf(stderr, "Error: --drain-timeout-ms must be an integer in [0, 600000]\n");
+                return 1;
+            }
+            drain_timeout_ms = static_cast<int>(v);
+        }
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
@@ -2295,8 +2360,11 @@ int main(int argc, char** argv) {
                     "Usage: %s --model <snapshot_dir> [options]\n"
                     "  --auto, --auto-optimize Auto-detect hardware/model and select optimal safe serving switches\n"
                     "  --auto-dry-run         Print auto-resolved switches and equivalent CLI command, then exit 0\n"
+                    "  --config <path>        Load default CLI options from JSON or key=value/TOML file (CLI flags override)\n"
+                    "  --print-config         Validate and print resolved config as JSON (also --config-check), then exit 0\n"
                     "  --host <addr>          HTTP server bind address (default: 127.0.0.1; use 0.0.0.0 for LAN/containers)\n"
                     "  --port <N>             HTTP server port (default: 8888)\n"
+                    "  --drain-timeout-ms <N> Graceful shutdown drain timeout in ms (default: 30000, range: 0..600000)\n"
                     "  --api-key <key>        Require Bearer / x-api-key authentication\n"
                     "  --api-key-file <path>  Read API key from file (or '-' for stdin) without exposing it in argv/env\n"
                     "  --max-seq-len <N>      Max context length (default: 32768)\n"
@@ -2514,6 +2582,10 @@ int main(int argc, char** argv) {
     (void)rank_cache_dir;
     (void)ds_cold_moe;
     (void)cache_retention;
+    if (print_config_only) {
+        printf("%s\n", ink::format_resolved_config_json(expanded_args, config_file_path).c_str());
+        return 0;
+    }
     if (cluster_seed_serve_port > 0) {
         ink::ClusterSeedServerConfig scfg;
         scfg.bind_host = bind_host;
@@ -2653,6 +2725,7 @@ int main(int argc, char** argv) {
             scfg.model_dir = model_dir;
             scfg.bind_host = bind_host;
             scfg.port = port;
+            scfg.drain_timeout_ms = drain_timeout_ms;
             scfg.otlp_endpoint = otlp_endpoint;
             scfg.api_key = api_key;
             scfg.default_temp = default_temp;
@@ -2683,6 +2756,7 @@ int main(int argc, char** argv) {
             o.served_name_explicit = served_name_explicit;
             o.bind_host = bind_host;
             o.port = port;
+            o.drain_timeout_ms = drain_timeout_ms;
             o.max_seq = max_seq;
             o.max_chunk = max_chunk;
             o.max_slots = max_slots;
@@ -3021,6 +3095,7 @@ int main(int argc, char** argv) {
                                              ds_default_temp, ds_default_top_k,
                                              default_thinking_budget, default_reserve_answer_tokens);
             server.set_bind_host(bind_host);
+            server.set_drain_timeout_ms(drain_timeout_ms);
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
             server.set_expert_pool_client(ds_expert_pool_guard.client.get());

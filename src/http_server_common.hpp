@@ -69,6 +69,8 @@ inline std::string format_health_json(bool healthy, const std::string& error = "
 }
 
 inline constexpr int kMaxDraftTokens = 16;
+inline constexpr int kClientDisconnectPollMs = 50;
+inline constexpr int kDefaultDrainTimeoutMs = 30000;
 
 struct RequestErrorInfo {
     std::string message;
@@ -85,10 +87,23 @@ struct RequestChannel {
     std::deque<int32_t> tokens;
     bool finished = false;
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> client_disconnected{false};
+    std::atomic<socket_t> client_fd{kInvalidSocket};
     std::string error;
     int error_status = 500;
     std::string error_type = "server_error";
     std::string error_code = "internal_error";
+
+    bool check_cancelled() {
+        if (cancelled.load(std::memory_order_relaxed)) return true;
+        socket_t cfd = client_fd.load(std::memory_order_relaxed);
+        if (cfd != kInvalidSocket && is_socket_write_broken(cfd)) {
+            client_disconnected.store(true, std::memory_order_relaxed);
+            cancelled.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
 
     void push_token(int32_t tid) {
         std::lock_guard<std::mutex> lk(mu);
@@ -276,6 +291,7 @@ protected:
     // Fail-closed GPU/worker health state
     std::atomic<bool> healthy_{true};
     std::atomic<bool> draining_{false};
+    std::atomic<int> drain_timeout_ms_{kDefaultDrainTimeoutMs};
     mutable std::mutex health_mu_;
     std::string unhealthy_reason_;
 
@@ -464,16 +480,27 @@ public:
         return draining_.load(std::memory_order_acquire);
     }
 
+    int drain_timeout_ms() const {
+        return drain_timeout_ms_.load(std::memory_order_acquire);
+    }
+
+    void set_drain_timeout_ms(int ms) {
+        drain_timeout_ms_.store(std::clamp(ms, 0, 600000), std::memory_order_release);
+    }
+
     void begin_drain(const std::string& reason = "server draining") {
         draining_.store(true, std::memory_order_release);
         mark_unhealthy(reason.empty() ? "server draining" : reason);
     }
 
     void request_graceful_shutdown(const std::string& reason = "server shutting down",
-                                   int drain_grace_ms = 5000) {
+                                   int drain_grace_ms = -1) {
         begin_drain(reason);
-        if (drain_grace_ms > 0) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_grace_ms);
+        const int effective_ms = (drain_grace_ms < 0)
+            ? drain_timeout_ms_.load(std::memory_order_acquire)
+            : drain_grace_ms;
+        if (effective_ms > 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ms);
             while (active_connections() > 0 && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
@@ -1294,25 +1321,40 @@ protected:
         } else if (method == "GET" && path == "/reap_profile") {
             handle_reap_profile(fd, parse_reap_reset_query(query), cors);
         } else if (method == "GET" && path == "/v1/models") {
-            send_json(fd, 200,
-                      "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
-                      cors);
-        } else if (method == "POST" && (path == "/tokenize" || path == "/v1/tokenize")) {
-            try {
-                auto req = json::parse(body);
-                handle_tokenize(fd, req, cors);
-            } catch (const std::exception& e) {
+            if (is_draining()) {
                 metrics_.on_request_error();
-                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                send_json(fd, 400,
-                          format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "server_draining"),
                           cors);
+            } else {
+                send_json(fd, 200,
+                          "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
+                          cors);
+            }
+        } else if (method == "POST" && (path == "/tokenize" || path == "/v1/tokenize")) {
+            if (is_draining()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "server_draining"),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_tokenize(fd, req, cors);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400,
+                              format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"),
+                              cors);
+                }
             }
         } else if (method == "POST" && path == "/v1/chat/completions") {
             if (!is_healthy()) {
                 metrics_.on_request_error();
+                const char* code = is_draining() ? "server_draining" : "worker_unhealthy";
                 send_json(fd, 503,
-                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          format_openai_error_json(unhealthy_reason(), "server_error", code),
                           cors);
             } else {
                 try {
@@ -1345,21 +1387,29 @@ protected:
                 }
             }
         } else if (method == "POST" && path == "/v1/messages/count_tokens") {
-            try {
-                auto req = json::parse(body);
-                handle_anthropic_count_tokens(fd, req, cors);
-            } catch (const std::exception& e) {
+            if (is_draining()) {
                 metrics_.on_request_error();
-                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                send_json(fd, 400,
-                          format_anthropic_error_json("invalid_request_error", e.what()),
+                send_json(fd, 503,
+                          format_anthropic_error_json("overloaded_error", unhealthy_reason()),
                           cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_anthropic_count_tokens(fd, req, cors);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400,
+                              format_anthropic_error_json("invalid_request_error", e.what()),
+                              cors);
+                }
             }
         } else if (method == "POST" && path == "/v1/completions") {
             if (!is_healthy()) {
                 metrics_.on_request_error();
+                const char* code = is_draining() ? "server_draining" : "worker_unhealthy";
                 send_json(fd, 503,
-                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          format_openai_error_json(unhealthy_reason(), "server_error", code),
                           cors);
             } else {
                 try {

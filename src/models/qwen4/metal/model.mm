@@ -1219,8 +1219,8 @@ struct Qwen4Model::Impl {
 
         NSError* err = nil;
 #ifdef WARPGRID_METAL_PRECOMPILED
-        dispatch_data_t data = dispatch_data_create(
-            kMetalLibBytes, kMetalLibLen, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        dispatch_data_t data = ink::metal::create_metallib_dispatch_data(
+            kMetalLibZlibBytes, kMetalLibZlibLen, kMetalLibRawLen);
         lib = [dev newLibraryWithData:data error:&err];
 #else
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];

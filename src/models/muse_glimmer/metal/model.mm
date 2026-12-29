@@ -1756,8 +1756,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     NSError* err = nil;
 #ifdef WARPGRID_METAL_PRECOMPILED
-    dispatch_data_t data = dispatch_data_create(
-        kMetalLibBytes, kMetalLibLen, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_data_t data = ink::metal::create_metallib_dispatch_data(
+        kMetalLibZlibBytes, kMetalLibZlibLen, kMetalLibRawLen);
     impl_->lib = [impl_->dev newLibraryWithData:data error:&err];
 #else
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];

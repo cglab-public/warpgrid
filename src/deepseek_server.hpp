@@ -925,7 +925,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             for (size_t idx = 0; idx < active.size(); ) {
                 auto r = active[idx];
                 if (r->prefill_done || r->prefill_initialized) { ++idx; continue; }
-                if (r->cancelled.load(std::memory_order_relaxed)) {
+                if (r->check_cancelled()) {
                     finish_active_at(idx);
                     continue;
                 }
@@ -1173,7 +1173,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             for (size_t idx = 0; idx < active.size(); ) {
                 auto& r = active[idx];
                 if (r->prefill_done) { ++idx; continue; }
-                if (r->cancelled.load(std::memory_order_relaxed)) {
+                if (r->check_cancelled()) {
                     finish_active_at(idx);
                     continue;
                 }
@@ -2241,7 +2241,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
                 for (int k = (int)batch_idx.size() - 1; k >= 0; --k) {
                     auto& r = active[batch_idx[k]];
-                    if (r->cancelled.load(std::memory_order_relaxed)) {
+                    if (r->check_cancelled()) {
                         finish_active_at(batch_idx[k]);
                         batch_idx.erase(batch_idx.begin() + k);
                         for (size_t m = (size_t)k; m < batch_idx.size(); ++m) batch_idx[m]--;
@@ -2519,6 +2519,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             return;
         }
         auto st = std::make_shared<RequestState>();
+        st->client_fd.store(fd, std::memory_order_relaxed);
+        struct ClientFdGuard {
+            std::shared_ptr<RequestState> req;
+            ~ClientFdGuard() {
+                if (req) req->client_fd.store(kInvalidSocket, std::memory_order_relaxed);
+            }
+        } client_fd_guard{st};
         st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
         auto sp = parse_sampling_params(req, default_temp_, 1.0f, default_thinking_budget_, default_top_k_);
         st->temperature = sp.temperature;
@@ -2772,6 +2779,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         };
 
         const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
+        const int poll_ms = (ka_ms > 0) ? std::min(ka_ms, kClientDisconnectPollMs) : kClientDisconnectPollMs;
+        auto last_ka_write = std::chrono::steady_clock::now();
         double ttft_ms = 0.0;
         bool got_first = false;
         while (client_ok) {
@@ -2779,7 +2788,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                woke = st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms),
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(poll_ms),
                                        [&]() { return !st->tokens.empty() || st->finished; });
                 if (woke) {
                     if (st->tokens.empty()) break;
@@ -2788,13 +2797,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
             }
             if (!woke) {
-                if (stream) {
-                    // Write-side keepalive detects closed sockets without rejecting shutdown(SHUT_WR) half-closes.
-                    client_ok = send_all(fd, kSseKeepaliveFrame);
-                } else if (is_socket_write_broken(fd)) {
+                if (is_socket_write_broken(fd)) {
                     client_ok = false;
+                } else if (stream && ka_ms > 0) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ka_write).count() >= ka_ms) {
+                        client_ok = send_all(fd, kSseKeepaliveFrame);
+                        last_ka_write = now;
+                    }
                 }
                 continue;
+            }
+            if (!stream && is_socket_write_broken(fd)) {
+                client_ok = false;
+                break;
             }
             if (!got_first) {
                 got_first = true;
@@ -2966,7 +2982,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             record_request_telemetry(tin);
         };
 
-        if (!client_ok) {
+        if (!client_ok || st->client_disconnected.load(std::memory_order_relaxed)) {
             st->cancelled.store(true, std::memory_order_relaxed);
             sched_cv_.notify_one();
             st->wait_until_finished(stop_worker_);

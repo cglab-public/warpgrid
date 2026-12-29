@@ -18740,6 +18740,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_speculative_driver.inc"
 #include "test_model_config_loader.inc"
 #include "test_main_dispatch.inc"
+#include "test_v1_server_hardening.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -47812,6 +47813,10 @@ int main(int argc, char** argv) {
     run_test("anthropic_request_translation", test_anthropic_request_translation);
     run_test("anthropic_response_and_error_formatting", test_anthropic_response_and_error_formatting);
     run_test("anthropic_http_end_to_end_and_parity", test_anthropic_http_end_to_end_and_parity);
+    run_test("v1_client_disconnect_aborts_prefill_and_decode", test_v1_client_disconnect_aborts_prefill_and_decode);
+    run_test("v1_graceful_drain_rejects_all_v1_routes_and_waits_for_inflight", test_v1_graceful_drain_rejects_all_v1_routes_and_waits_for_inflight);
+    run_test("v1_declarative_config_json_and_kv_parsing_and_overrides", test_v1_declarative_config_json_and_kv_parsing_and_overrides);
+    run_test("v1_metallib_zlib_decompress_roundtrip_and_errors", test_v1_metallib_zlib_decompress_roundtrip_and_errors);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
