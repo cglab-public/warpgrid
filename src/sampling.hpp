@@ -32,6 +32,145 @@ struct SamplingParams {
     float dry_base = kDefaultDryBase;
     int dry_allowed_length = kDefaultDryAllowedLength;
     int dry_penalty_last_n = kDefaultDryPenaltyLastN;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+    bool return_logprobs = false;
+    int top_logprobs = 0;
+
+    bool has_penalties_or_bias() const {
+        return frequency_penalty != 0.0f || presence_penalty != 0.0f ||
+               repetition_penalty != 1.0f || !logit_bias.empty();
+    }
+};
+
+struct TokenLogprobEntry {
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+    std::vector<std::pair<int32_t, float>> top;
+};
+
+class PenaltyTracker {
+    std::unordered_map<int32_t, int> counts_;
+
+public:
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+
+    bool active() const {
+        return frequency_penalty != 0.0f || presence_penalty != 0.0f ||
+               repetition_penalty != 1.0f || !logit_bias.empty();
+    }
+
+    void reset() { counts_.clear(); }
+
+    void on_token(int32_t tok) {
+        if (frequency_penalty == 0.0f && presence_penalty == 0.0f && repetition_penalty == 1.0f) return;
+        if (tok >= 0) ++counts_[tok];
+    }
+
+    void apply_logits(float* logits, int vocab_size) const {
+        if (!logits || vocab_size <= 0 || !active()) return;
+        for (const auto& kv : logit_bias) {
+            if (kv.first >= 0 && kv.first < vocab_size) {
+                logits[kv.first] += kv.second;
+            }
+        }
+        if (counts_.empty()) return;
+        const bool use_fp = (frequency_penalty != 0.0f);
+        const bool use_pp = (presence_penalty != 0.0f);
+        const bool use_rp = (repetition_penalty != 1.0f && repetition_penalty > 0.0f);
+        for (const auto& kv : counts_) {
+            const int32_t tid = kv.first;
+            if (tid < 0 || tid >= vocab_size) continue;
+            float v = logits[tid];
+            if (use_rp) {
+                v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
+            }
+            if (use_fp) v -= frequency_penalty * static_cast<float>(kv.second);
+            if (use_pp) v -= presence_penalty;
+            logits[tid] = v;
+        }
+    }
+};
+
+inline void apply_final_logit_softcap(float* logits, int vocab_size, float softcap) {
+    if (!logits || vocab_size <= 0 || softcap <= 0.0f) return;
+    const float inv_cap = 1.0f / softcap;
+    for (int i = 0; i < vocab_size; ++i) {
+        if (std::isfinite(logits[i])) {
+            logits[i] = softcap * std::tanh(logits[i] * inv_cap);
+        }
+    }
+}
+
+inline TokenLogprobEntry compute_token_logprob(const float* logits,
+                                               int vocab_size,
+                                               int32_t chosen_id,
+                                               int top_n = 0,
+                                               float softcap = 0.0f) {
+    TokenLogprobEntry entry;
+    entry.token_id = chosen_id;
+    if (!logits || vocab_size <= 0 || chosen_id < 0 || chosen_id >= vocab_size) return entry;
+
+    auto eff = [&](int idx) -> double {
+        double v = static_cast<double>(logits[idx]);
+        if (!std::isfinite(v)) return v;
+        if (softcap > 0.0f) v = static_cast<double>(softcap) * std::tanh(v / static_cast<double>(softcap));
+        return v;
+    };
+
+    double max_v = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < vocab_size; ++i) {
+        double v = eff(i);
+        if (std::isfinite(v) && v > max_v) max_v = v;
+    }
+    const double chosen_v = eff(chosen_id);
+    if (!std::isfinite(max_v) || !std::isfinite(chosen_v)) return entry;
+
+    double sum_exp = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        double v = eff(i);
+        if (std::isfinite(v)) sum_exp += std::exp(v - max_v);
+    }
+    const double lse = max_v + std::log(std::max(1e-300, sum_exp));
+    entry.logprob = static_cast<float>(chosen_v - lse);
+
+    const int k = std::clamp(top_n, 0, std::min(20, vocab_size));
+    if (k > 0) {
+        std::vector<std::pair<double, int32_t>> best;
+        best.reserve(static_cast<size_t>(k) + 1);
+        for (int i = 0; i < vocab_size; ++i) {
+            double v = eff(i);
+            if (!std::isfinite(v)) continue;
+            if ((int)best.size() < k) {
+                best.push_back({v, i});
+                if ((int)best.size() == k) {
+                    std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                }
+            } else if (v > best.back().first) {
+                best.back() = {v, i};
+                std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                });
+            }
+        }
+        if ((int)best.size() < k) {
+            std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+        }
+        entry.top.reserve(best.size());
+        for (const auto& kv : best) {
+            entry.top.push_back({kv.second, static_cast<float>(kv.first - lse)});
+        }
+    }
+    return entry;
 };
 
 inline bool is_dry_sequence_breaker_piece(const std::string& piece) {
@@ -872,6 +1011,38 @@ inline SamplingParams parse_sampling_params(
     }
     if (req.contains("dry_penalty_last_n") && req["dry_penalty_last_n"].is_number()) {
         p.dry_penalty_last_n = std::min(8192, std::max(0, req["dry_penalty_last_n"].as_int(p.dry_penalty_last_n)));
+    }
+    if (req.contains("frequency_penalty") && req["frequency_penalty"].is_number()) {
+        p.frequency_penalty = clamp_finite_float(req["frequency_penalty"].as_double(0.0), -2.0f, 2.0f, 0.0f);
+    }
+    if (req.contains("presence_penalty") && req["presence_penalty"].is_number()) {
+        p.presence_penalty = clamp_finite_float(req["presence_penalty"].as_double(0.0), -2.0f, 2.0f, 0.0f);
+    }
+    if (req.contains("repetition_penalty") && req["repetition_penalty"].is_number()) {
+        p.repetition_penalty = clamp_finite_float(req["repetition_penalty"].as_double(1.0), 0.1f, 10.0f, 1.0f);
+    }
+    if (req.contains("logit_bias") && req["logit_bias"].is_object()) {
+        constexpr size_t kMaxLogitBiasEntries = 300;
+        for (const auto& kv : req["logit_bias"].obj) {
+            if (p.logit_bias.size() >= kMaxLogitBiasEntries) break;
+            if (!kv.second.is_number() || kv.first.empty() ||
+                kv.first[0] < '0' || kv.first[0] > '9') continue;
+            try {
+                size_t pos = 0;
+                long long tid = std::stoll(kv.first, &pos);
+                if (pos == kv.first.size() && tid >= 0 && tid <= 20000000LL) {
+                    float bias = clamp_finite_float(kv.second.as_double(0.0), -100.0f, 100.0f, 0.0f);
+                    if (bias != 0.0f) p.logit_bias.push_back({static_cast<int32_t>(tid), bias});
+                }
+            } catch (...) {}
+        }
+    }
+    if (req.contains("logprobs") && req["logprobs"].type == json::Value::Bool) {
+        p.return_logprobs = req["logprobs"].as_bool(false);
+    }
+    if (req.contains("top_logprobs") && req["top_logprobs"].is_number()) {
+        p.top_logprobs = std::clamp(req["top_logprobs"].as_int(0), 0, 20);
+        if (p.top_logprobs > 0) p.return_logprobs = true;
     }
     // Greedy decoding (temperature == 0.0) must remain exact argmax unless the
     // caller explicitly opted into DRY on this request.

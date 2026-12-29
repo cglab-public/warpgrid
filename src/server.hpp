@@ -110,6 +110,15 @@ class OpenAIServer : public HttpServerBase {
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
         DryRepetitionTracker dry_tracker;
+        PenaltyTracker penalty_tracker;
+        bool return_logprobs = false;
+        int top_logprobs = 0;
+        std::deque<TokenLogprobEntry> pending_logprobs;
+        bool needs_host_logits() const { return return_logprobs || penalty_tracker.active(); }
+        void push_logprob(TokenLogprobEntry&& entry) {
+            std::lock_guard<std::mutex> lk(mu);
+            pending_logprobs.push_back(std::move(entry));
+        }
         std::unique_ptr<JsonSchemaMatcher> grammar;
         bool grammar_active() const { return grammar && grammar->is_active(); }
         bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
@@ -790,7 +799,7 @@ class OpenAIServer : public HttpServerBase {
                     bool leader_active = has_active_leader();
                     for (size_t idx = 0; idx < active.size(); ++idx) {
                         auto& r = active[idx];
-                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed) || r->grammar_active()) continue;
+                        if (r->prefill_done || r->cancelled.load(std::memory_order_relaxed) || r->grammar_active() || r->needs_host_logits()) continue;
                         int plen = (int)r->prompt_ids.size();
                         int p = r->pos;
                         int rem = plen - p;
@@ -902,6 +911,7 @@ class OpenAIServer : public HttpServerBase {
                             r->last_tok = first_tok;
                             r->think_tracker.on_token(first_tok);
                             r->dry_tracker.on_token(first_tok);
+                            r->penalty_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
                             publish_slot(r);
@@ -973,19 +983,33 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int32_t first_tok = 0;
                 bool used_tail_sample = false;
-                if (last && r->temperature > 0.0f && !r->grammar_constraining()) {
+                if (last && r->temperature > 0.0f && !r->grammar_constraining() && !r->needs_host_logits()) {
                     used_tail_sample = try_forward_and_sample_tail_compat(
                         model_, r->prompt_ids.data() + p, n, p,
                         r->temperature, r->top_p, r->top_k, r->min_p, r->rng, r->slot_id, first_tok);
                 }
                 if (!used_tail_sample) {
-                    if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
+                    if (last && (r->temperature > 0.0f || r->grammar_constraining() || r->needs_host_logits())) {
                         model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
                         }
+                        float eff_softcap = model_.cfg.final_logit_softcapping;
+                        if (r->penalty_tracker.active()) {
+                            if (eff_softcap > 0.0f) {
+                                apply_final_logit_softcap(logits.data(), (int)logits.size(), eff_softcap);
+                                eff_softcap = 0.0f;
+                            }
+                            r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
+                        }
                         first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
-                                                 model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+                                                 eff_softcap, -1, 0.0f, r->top_k, r->min_p);
+                        if (last && r->return_logprobs) {
+                            r->push_logprob(
+                                compute_token_logprob(logits.data(), (int)logits.size(),
+                                                      first_tok, r->top_logprobs,
+                                                      eff_softcap));
+                        }
                     } else {
                         first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                     }
@@ -1038,6 +1062,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
                     r->dry_tracker.on_token(first_tok);
+                    r->penalty_tracker.on_token(first_tok);
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
@@ -1088,6 +1113,7 @@ class OpenAIServer : public HttpServerBase {
             if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) &&
                 (active[0]->slot_id == 0 || kHasSlottedSoloVerify) &&
                 !active[0]->grammar_constraining() &&
+                !active[0]->needs_host_logits() &&
                 (model_.dflash2_dir.empty() ||
                  (slot_dspark_valid[active[0]->slot_id] && slot_dspark_written[active[0]->slot_id] == active[0]->pos)) &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
@@ -1180,6 +1206,7 @@ class OpenAIServer : public HttpServerBase {
                             for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
                                 r->think_tracker.on_token(vr.accepted_tokens[j]);
                                 r->dry_tracker.on_token(vr.accepted_tokens[j]);
+                                r->penalty_tracker.on_token(vr.accepted_tokens[j]);
                                 if (r->grammar) r->grammar->on_token(vr.accepted_tokens[j]);
                                 r->push_token(vr.accepted_tokens[j]);
                                 r->generated++;
@@ -1189,6 +1216,7 @@ class OpenAIServer : public HttpServerBase {
                                 r->last_tok = vr.next_token;
                                 r->think_tracker.on_token(r->last_tok);
                                 r->dry_tracker.on_token(r->last_tok);
+                                r->penalty_tracker.on_token(r->last_tok);
                                 if (r->grammar) r->grammar->on_token(r->last_tok);
                                 r->push_token(r->last_tok);
                                 r->generated++;
@@ -1297,6 +1325,7 @@ class OpenAIServer : public HttpServerBase {
                             for (int j = 0; j < vr.accepted && !done && r->generated < r->max_tokens; ++j) {
                                 r->think_tracker.on_token(vr.accepted_tokens[j]);
                                 r->dry_tracker.on_token(vr.accepted_tokens[j]);
+                                r->penalty_tracker.on_token(vr.accepted_tokens[j]);
                                 if (r->grammar) r->grammar->on_token(vr.accepted_tokens[j]);
                                 r->push_token(vr.accepted_tokens[j]);
                                 r->generated++;
@@ -1306,6 +1335,7 @@ class OpenAIServer : public HttpServerBase {
                                 r->last_tok = vr.next_token;
                                 r->think_tracker.on_token(r->last_tok);
                                 r->dry_tracker.on_token(r->last_tok);
+                                r->penalty_tracker.on_token(r->last_tok);
                                 if (r->grammar) r->grammar->on_token(r->last_tok);
                                 r->push_token(r->last_tok);
                                 r->generated++;
@@ -1561,6 +1591,7 @@ class OpenAIServer : public HttpServerBase {
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                     r->think_tracker.on_token(drafts[j]);
                     r->dry_tracker.on_token(drafts[j]);
+                    r->penalty_tracker.on_token(drafts[j]);
                     if (r->grammar) r->grammar->on_token(drafts[j]);
                     r->push_token(drafts[j]);
                     r->generated++;
@@ -1570,6 +1601,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = next_tok;
                     r->think_tracker.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
+                    r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
@@ -1613,7 +1645,8 @@ class OpenAIServer : public HttpServerBase {
                         auto& r = active[dec_indices[b]];
                         ensure_elastic_ctrl(r);
                         bool gram_block = r->grammar_constraining() ||
-                                          (r->grammar_active() && r->last_tok == r->grammar->trigger_token_id());
+                                          (r->grammar_active() && r->last_tok == r->grammar->trigger_token_id()) ||
+                                          r->needs_host_logits();
                         h_reqs[(size_t)b].slot_id = r->slot_id;
                         h_reqs[(size_t)b].pos = r->pos;
                         h_reqs[(size_t)b].desired_k = r->elastic_ctrl.current_solo_k();
@@ -1624,7 +1657,7 @@ class OpenAIServer : public HttpServerBase {
                             r->dspark_ready, model_.draft_k, r->slot_id,
                             model_.max_dspark_slots(), r->cancelled, r->temperature);
                         if (r->grammar_constraining()) any_grammar = true;
-                        if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1) || r->dry_tracker.is_armed()) {
+                        if (r->temperature > 0.0f || r->think_tracker.may_trigger_within(model_.draft_k + 1) || r->dry_tracker.is_armed() || r->needs_host_logits()) {
                             any_stochastic = true;
                         }
                     }
@@ -1765,11 +1798,25 @@ class OpenAIServer : public HttpServerBase {
                                             r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
                                             if (!dry_pens.empty()) dp = &dry_pens;
                                         }
+                                        float eff_softcap = model_.cfg.final_logit_softcapping;
+                                        if (r->penalty_tracker.active()) {
+                                            if (eff_softcap > 0.0f) {
+                                                apply_final_logit_softcap(row_logits, model_.cfg.unpadded_vocab_size, eff_softcap);
+                                                eff_softcap = 0.0f;
+                                            }
+                                            r->penalty_tracker.apply_logits(row_logits, model_.cfg.unpadded_vocab_size);
+                                        }
                                         next_tok = sample_token(
                                             row_logits, model_.cfg.unpadded_vocab_size,
                                             r->temperature, r->top_p, r->rng,
-                                            model_.cfg.final_logit_softcapping,
+                                            eff_softcap,
                                             btok, tb, r->top_k, r->min_p, dp);
+                                        if (r->return_logprobs) {
+                                            r->push_logprob(
+                                                compute_token_logprob(row_logits, model_.cfg.unpadded_vocab_size,
+                                                                      next_tok, r->top_logprobs,
+                                                                      eff_softcap));
+                                        }
                                     } else {
                                         float* row_logits = verify_logits.data() + (size_t)off * V;
                                         auto sr = speculative_verify_sequence(
@@ -1814,6 +1861,7 @@ class OpenAIServer : public HttpServerBase {
                                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                                         r->think_tracker.on_token(drafts[b][j]);
                                         r->dry_tracker.on_token(drafts[b][j]);
+                                        r->penalty_tracker.on_token(drafts[b][j]);
                                         if (r->grammar) r->grammar->on_token(drafts[b][j]);
                                         r->push_token(drafts[b][j]);
                                         r->generated++;
@@ -1823,6 +1871,7 @@ class OpenAIServer : public HttpServerBase {
                                         r->last_tok = next_tok;
                                         r->think_tracker.on_token(r->last_tok);
                                         r->dry_tracker.on_token(r->last_tok);
+                                        r->penalty_tracker.on_token(r->last_tok);
                                         if (r->grammar) r->grammar->on_token(r->last_tok);
                                         r->push_token(r->last_tok);
                                         r->generated++;
@@ -1865,7 +1914,7 @@ class OpenAIServer : public HttpServerBase {
                     si.temperature = r->temperature;
                     si.dspark_ready = r->dspark_ready;
                     si.cancelled = r->cancelled.load(std::memory_order_relaxed);
-                    si.grammar_constraining = r->grammar_constraining();
+                    si.grammar_constraining = r->grammar_constraining() || r->needs_host_logits();
                     si.dspark_slot_valid = slot_dspark_valid[r->slot_id];
                     si.dspark_slot_written = slot_dspark_written[r->slot_id];
                     si.think_may_trigger = r->think_tracker.may_trigger_within(batch_caps.draft_k + 1);
@@ -2144,6 +2193,7 @@ class OpenAIServer : public HttpServerBase {
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
                             r->dry_tracker.on_token(drafts[b][j]);
+                            r->penalty_tracker.on_token(drafts[b][j]);
                             if (r->grammar) r->grammar->on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
@@ -2153,6 +2203,7 @@ class OpenAIServer : public HttpServerBase {
                             r->last_tok = next_tok;
                             r->think_tracker.on_token(r->last_tok);
                             r->dry_tracker.on_token(r->last_tok);
+                            r->penalty_tracker.on_token(r->last_tok);
                             if (r->grammar) r->grammar->on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
@@ -2222,6 +2273,7 @@ class OpenAIServer : public HttpServerBase {
                 std::vector<uint8_t> keep_ds(B, 0);
                 bool any_stochastic = false;
                 bool any_grammar = false;
+                bool any_host_logits = false;
                 const bool has_mtp_tap_ring = supports_mtp_tap_ring_compat(model_);
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[batch_idx[b]];
@@ -2234,7 +2286,8 @@ class OpenAIServer : public HttpServerBase {
                         slot_dspark_start[r->slot_id] = -1;
                     }
                     if (r->grammar_constraining()) any_grammar = true;
-                    if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
+                    if (r->needs_host_logits()) any_host_logits = true;
+                    if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed() || r->needs_host_logits()) any_stochastic = true;
                     h_toks[b] = r->last_tok;
                     h_slots[b] = r->slot_id;
                     h_pos[b] = r->pos;
@@ -2261,11 +2314,25 @@ class OpenAIServer : public HttpServerBase {
                             r->dry_tracker.compute_penalties(nullptr, 0, dry_pens);
                             if (!dry_pens.empty()) dp = &dry_pens;
                         }
+                        float eff_softcap = model_.cfg.final_logit_softcapping;
+                        if (r->penalty_tracker.active()) {
+                            if (eff_softcap > 0.0f) {
+                                apply_final_logit_softcap(row_logits, model_.cfg.unpadded_vocab_size, eff_softcap);
+                                eff_softcap = 0.0f;
+                            }
+                            r->penalty_tracker.apply_logits(row_logits, model_.cfg.unpadded_vocab_size);
+                        }
                         h_out[b] = sample_token(row_logits,
                                                 model_.cfg.unpadded_vocab_size,
                                                 r->temperature, r->top_p, r->rng,
-                                                model_.cfg.final_logit_softcapping,
+                                                eff_softcap,
                                                 btok, tb, r->top_k, r->min_p, dp);
+                        if (r->return_logprobs) {
+                            r->push_logprob(
+                                compute_token_logprob(row_logits, model_.cfg.unpadded_vocab_size,
+                                                      h_out[b], r->top_logprobs,
+                                                      eff_softcap));
+                        }
                     }
                 };
                 auto t_plain0 = std::chrono::steady_clock::now();
@@ -2279,7 +2346,7 @@ class OpenAIServer : public HttpServerBase {
                                               const DryRepetitionTracker* const* drys) {
                     m.forward_batch_decode_sampled(t, s, p, n, temps, top_ps, rngs, thinks, out, top_ks, min_ps, drys);
                 }) {
-                    if (!any_grammar) {
+                    if (!any_grammar && !any_host_logits) {
                         std::vector<float> b_temps(B), b_top_ps(B), b_min_ps(B);
                         std::vector<int> b_top_ks(B);
                         std::vector<std::mt19937*> b_rngs(B);
@@ -2345,6 +2412,7 @@ class OpenAIServer : public HttpServerBase {
                     r->last_tok = h_out[b];
                     r->think_tracker.on_token(r->last_tok);
                     r->dry_tracker.on_token(r->last_tok);
+                    r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
@@ -2570,6 +2638,12 @@ class OpenAIServer : public HttpServerBase {
             st->dry_tracker.breakers = dry_breaker_table_.data();
             st->dry_tracker.breaker_size = dry_breaker_table_.size();
         }
+        st->penalty_tracker.frequency_penalty = sp.frequency_penalty;
+        st->penalty_tracker.presence_penalty = sp.presence_penalty;
+        st->penalty_tracker.repetition_penalty = sp.repetition_penalty;
+        st->penalty_tracker.logit_bias = sp.logit_bias;
+        st->return_logprobs = sp.return_logprobs;
+        st->top_logprobs = sp.top_logprobs;
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
@@ -2869,6 +2943,80 @@ class OpenAIServer : public HttpServerBase {
         SseDeltaEmitter sse{fd, served_name_, stream, ka_ms, ant_sse.get()};
         StopSequenceMatcher stop_matcher(std::move(stop_seqs));
         bool stop_triggered = false;
+        struct PendingContentLogprob {
+            size_t start_off = 0;
+            size_t end_off = 0;
+            TokenLogprobEntry entry;
+        };
+        std::vector<PendingContentLogprob> raw_content_logprobs;
+        size_t raw_content_bytes = 0;
+        size_t content_fed_bytes = 0;
+        size_t stop_accepted_bytes = 0;
+        size_t streamed_lp_cursor = 0;
+
+        auto record_content_logprob = [&](const std::string& piece, bool has_lp, TokenLogprobEntry& lp) {
+            if (piece.empty()) return;
+            if (has_lp && !stop_triggered) {
+                const size_t s_off = raw_content_bytes;
+                raw_content_bytes += piece.size();
+                raw_content_logprobs.push_back(PendingContentLogprob{s_off, raw_content_bytes, std::move(lp)});
+            } else {
+                raw_content_bytes += piece.size();
+            }
+        };
+
+        auto discard_unemitted_logprobs = [&]() {
+            while (!raw_content_logprobs.empty() && raw_content_logprobs.back().end_off > content_fed_bytes) {
+                raw_content_logprobs.pop_back();
+            }
+            if (streamed_lp_cursor > raw_content_logprobs.size()) {
+                streamed_lp_cursor = raw_content_logprobs.size();
+            }
+            raw_content_bytes = content_fed_bytes;
+        };
+
+        auto collect_stream_logprobs = [&](bool& has_lp, json::Value& lp_json) {
+            has_lp = false;
+            if (!stream || !st->return_logprobs || is_anthropic) return;
+            std::vector<TokenLogprobEntry> batch;
+            while (streamed_lp_cursor < raw_content_logprobs.size()) {
+                const auto& item = raw_content_logprobs[streamed_lp_cursor];
+                const bool is_empty_tok = (item.start_off == item.end_off);
+                if (item.end_off <= stop_accepted_bytes && (!is_empty_tok || item.start_off < stop_accepted_bytes)) {
+                    batch.push_back(item.entry);
+                    ++streamed_lp_cursor;
+                } else {
+                    break;
+                }
+            }
+            if (!batch.empty()) {
+                lp_json = build_openai_logprobs_json(batch, [&](int32_t id) { return tok_.decode_token(id); });
+                has_lp = true;
+            }
+        };
+
+        auto push_content_utf8 = [&](const std::string& chunk) -> bool {
+            if (chunk.empty()) return true;
+            pending_content_utf8 += chunk;
+            std::string ready = extract_complete_utf8_prefix(pending_content_utf8);
+            if (ready.empty()) return true;
+            full_content += ready;
+            bool has_lp = false;
+            json::Value lp_json;
+            collect_stream_logprobs(has_lp, lp_json);
+            return sse.send_delta("content", ready, has_lp ? &lp_json : nullptr);
+        };
+
+        auto flush_content_utf8 = [&]() -> bool {
+            if (pending_content_utf8.empty()) return true;
+            full_content += HttpServerBase::sanitize_utf8_for_json(pending_content_utf8);
+            bool has_lp = false;
+            json::Value lp_json;
+            collect_stream_logprobs(has_lp, lp_json);
+            bool ok = sse.send_delta("content", pending_content_utf8, has_lp ? &lp_json : nullptr);
+            pending_content_utf8.clear();
+            return ok;
+        };
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
@@ -2881,10 +3029,13 @@ class OpenAIServer : public HttpServerBase {
                     tool_buf += text_tool_open_buf;
                     text_tool_open_buf.clear();
                 } else {
+                    content_fed_bytes += text_tool_open_buf.size();
+                    if (raw_content_bytes < content_fed_bytes) raw_content_bytes = content_fed_bytes;
                     auto sr = stop_matcher.push(text_tool_open_buf);
                     text_tool_open_buf.clear();
                     if (!sr.emit.empty()) {
-                        ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content) && ok;
+                        stop_accepted_bytes += sr.emit.size();
+                        ok = push_content_utf8(sr.emit) && ok;
                     }
                     if (sr.matched) stop_triggered = true;
                 }
@@ -2895,26 +3046,30 @@ class OpenAIServer : public HttpServerBase {
             if (!stop_triggered && stop_matcher.active()) {
                 std::string tail = stop_matcher.flush();
                 if (!tail.empty()) {
-                    ok = sse.push_utf8("content", pending_content_utf8, tail, full_content) && ok;
+                    stop_accepted_bytes += tail.size();
+                    ok = push_content_utf8(tail) && ok;
                 }
             }
             if (!pending_content_utf8.empty()) {
-                ok = sse.flush_utf8("content", pending_content_utf8, full_content) && ok;
+                ok = flush_content_utf8() && ok;
             }
             return ok;
         };
 
         auto emit_content_piece = [&](const std::string& text) -> bool {
             if (text.empty()) return true;
+            content_fed_bytes += text.size();
+            if (raw_content_bytes < content_fed_bytes) raw_content_bytes = content_fed_bytes;
             auto sr = stop_matcher.push(text);
             bool ok = true;
             if (!sr.emit.empty()) {
-                ok = sse.push_utf8("content", pending_content_utf8, sr.emit, full_content);
+                stop_accepted_bytes += sr.emit.size();
+                ok = push_content_utf8(sr.emit);
             }
             if (sr.matched) {
                 stop_triggered = true;
                 if (ok) {
-                    ok = sse.flush_utf8("content", pending_content_utf8, full_content);
+                    ok = flush_content_utf8();
                 }
                 finish_reason = "stop";
             }
@@ -3070,6 +3225,7 @@ class OpenAIServer : public HttpServerBase {
                         client_ok = emit_content_piece(text_tool_open_buf.substr(0, open_pos));
                     }
                     text_tool_open_buf.erase(0, open_pos + open_len);
+                    discard_unemitted_logprobs();
                     if (stop_triggered || !client_ok) break;
                     tool_buf.clear();
                     reset_text_tool_scan();
@@ -3110,6 +3266,8 @@ class OpenAIServer : public HttpServerBase {
         const int poll_ms = (ka_ms > 0) ? std::min(ka_ms, kClientDisconnectPollMs) : kClientDisconnectPollMs;
         while (client_ok) {
             int32_t tid = -1;
+            TokenLogprobEntry tok_lp;
+            bool has_tok_lp = false;
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
@@ -3119,6 +3277,11 @@ class OpenAIServer : public HttpServerBase {
                     if (st->tokens.empty()) break;
                     tid = st->tokens.front();
                     st->tokens.pop_front();
+                    if (st->return_logprobs && !st->pending_logprobs.empty()) {
+                        tok_lp = std::move(st->pending_logprobs.front());
+                        st->pending_logprobs.pop_front();
+                        has_tok_lp = true;
+                    }
                 }
             }
             if (!woke) {
@@ -3298,6 +3461,7 @@ class OpenAIServer : public HttpServerBase {
                         if (muse_in_atem) {
                             tool_buf += piece;
                         } else {
+                            record_content_logprob(piece, has_tok_lp, tok_lp);
                             muse_atem_buf += piece;
                         }
                         while (true) {
@@ -3311,6 +3475,7 @@ class OpenAIServer : public HttpServerBase {
                                     }
                                     tool_buf = muse_atem_buf.substr(op_fc);
                                     muse_atem_buf.clear();
+                                    discard_unemitted_logprobs();
                                     muse_in_atem = true;
                                     muse_atem_bare_invoke = false;
                                 } else if (op_inv != std::string::npos) {
@@ -3336,6 +3501,7 @@ class OpenAIServer : public HttpServerBase {
                                     }
                                     tool_buf = muse_atem_buf.substr(op_inv);
                                     muse_atem_buf.clear();
+                                    discard_unemitted_logprobs();
                                     muse_in_atem = true;
                                     muse_atem_bare_invoke = !had_damaged_open;
                                 } else {
@@ -3402,9 +3568,11 @@ class OpenAIServer : public HttpServerBase {
                         }
                         if (stop_triggered) break;
                     } else if (text_tool_tags) {
+                        record_content_logprob(piece, has_tok_lp, tok_lp);
                         feed_text_tool_tags(piece, client_ok);
                         if (stop_triggered) break;
                     } else {
+                        record_content_logprob(piece, has_tok_lp, tok_lp);
                         client_ok = emit_content_piece(piece);
                         if (stop_triggered) break;
                     }
@@ -3609,6 +3777,21 @@ class OpenAIServer : public HttpServerBase {
             json::Value resp = build_chat_completion_response(
                 served_name_, full_content, full_reasoning, std::move(tool_calls),
                 finish_reason, prompt_len, completion_tokens, st->cached_tokens);
+            if (st->return_logprobs && !raw_content_logprobs.empty() &&
+                resp.contains("choices") && resp["choices"].is_array() && !resp["choices"].arr.empty()) {
+                std::vector<TokenLogprobEntry> filtered_logprobs;
+                filtered_logprobs.reserve(raw_content_logprobs.size());
+                for (const auto& item : raw_content_logprobs) {
+                    const bool is_empty_tok = (item.start_off == item.end_off);
+                    if (!stop_triggered || (item.end_off <= stop_accepted_bytes && (!is_empty_tok || item.start_off < stop_accepted_bytes))) {
+                        filtered_logprobs.push_back(item.entry);
+                    }
+                }
+                if (!filtered_logprobs.empty()) {
+                    resp["choices"].arr[0]["logprobs"] = build_openai_logprobs_json(
+                        filtered_logprobs, [&](int32_t id) { return tok_.decode_token(id); });
+                }
+            }
             if (has_loop_meta) {
                 resp["warpgrid_loop"] = std::move(loop_meta);
             }

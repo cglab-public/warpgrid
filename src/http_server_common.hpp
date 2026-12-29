@@ -5,6 +5,7 @@
 #include "dashboard_html.hpp"
 #include "expert_pool.hpp"
 #include "json.hpp"
+#include "sampling.hpp"
 #include "pp_comm.hpp"
 #include "pp_wan_scheduler.hpp"
 #include "reap_profile.hpp"
@@ -711,16 +712,22 @@ public:
 
     static std::string format_sse_delta_frame(const std::string& served_name,
                                               const std::string& field,
-                                              const std::string& text) {
+                                              const std::string& text,
+                                              const json::Value* logprobs = nullptr) {
         std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{"
-            + json::escape_str(field) + ":" + json::escape_str(sanitize_utf8_for_json(text)) + "},\"finish_reason\":null}]}";
+            + json::escape_str(field) + ":" + json::escape_str(sanitize_utf8_for_json(text)) + "}";
+        if (logprobs != nullptr) {
+            chunk_json += ",\"logprobs\":" + json::dump(*logprobs);
+        }
+        chunk_json += ",\"finish_reason\":null}]}";
         return "data: " + chunk_json + "\n\n";
     }
 
     static bool send_sse_delta(socket_t fd, const std::string& served_name,
-                               const std::string& field, const std::string& text) {
-        return send_all(fd, format_sse_delta_frame(served_name, field, text));
+                               const std::string& field, const std::string& text,
+                               const json::Value* logprobs = nullptr) {
+        return send_all(fd, format_sse_delta_frame(served_name, field, text, logprobs));
     }
 
     // Tool arguments are already serialized JSON strings. Repair malformed bytes
@@ -1824,31 +1831,34 @@ struct SseDeltaEmitter {
     AnthropicSseEmitter* anthropic = nullptr;
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 
-    bool send_delta(const std::string& field, const std::string& text) {
+    bool send_delta(const std::string& field, const std::string& text,
+                    const json::Value* logprobs = nullptr) {
         if (!stream || text.empty()) return true;
         last_write = std::chrono::steady_clock::now();
         if (anthropic != nullptr) {
             if (field == "reasoning") return anthropic->push_thinking(text);
             return anthropic->push_text(text);
         }
-        return HttpServerBase::send_sse_delta(fd, served_name, field, text);
+        return HttpServerBase::send_sse_delta(fd, served_name, field, text, logprobs);
     }
 
     bool push_utf8(const std::string& field, std::string& pending,
-                   const std::string& piece, std::string& full_buf) {
+                   const std::string& piece, std::string& full_buf,
+                   const json::Value* logprobs = nullptr) {
         if (piece.empty()) return true;
         pending += piece;
         std::string ready = extract_complete_utf8_prefix(pending);
         if (ready.empty()) return true;
         full_buf += ready;
-        return send_delta(field, ready);
+        return send_delta(field, ready, logprobs);
     }
 
-    bool flush_utf8(const std::string& field, std::string& pending, std::string& full_buf) {
+    bool flush_utf8(const std::string& field, std::string& pending, std::string& full_buf,
+                    const json::Value* logprobs = nullptr) {
         if (pending.empty()) return true;
         // A field boundary ends the sequence even if this field resumes later.
         full_buf += HttpServerBase::sanitize_utf8_for_json(pending);
-        bool ok = send_delta(field, pending);
+        bool ok = send_delta(field, pending, logprobs);
         pending.clear();
         return ok;
     }
@@ -1998,5 +2008,44 @@ public:
         return out;
     }
 };
+
+inline json::Value string_to_utf8_bytes_json(const std::string& s) {
+    json::Value arr;
+    arr.type = json::Value::Array;
+    arr.arr.reserve(s.size());
+    for (unsigned char c : s) {
+        arr.arr.push_back(json::Value{json::Value::Number, false, static_cast<double>(c), ""});
+    }
+    return arr;
+}
+
+template <typename DecodeFn>
+inline json::Value build_openai_logprobs_json(const std::vector<TokenLogprobEntry>& entries,
+                                              DecodeFn&& decode_token) {
+    json::Value content;
+    content.type = json::Value::Array;
+    for (const auto& e : entries) {
+        const std::string raw_tok = decode_token(e.token_id);
+        json::Value item;
+        item["token"] = json::Value{json::Value::String, false, 0, HttpServerBase::sanitize_utf8_for_json(raw_tok)};
+        item["logprob"] = json::Value{json::Value::Number, false, static_cast<double>(e.logprob)};
+        item["bytes"] = string_to_utf8_bytes_json(raw_tok);
+        json::Value top;
+        top.type = json::Value::Array;
+        for (const auto& kv : e.top) {
+            const std::string raw_alt = decode_token(kv.first);
+            json::Value t;
+            t["token"] = json::Value{json::Value::String, false, 0, HttpServerBase::sanitize_utf8_for_json(raw_alt)};
+            t["logprob"] = json::Value{json::Value::Number, false, static_cast<double>(kv.second)};
+            t["bytes"] = string_to_utf8_bytes_json(raw_alt);
+            top.arr.push_back(std::move(t));
+        }
+        item["top_logprobs"] = std::move(top);
+        content.arr.push_back(std::move(item));
+    }
+    json::Value out;
+    out["content"] = std::move(content);
+    return out;
+}
 
 } // namespace ink

@@ -92,6 +92,15 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         uint32_t seed = 42;
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
+        PenaltyTracker penalty_tracker;
+        bool return_logprobs = false;
+        int top_logprobs = 0;
+        std::deque<TokenLogprobEntry> pending_logprobs;
+        bool needs_host_logits() const { return return_logprobs || penalty_tracker.active(); }
+        void push_logprob(TokenLogprobEntry&& entry) {
+            std::lock_guard<std::mutex> lk(mu);
+            pending_logprobs.push_back(std::move(entry));
+        }
         std::unique_ptr<JsonSchemaMatcher> grammar;
         bool grammar_active() const { return grammar && grammar->is_active(); }
         bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
@@ -1096,7 +1105,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
                     if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
-                    if (r->temperature > 0.0f || r->grammar_active() || r->think_tracker.end_message_bias() > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
+                    if (r->temperature > 0.0f || r->grammar_active() || r->needs_host_logits() || r->think_tracker.end_message_bias() > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || rem > kShortBatchPrefillMaxTokens) continue;
@@ -1131,6 +1140,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             r->prefill_done = true;
                             r->last_tok = first_tok;
                             r->think_tracker.on_token(first_tok);
+                            r->penalty_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
                             bool finished_on_first = (first_tok == tok_.eos_id || r->generated >= r->max_tokens);
@@ -1209,13 +1219,21 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 int32_t first_tok = 0;
                 const float prefill_tb = last ? r->think_tracker.end_message_bias() : 0.0f;
-                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f)) {
+                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f || r->needs_host_logits())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
                     if (r->grammar_constraining()) {
                         r->grammar->apply_mask(logits.data(), (int)logits.size());
                     }
+                    if (r->penalty_tracker.active()) {
+                        r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
+                    }
                     const int32_t prefill_btok = (prefill_tb > 0.0f) ? r->think_tracker.end_message_id : -1;
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, prefill_btok, prefill_tb);
+                    if (last && r->return_logprobs) {
+                        r->push_logprob(
+                            compute_token_logprob(logits.data(), (int)logits.size(),
+                                                  first_tok, r->top_logprobs));
+                    }
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -1227,6 +1245,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
+                    r->penalty_tracker.on_token(first_tok);
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
@@ -1323,6 +1342,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
                 !active[0]->grammar_active() &&
+                !active[0]->needs_host_logits() &&
                 !active[0]->think_tracker.may_trigger_within(std::max(model_.draft_k, 7) + 1) &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
@@ -1452,6 +1472,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     bool done = false;
                     for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                         r->think_tracker.on_token(drafts[j]);
+                        r->penalty_tracker.on_token(drafts[j]);
                         r->push_token(drafts[j]);
                         r->generated++;
                         if (drafts[j] == tok_.eos_id) done = true;
@@ -1459,6 +1480,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (!done && r->generated < r->max_tokens) {
                         r->last_tok = bonus_tok;
                         r->think_tracker.on_token(r->last_tok);
+                        r->penalty_tracker.on_token(r->last_tok);
                         r->push_token(r->last_tok);
                         r->generated++;
                         if (r->last_tok == tok_.eos_id) done = true;
@@ -1757,6 +1779,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                     r->think_tracker.on_token(accepted_toks[j]);
+                    r->penalty_tracker.on_token(accepted_toks[j]);
                     r->push_token(accepted_toks[j]);
                     r->generated++;
                     if (accepted_toks[j] == tok_.eos_id) done = true;
@@ -1764,6 +1787,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (!done && r->generated < r->max_tokens) {
                     r->last_tok = bonus_tok;
                     r->think_tracker.on_token(r->last_tok);
+                    r->penalty_tracker.on_token(r->last_tok);
                     r->push_token(r->last_tok);
                     r->generated++;
                     if (r->last_tok == tok_.eos_id) done = true;
@@ -1831,7 +1855,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
-                        r->grammar_active() ||
+                        r->grammar_active() || r->needs_host_logits() ||
                         r->think_tracker.may_trigger_within(model_.draft_k + 1) ||
                         !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
@@ -2151,6 +2175,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
+                            r->penalty_tracker.on_token(drafts[b][j]);
                             r->push_token(drafts[b][j]);
                             r->generated++;
                             if (drafts[b][j] == tok_.eos_id) done = true;
@@ -2158,6 +2183,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         if (!done && r->generated < r->max_tokens) {
                             r->last_tok = bonus_tok;
                             r->think_tracker.on_token(r->last_tok);
+                            r->penalty_tracker.on_token(r->last_tok);
                             r->push_token(r->last_tok);
                             r->generated++;
                             if (r->last_tok == tok_.eos_id) done = true;
@@ -2277,9 +2303,10 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
                     const float tb = r->think_tracker.end_message_bias();
-                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f) {
+                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f || r->needs_host_logits()) {
                         const bool keep_ds_logit = (tb > 0.0f && !r->grammar_constraining() &&
                                                     (r->temperature <= 0.0f || can_batch_sampled) &&
+                                                    !r->needs_host_logits() &&
                                                     r->dspark_ready && model_.draft_k > 0 &&
                                                     r->slot_id >= 0 && r->slot_id < model_.max_dspark_slots());
                         if (!keep_ds_logit) {
@@ -2295,8 +2322,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
                         }
+                        if (r->penalty_tracker.active()) {
+                            r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
+                        }
                         const int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
                         all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, btok, tb);
+                        if (r->return_logprobs) {
+                            r->push_logprob(
+                                compute_token_logprob(logits.data(), (int)logits.size(),
+                                                      all_out[b], r->top_logprobs));
+                        }
                     } else {
                         batched_pos_in_batch.push_back(b);
                     }
@@ -2386,6 +2421,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     r->last_tok = all_out[b];
                     r->think_tracker.on_token(r->last_tok);
+                    r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
@@ -2533,6 +2569,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->top_k = sp.top_k;
         st->seed = sp.seed;
         st->rng.seed(st->seed);
+        st->penalty_tracker.frequency_penalty = sp.frequency_penalty;
+        st->penalty_tracker.presence_penalty = sp.presence_penalty;
+        st->penalty_tracker.repetition_penalty = sp.repetition_penalty;
+        st->penalty_tracker.logit_bias = sp.logit_bias;
+        st->return_logprobs = sp.return_logprobs;
+        st->top_logprobs = sp.top_logprobs;
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
@@ -2643,6 +2685,80 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         SseDeltaEmitter sse{fd, served_name_, stream, keepalive_interval_ms_.load(std::memory_order_relaxed), ant_sse.get()};
         StopSequenceMatcher stop_matcher(std::move(stop_seqs));
         bool stop_triggered = false;
+        struct PendingContentLogprob {
+            size_t start_off = 0;
+            size_t end_off = 0;
+            TokenLogprobEntry entry;
+        };
+        std::vector<PendingContentLogprob> raw_content_logprobs;
+        size_t raw_content_bytes = 0;
+        size_t content_fed_bytes = 0;
+        size_t stop_accepted_bytes = 0;
+        size_t streamed_lp_cursor = 0;
+
+        auto record_content_logprob = [&](const std::string& piece, bool has_lp, TokenLogprobEntry& lp) {
+            if (piece.empty()) return;
+            if (has_lp && !stop_triggered) {
+                const size_t s_off = raw_content_bytes;
+                raw_content_bytes += piece.size();
+                raw_content_logprobs.push_back(PendingContentLogprob{s_off, raw_content_bytes, std::move(lp)});
+            } else {
+                raw_content_bytes += piece.size();
+            }
+        };
+
+        auto discard_unemitted_logprobs = [&]() {
+            while (!raw_content_logprobs.empty() && raw_content_logprobs.back().end_off > content_fed_bytes) {
+                raw_content_logprobs.pop_back();
+            }
+            if (streamed_lp_cursor > raw_content_logprobs.size()) {
+                streamed_lp_cursor = raw_content_logprobs.size();
+            }
+            raw_content_bytes = content_fed_bytes;
+        };
+
+        auto collect_stream_logprobs = [&](bool& has_lp, json::Value& lp_json) {
+            has_lp = false;
+            if (!stream || !st->return_logprobs || is_anthropic) return;
+            std::vector<TokenLogprobEntry> batch;
+            while (streamed_lp_cursor < raw_content_logprobs.size()) {
+                const auto& item = raw_content_logprobs[streamed_lp_cursor];
+                const bool is_empty_tok = (item.start_off == item.end_off);
+                if (item.end_off <= stop_accepted_bytes && (!is_empty_tok || item.start_off < stop_accepted_bytes)) {
+                    batch.push_back(item.entry);
+                    ++streamed_lp_cursor;
+                } else {
+                    break;
+                }
+            }
+            if (!batch.empty()) {
+                lp_json = build_openai_logprobs_json(batch, [&](int32_t id) { return tok_.decode_token(id); });
+                has_lp = true;
+            }
+        };
+
+        auto push_content_utf8 = [&](const std::string& chunk) -> bool {
+            if (chunk.empty()) return true;
+            utf8_content_pending += chunk;
+            std::string ready = extract_complete_utf8_prefix(utf8_content_pending);
+            if (ready.empty()) return true;
+            full_content += ready;
+            bool has_lp = false;
+            json::Value lp_json;
+            collect_stream_logprobs(has_lp, lp_json);
+            return sse.send_delta("content", ready, has_lp ? &lp_json : nullptr);
+        };
+
+        auto flush_content_utf8 = [&]() -> bool {
+            if (utf8_content_pending.empty()) return true;
+            full_content += HttpServerBase::sanitize_utf8_for_json(utf8_content_pending);
+            bool has_lp = false;
+            json::Value lp_json;
+            collect_stream_logprobs(has_lp, lp_json);
+            bool ok = sse.send_delta("content", utf8_content_pending, has_lp ? &lp_json : nullptr);
+            utf8_content_pending.clear();
+            return ok;
+        };
 
         auto emit_utf8_delta = [&](const std::string& field, std::string& pending,
                                    const std::string& text, std::string& full_buf) -> bool {
@@ -2652,7 +2768,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         auto flush_utf8_buf = [&](const std::string& field, std::string& pending, std::string& full_buf) {
             if (pending.empty()) return;
             if (client_ok) {
-                client_ok = sse.flush_utf8(field, pending, full_buf);
+                if (field == "content") {
+                    client_ok = flush_content_utf8();
+                } else {
+                    client_ok = sse.flush_utf8(field, pending, full_buf);
+                }
             } else {
                 full_buf += pending;
                 pending.clear();
@@ -2660,15 +2780,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         };
 
         auto emit_content_with_stop = [&](const std::string& text) -> bool {
+            content_fed_bytes += text.size();
+            if (raw_content_bytes < content_fed_bytes) raw_content_bytes = content_fed_bytes;
             auto sr = stop_matcher.push(text);
             bool ok = true;
             if (!sr.emit.empty()) {
-                ok = emit_utf8_delta("content", utf8_content_pending, sr.emit, full_content);
+                stop_accepted_bytes += sr.emit.size();
+                ok = push_content_utf8(sr.emit);
             }
             if (sr.matched) {
                 stop_triggered = true;
                 if (ok && !utf8_content_pending.empty()) {
-                    ok = sse.flush_utf8("content", utf8_content_pending, full_content);
+                    ok = flush_content_utf8();
                 }
                 finish_reason = "stop";
             }
@@ -2679,8 +2802,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!stop_triggered && stop_matcher.active()) {
                 std::string tail = stop_matcher.flush();
                 if (!tail.empty()) {
+                    stop_accepted_bytes += tail.size();
                     if (client_ok) {
-                        client_ok = emit_utf8_delta("content", utf8_content_pending, tail, full_content);
+                        client_ok = push_content_utf8(tail);
                     } else {
                         full_content += tail;
                     }
@@ -2785,6 +2909,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         bool got_first = false;
         while (client_ok) {
             int32_t tid = -1;
+            TokenLogprobEntry tok_lp;
+            bool has_tok_lp = false;
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
@@ -2794,6 +2920,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (st->tokens.empty()) break;
                     tid = st->tokens.front();
                     st->tokens.pop_front();
+                    if (st->return_logprobs && !st->pending_logprobs.empty()) {
+                        tok_lp = std::move(st->pending_logprobs.front());
+                        st->pending_logprobs.pop_front();
+                        has_tok_lp = true;
+                    }
                 }
             }
             if (!woke) {
@@ -2873,9 +3004,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         }
                     } else if (!allow_dsml_tools) {
                         if (!stop_triggered) {
+                            record_content_logprob(piece, has_tok_lp, tok_lp);
                             client_ok = emit_content_with_stop(piece);
                         }
                     } else {
+                        record_content_logprob(piece, has_tok_lp, tok_lp);
                         dsml_pending += piece;
                         static const char* kOpenTags[] = {
                             "<｜DSML｜ calls>", "<｜DSML｜calls>",
@@ -2898,6 +3031,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 flush_utf8_buf("content", utf8_content_pending, full_content);
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
+                                discard_unemitted_logprobs();
                                 dsml_parser.reset(tool_calls.size());
                                 mode = ParseMode::DsmlTool;
                                 opened = true;
@@ -2953,6 +3087,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (mode == ParseMode::Thinking) {
                     client_ok = emit_utf8_delta("reasoning", utf8_reasoning_pending, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
+                    record_content_logprob(piece, has_tok_lp, tok_lp);
                     client_ok = emit_content_with_stop(piece);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
@@ -3030,6 +3165,21 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             json::Value resp = build_chat_completion_response(
                 served_name_, full_content, full_reasoning, std::move(tool_calls),
                 finish_reason, prompt_len, completion_tokens, st->cached_tokens);
+            if (st->return_logprobs && !raw_content_logprobs.empty() &&
+                resp.contains("choices") && resp["choices"].is_array() && !resp["choices"].arr.empty()) {
+                std::vector<TokenLogprobEntry> filtered_logprobs;
+                filtered_logprobs.reserve(raw_content_logprobs.size());
+                for (const auto& item : raw_content_logprobs) {
+                    const bool is_empty_tok = (item.start_off == item.end_off);
+                    if (!stop_triggered || (item.end_off <= stop_accepted_bytes && (!is_empty_tok || item.start_off < stop_accepted_bytes))) {
+                        filtered_logprobs.push_back(item.entry);
+                    }
+                }
+                if (!filtered_logprobs.empty()) {
+                    resp["choices"].arr[0]["logprobs"] = build_openai_logprobs_json(
+                        filtered_logprobs, [&](int32_t id) { return tok_.decode_token(id); });
+                }
+            }
             send_json(fd, 200, json::dump(resp));
         }
     }

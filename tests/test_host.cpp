@@ -18741,6 +18741,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_model_config_loader.inc"
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
+#include "test_openai_sampling_parity.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -47819,6 +47820,26 @@ int main(int argc, char** argv) {
     run_test("v1_graceful_drain_rejects_all_v1_routes_and_waits_for_inflight", test_v1_graceful_drain_rejects_all_v1_routes_and_waits_for_inflight);
     run_test("v1_declarative_config_json_and_kv_parsing_and_overrides", test_v1_declarative_config_json_and_kv_parsing_and_overrides);
     run_test("v1_metallib_zlib_decompress_roundtrip_and_errors", test_v1_metallib_zlib_decompress_roundtrip_and_errors);
+    run_test("sampling_parity_penalty_tracker_logit_bias", openai_sampling_parity_tests::test_penalty_tracker_logit_bias);
+    run_test("sampling_parity_penalty_tracker_frequency_and_presence", openai_sampling_parity_tests::test_penalty_tracker_frequency_and_presence);
+    run_test("sampling_parity_penalty_tracker_repetition_penalty", openai_sampling_parity_tests::test_penalty_tracker_repetition_penalty);
+    run_test("sampling_parity_penalty_tracker_active_flag", openai_sampling_parity_tests::test_penalty_tracker_active_flag);
+    run_test("sampling_parity_penalty_tracker_reset", openai_sampling_parity_tests::test_penalty_tracker_reset);
+    run_test("sampling_parity_compute_token_logprob_basic", openai_sampling_parity_tests::test_compute_token_logprob_basic);
+    run_test("sampling_parity_compute_token_logprob_top_k", openai_sampling_parity_tests::test_compute_token_logprob_top_k);
+    run_test("sampling_parity_compute_token_logprob_neg_inf", openai_sampling_parity_tests::test_compute_token_logprob_neg_inf);
+    run_test("sampling_parity_compute_token_logprob_softcap", openai_sampling_parity_tests::test_compute_token_logprob_softcap);
+    run_test("sampling_parity_compute_token_logprob_all_nonfinite", openai_sampling_parity_tests::test_compute_token_logprob_all_nonfinite);
+    run_test("sampling_parity_sanitize_utf8_in_logprobs", openai_sampling_parity_tests::test_sanitize_utf8_in_logprobs);
+    run_test("sampling_parity_parse_sampling_params_new_fields", openai_sampling_parity_tests::test_parse_sampling_params_new_fields);
+    run_test("sampling_parity_parse_sampling_params_defaults", openai_sampling_parity_tests::test_parse_sampling_params_defaults);
+    run_test("sampling_parity_openai_server", openai_sampling_parity_tests::test_openai_server_sampling_parity);
+    run_test("sampling_parity_decode_fast_path_bypass", openai_sampling_parity_tests::test_decode_fast_path_bypass);
+    run_test("sampling_parity_openai_sse_streaming_logprobs", openai_sampling_parity_tests::test_openai_sse_streaming_logprobs);
+    run_test("sampling_parity_tool_tag_modes_logprobs", openai_sampling_parity_tests::test_tool_tag_modes_logprobs);
+    run_test("sampling_parity_deepseek_server", openai_sampling_parity_tests::test_deepseek_server_sampling_parity);
+    run_test("sampling_parity_deepseek_sse_streaming_logprobs", openai_sampling_parity_tests::test_deepseek_sse_streaming_logprobs);
+    run_test("sampling_parity_softcap_penalty_and_suppressed_special_tokens", openai_sampling_parity_tests::test_softcap_penalty_and_suppressed_special_tokens);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
