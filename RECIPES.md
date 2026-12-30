@@ -26,6 +26,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
     - [`NemoChonk-Flash-422B` EXL3 3.0 bpw (`2× DGX Spark`, 100% Resident)](#nemochonk-flash-422b-exl3-30-bpw-2-dgx-spark-100-resident)
     - [`NemoChonk-Flash-422B` FITQ2 3.5 bpw (`2× DGX Spark`, `262K`)](#nemochonk-flash-422b-fitq2-35-bpw-2-dgx-spark-262k)
     - [`DeepSeek-V4.1-Flash` (`2× DGX Spark`)](#deepseek-v41-flash-2-dgx-spark)
+    - [`Muse-Glimmer-1.5-30B-NVFP4` (`2× DGX Spark`, `TP=2`)](#muse-glimmer-15-30b-nvfp4-2-dgx-spark-tp2)
     - [`Qwen4-35B-A3B` (`2× DGX Spark`)](#qwen4-35b-a3b-2-dgx-spark)
     - [`Inkling-2-Mini` (`2× DGX Spark`)](#inkling-2-mini-2-dgx-spark)
 - [2. CUDA — NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, AWS `g7e.4xlarge`)](#2-cuda--nvidia-rtx-pro-6000-blackwell-sm_120a-aws-g7e4xlarge)
@@ -68,6 +69,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 - [Coding Agent Client Configuration (`omp` & `pi.dev`)](#coding-agent-client-configuration-omp--pidev)
   - [`omp` (`~/.omp/agent/models.yml`)](#omp-ompagentmodelsyml)
   - [`pi.dev` (`~/.pi/agent/models.json`)](#pidev-piagentmodelsjson)
+  - [Anthropic `/v1/messages` API (`curl` & `pi`)](#anthropic-v1messages-api-curl--pi)
 
 ---
 
@@ -76,7 +78,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | Platform | Backend / Build | `Qwen4-35B-A3B` (`NVFP4` / `FP8` / `FITQ2`) | `NemoChonk` (`Nano 95B` / `Flash 422B`) | `Muse-Glimmer-1.5` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` | `Hy4.1-flash` / `GLM-5.4` |
 |---|---|---|---|---|---|---|---|
 | **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) (`NVFP4`)<br>[`recipes/qwen4/fp8-dgx-spark.sh`](recipes/qwen4/fp8-dgx-spark.sh) (`FP8`)<br>[`recipes/qwen4/fitq2-dgx-spark.sh`](recipes/qwen4/fitq2-dgx-spark.sh) (`FITQ2-2.75bpw`, `262K`) | [`recipes/nemochonk/nano-dgx-spark.sh`](recipes/nemochonk/nano-dgx-spark.sh) (`Nano 95B`) | [`recipes/muse-glimmer/dgx-spark.sh`](recipes/muse-glimmer/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — | [`recipes/hy41-flash/dgx-spark-fitq2.sh`](recipes/hy41-flash/dgx-spark-fitq2.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=3`, `4×262K` + Vision) |
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | — | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `4×262K` SWA-ring + FP8 KV)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-exl3-dgx-spark-tp2.sh) (`Flash 422B EXL3`, 100% resident)<br>[`recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh`](recipes/nemochonk/flash-422b-fitq2-dgx-spark-tp2.sh) (`Flash 422B FITQ2-3.5bpw`, `262K`) | [`recipes/muse-glimmer/dgx-spark-tp2.sh`](recipes/muse-glimmer/dgx-spark-tp2.sh) (`16×262K` / `8×524K` / `8×1M`, opt-in `--kv-int2`) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) (`1017`)<br>[`recipes/deepseek/dgx-spark-1214-tp2.sh`](recipes/deepseek/dgx-spark-1214-tp2.sh) (`1214`, `COLD_MOE_PCT=0` + Paged CSA2 `8×262K`) | [`recipes/hy41-flash/dgx-spark-tp2.sh`](recipes/hy41-flash/dgx-spark-tp2.sh) (`Hy4.1-flash-INT4`, `DFly2.1 k=5`, `4×262K` SWA-ring + FP8 KV)<br>[`recipes/glm54/dgx-spark-tp2.sh`](recipes/glm54/dgx-spark-tp2.sh) (`GLM-5.4 EXL3-2.25bpw`, `262K`) |
 | **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | — | — | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — | — |
 | **AMD Strix Halo (`gfx1151`)** | ROCm 7.2 (`make -j ROCM=1 ROCM_ARCH=gfx1151`) | [`recipes/qwen4/nvfp4-strix-halo-rocm.sh`](recipes/qwen4/nvfp4-strix-halo-rocm.sh) (`NVFP4`, `262K`)<br>[`recipes/qwen4/fp8-strix-halo-rocm.sh`](recipes/qwen4/fp8-strix-halo-rocm.sh) (`FP8`, `263K`)<br>[`recipes/qwen4/fitq2-strix-halo-rocm.sh`](recipes/qwen4/fitq2-strix-halo-rocm.sh) (`FITQ2-3bpw`, `262K`) | [`recipes/nemochonk/nano-strix-halo-rocm.sh`](recipes/nemochonk/nano-strix-halo-rocm.sh) (`Nano 95B` / `EXL3`)<br>[`recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh`](recipes/nemochonk/flash-422b-strix-halo-cold-moe.sh) (`Flash 422B` Cold-MoE) | [`recipes/muse-glimmer/strix-halo-rocm.sh`](recipes/muse-glimmer/strix-halo-rocm.sh) | — | — | [`recipes/hy41-flash/fitq2-strix-halo-rocm.sh`](recipes/hy41-flash/fitq2-strix-halo-rocm.sh) (`Hy4.1-flash-FITQ2-3.05bpw`, `DFly2.1 k=4`, `4×262K` + Vision) |
 | **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | — | — | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — | — |
@@ -98,8 +100,37 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 | **Opt-in Draft NVFP4** *(CUDA Qwen4)* | `--draft-nvfp4` (`MODE=draft-nvfp4`) | Quantizes only the DFlash2 drafter + draft LM head to NVFP4; **target model stays 100% lossless** | Faster speculative decode on CUDA with exact target distribution parity |
 | **Opt-in Dense NVFP4** *(Lossy, NemoChonk)* | `--dense-nvfp4` (`MODE=dense-nvfp4`) | Quantizes NemoChonk dense/attention/head weights for higher decode throughput while keeping routed MoE weights intact | Opt-in speed tier for NemoChonk across Metal 4.0, CUDA, and ROCm when minor quantization drift is acceptable |
 | **Opt-in Fast FP8** *(Lossy)* | `--fast-fp8` (`MODE=fast-fp8`) | Quantizes dense/HC/shared/LM-head + drafter to NVFP4 and enables FP8 KV cache | Maximum throughput when minor quantization drift is acceptable |
-| **Opt-in Prefill Mode** *(Metal)* | `--prefill-mode exact\|fast\|turbo` | `exact` (default, lossless); `fast` (near-lossless top-4 MoE on non-tail prompt tokens); `turbo` (`fast` + lossy Prefill Scout chunk pruning) | `fast` for ~1.2–1.4× faster long prefill; `turbo` for long prose/RAG only (**not dense code**) |
+| **Opt-in Prefill Mode** *(Metal & ROCm)* | `--prefill-mode exact\|fast\|turbo` | `exact` (default, lossless); `fast` (near-lossless top-4 MoE on non-tail prompt tokens); `turbo` (`fast` + lossy Prefill Scout chunk pruning) | `fast` for faster long prefill (`370.3 tok/s` 16K & `-6.73 GB` VRAM on ROCm NemoChonk); `turbo` for long prose/RAG only (**not dense code**) |
+| **Opt-in 2-Bit KV (`v1.0.0`)** *(PinForge-NoLU)* | `--kv-int2` | PinForge-NoLU 2-bit KV cache (`4.47×` smaller vs BF16 on Muse-Glimmer: `58.09 → 13.00 GiB` for `16×262K` on M5 Max, `29.05 → 6.50 GiB/rank` on `TP=2` Spark, `58.26 → 13.02 GiB` on Strix Halo; `2.06×` smaller than INT4 on Metal Inkling with `1.87×` faster 131K attention) | High-concurrency (`c=8..16`) long-context (`262K`) serving with verified 20K–131K NIAH recall |
+| **Opt-in KVQSA (`v1.0.0`)** | `--kvqsa-dir <dir>` | Loads KVQSA sparse attention index/calibration data (`2.12×` 52L attention at 64K, `+9.8%` decode, `100%` needle at `3.4%` KV) | Long-context Metal workloads where sparse KV selection reduces attention bandwidth |
+| **Opt-in PAP-ACE (`v1.0.0`)** | `--pap-ace` *(plus `--pap-ace-interval`, `--pap-ace-threshold`, `--pap-ace-max-probe-tokens`)* | Reasoning early stopping via periodic answer-confidence probing (`+5.0 pts` Exact Acc `95%`, `-26.3%` tokens on ROCm Qwen4) | Thinking/reasoning workloads where shorter, higher-accuracy chains are desired |
+| **Opt-in Gumbo Tree Spec (`v1.0.0`)** | `--gumbo-tree` | Enables Gumbo `#1176` `temp=1.0` tree speculative decoding (`+3.5%` tok/s, `+5.3%` `mean_a` on CUDA) | Sampled (`temp=1.0`) speculative decoding on CUDA |
+| **Opt-in PCA Draft Head (`v1.0.0`)** | `--draft-pca-head <path>` | Loads a Rank-`r` PCA draft `lm_head` (`.safetensors` / `.wgpca`) for NemoChonk CUDA/Metal (`6.79×` `M=1` / `9.33×` `M=8` at Rank-256) | Accelerating DFlash2/MTP draft `lm_head` projection on NemoChonk |
+| **Opt-in Adaptive Spec (`v1.0.0`)** | `--adaptive-spec` | Enables the cost-aware `SpecCostGovernor` (`tok/ms` adaptive bypass and periodic probing) | Mixed-concurrency or low-acceptance workloads where speculative drafting should auto-bypass when net-negative |
+| **Custom Chat Template (`v1.0.0`)** | `--chat-template-file <path>` | Loads an explicit Jinja2 chat template (`.jinja`) file instead of the checkpoint's embedded template | Custom tool-calling/system-prompt templates or checkpoints missing `chat_template` |
+| **Config File (`v1.0.0`)** | `--config <path>` *(validate with `--print-config` / `--config-check`)* | Loads default CLI options from a JSON or `key=value`/TOML config file; explicit CLI flags always override | Reproducible, version-controlled server deployments without long shell command lines |
 | **Opt-in Prose DRY** | `--dry-multiplier 0.8 --dry-allowed-length 8` | Suppresses long repetitive prose loops (`dry_allowed_length=8` avoids short identifier collisions) | Long-form creative writing only — **do not enable for coding/CLI workloads** |
+
+Example `--config` (`server.toml`) + `--chat-template-file` + `--kv-int2` + `--adaptive-spec`:
+
+```toml
+model = "./Muse-Glimmer-1.5-30B-NVFP4"
+dflash2 = "./Muse-Glimmer-1.5-30B-NVFP4-assistant"
+draft-k = 15
+max-slots = 16
+max-seq-len = 262144
+kv-int2 = true
+chat-template-file = "./templates/custom.jinja"
+port = 8888
+```
+
+```bash
+# Validate resolved config as JSON and exit 0:
+./warpgrid --config ./server.toml --print-config
+
+# Launch with CLI overrides (including CLI-only flags like --adaptive-spec):
+./warpgrid --config ./server.toml --adaptive-spec --port 8899
+```
 
 > **Safe DRY Guarantee:** DRY is disabled by default (`0.0`) for **all models** (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `NemoChonk`, and `Muse-Glimmer-1.5`). Even if a server is started with `--dry-multiplier <val>`, greedy requests (`temperature: 0.0`) automatically bypass server-default DRY unless the caller explicitly passes `dry_multiplier` in the request JSON.
 >
@@ -368,6 +399,26 @@ TP_RANK=1 TP_MASTER=192.168.100.1:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
 - **Single-user decode (`c=1`):** **`79.3–104.4 tok/s`** (`TTFT 259–316 ms`, DSpark `mean_a 4.50–5.09`); live coding-agent sessions at `43K–52K` cached context sustain **`25–34 tok/s`** (`TTFT 1.36s` @ `51.8K` cached).
 - **8-dev Pi-shaped stress + 9th-dev SSD spill (`1 / 2 / 4 / 6 / 8` devs, `48` requests, `0` errors, `0` OOMs):** **`60.17 tok/s`** aggregate at `c=8`, **`0.003%`** cold-expert miss share, minimum OS `MemAvailable` **`8.18 GiB`** (Rank 0) / **`7.94 GiB`** (Rank 1), max swap **`44 KiB`**.
 - **Quality (`gbench` on WarpGrid, `6` suites):** `IFEval avg@3` (`8192` tok) **`98.0%`**, `CRUXEval` **`98.0%`**, `HumanEval` **`94.5%`**, `HumanEval+` **`91.5%`**, `AMC/AIME avg@3` **`73.3%`**, `LiveCodeBench (N=20)` **`71.4%`** (Engram-ON exact `KL(BF16 ‖ Q)` = **`0.04115`**, Top-1 **`94.86%`**).
+
+#### `Muse-Glimmer-1.5-30B-NVFP4` (`2× DGX Spark`, `TP=2`)
+
+Serves `Muse-Glimmer-1.5-30B-NVFP4` across `2× DGX Spark TP=2` over RoCE RDMA with `CTX_PROFILE=quarter` (`16 × 262K`, default), `half` (`8 × 524K`), or `full` (`8 × 1M`), plus opt-in `--kv-int2` (PinForge-NoLU 2-bit KV) to cut `16 × 262K` KV from `29.05 → 6.50 GiB/rank` (`4.47×` smaller) and lift `c=16` 20K ctx throughput to **`156.93 tok/s`**:
+
+```bash
+# 1. Master (Rank 0, serves OpenAI + Anthropic /v1/messages API + /dashboard on :8888):
+TP_RANK=0 TP_MASTER=<rank0-ip>:29500 \
+  MODEL_DIR=./Muse-Glimmer-1.5-30B-NVFP4 \
+  DFLASH2_DIR=./Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  ./recipes/muse-glimmer/dgx-spark-tp2.sh --kv-int2
+
+# 2. Worker (Rank 1 — pass the same extra flags on both ranks):
+TP_RANK=1 TP_MASTER=<rank0-ip>:29500 \
+  MODEL_DIR=./Muse-Glimmer-1.5-30B-NVFP4 \
+  DFLASH2_DIR=./Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  ./recipes/muse-glimmer/dgx-spark-tp2.sh --kv-int2
+```
+
+**Measured (`v1.0.0`, `2× DGX Spark TP=2`, `sm_121a`, `16 × 262K`):** `k=0` **`25.8 tok/s`** (`1.78×`), `--dflash2` **`59.9 tok/s`** code; `20K` ctx `c=8` **`105.74 tok/s`**, `c=12` **`133.89 tok/s`** (`--kv-int2`), `c=16` **`147.41 tok/s`** (BF16 KV) / **`156.93 tok/s`** (`--kv-int2`, 20K NIAH PASS).
 
 #### `Qwen4-35B-A3B` (`2× DGX Spark`)
 
@@ -995,6 +1046,75 @@ providers:
           "reasoning": true,
           "input": ["text", "image"],
           "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}
+```
+
+### Anthropic `/v1/messages` API (`curl` & `pi`)
+
+`warpgrid` natively serves the Anthropic Messages API (`POST /v1/messages` — both streaming SSE and non-streaming, including tool calling — and `POST /v1/messages/count_tokens`) alongside OpenAI `/v1/chat/completions`.
+
+**`curl` non-streaming request:**
+```bash
+curl -s http://127.0.0.1:8888/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local-dummy-key" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "Muse-Glimmer-1.5",
+    "max_tokens": 256,
+    "messages": [
+      {"role": "user", "content": "Explain how RadixPrefixCache avoids redundant prefill."}
+    ]
+  }'
+```
+
+**`curl` streaming SSE request & token counting:**
+```bash
+curl -N http://127.0.0.1:8888/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local-dummy-key" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "Muse-Glimmer-1.5",
+    "max_tokens": 256,
+    "stream": true,
+    "messages": [
+      {"role": "user", "content": "Write a minimal C++20 ring buffer."}
+    ]
+  }'
+
+curl -s http://127.0.0.1:8888/v1/messages/count_tokens \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: local-dummy-key" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "Muse-Glimmer-1.5",
+    "messages": [
+      {"role": "user", "content": "Count the tokens in this prompt."}
+    ]
+  }'
+```
+
+**`pi` (`~/.pi/agent/models.json`) using `"api": "anthropic-messages"`:**
+```json
+{
+  "providers": {
+    "warpgrid-anthropic": {
+      "baseUrl": "http://127.0.0.1:8888",
+      "api": "anthropic-messages",
+      "apiKey": "local-dummy-key",
+      "models": [
+        {
+          "id": "Muse-Glimmer-1.5",
+          "name": "Muse-Glimmer-1.5 (warpgrid Anthropic API)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
           "maxTokens": 16384
         }
       ]
