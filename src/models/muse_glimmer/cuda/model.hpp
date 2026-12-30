@@ -504,10 +504,16 @@ private:
         ForwardVerifySampled = 13,
         ForwardBatchVerifySampled = 14,
         RollbackConv = 15,
-        SetSlotVision = 15,
-        ClearSlotVision = 16,
-        ForwardBatchDecodeLogitsGpuOnly = 17,
+        SetSlotVision = 16,
+        ClearSlotVision = 17,
+        ForwardBatchDecodeLogitsGpuOnly = 18,
     };
+    static_assert(static_cast<int32_t>(MgTpOp::RollbackConv) != static_cast<int32_t>(MgTpOp::SetSlotVision),
+                  "MgTpOp values must be unique");
+    static_assert(static_cast<int32_t>(MgTpOp::SetSlotVision) != static_cast<int32_t>(MgTpOp::ClearSlotVision),
+                  "MgTpOp values must be unique");
+    static_assert(static_cast<int32_t>(MgTpOp::ClearSlotVision) != static_cast<int32_t>(MgTpOp::ForwardBatchDecodeLogitsGpuOnly),
+                  "MgTpOp values must be unique");
     struct MgTpCmd {
         MgTpOp op = MgTpOp::Shutdown;
         int32_t T = 0;
