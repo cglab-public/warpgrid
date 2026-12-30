@@ -963,7 +963,7 @@ Build with `make -j ARCH=sm_121a` (DGX Spark) or `make -j ARCH=sm_120a` (RTX PRO
 | **`1K` Prefill (`K=4` / `K=1`)** | **`4,917 tok/s`** (`K=4`) / **`11,830 tok/s`** (`K=1`) |
 | **`4K` Prefill (`K=4`)** | **`4,627 tok/s`** |
 | **`62K` Prefill (`K=4`)** | **`2,616 tok/s`** (BF16 KV, `23.7s`) / **`2,630 tok/s`** (FP8 KV, `23.6s`) |
-| **`62K` Decode (`--kv-dtype fp8 --self-spec --draft-k 2`)** | **`30.3 tok/s`** |
+| **`62K` Decode (`--kv-dtype fp8 --self-spec --draft-k 2`)** | **`29.94 tok/s`** |
 
 ### AMD ROCm (Strix Halo `gfx1151` / Instinct)
 
@@ -983,8 +983,8 @@ Build with `make -j ROCM=1 ROCM_ARCH=gfx1151` (Strix Halo) or `make -j ROCM=1 RO
 |---|---|
 | **`1K` Prefill (`K=4` / `K=1`)** | **`507 tok/s`** (`K=4`) / **`1,168 tok/s`** (`K=1`) |
 | **`4K` Prefill (`K=4` / `K=1`)** | **`659 tok/s`** (`K=4`) / **`1,551 tok/s`** (`K=1`) |
-| **Short Decode (`K=4 --self-spec --draft-k 2` / `K=1`)** | **`31.1 tok/s`** (`mean_a=2.78`, `31.0` with FP8 KV) / **`53.4 tok/s`** (`K=1`) |
-| **`16K` Context Decode & Prefill** | **`27.1 tok/s`** decode (`463 tok/s` prefill) |
+| **Short Decode (`K=4 --self-spec --draft-k 2` / `K=1`)** | **`31.1 tok/s`** (BF16 KV, `mean_a=2.78`; `31.0` with FP8 KV) / **`53.4 tok/s`** (`K=1`) |
+| **`16K` Context Decode & Prefill** | **`27.1 tok/s`** decode (BF16 KV; `26.5` with FP8 KV; `463 tok/s` prefill) |
 | **Multi-Turn Prefix Cache** | **`97.5%`** hit (**`11.7×`** TTFT speedup) |
 
 ---

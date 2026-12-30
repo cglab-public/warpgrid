@@ -408,5 +408,37 @@ class SuiteNotesTest(unittest.TestCase):
         self.assertIn("> - compile check skipped for rust: compiler not installed", text)
 
 
+class HighlightsDocsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = render_benchmarks(SUITE, [], include_highlights=True)
+
+    def test_restores_hy41_flash_and_dory2_tables_with_corrections(self):
+        self.assertIn("Hy4.1-flash-FITQ2-3.05bpw", self.text)
+        self.assertIn("91/100", self.text)
+        self.assertIn("88.0%", self.text)
+        self.assertIn("Dory2.0-4B", self.text)
+        self.assertIn("29.94 tok/s", self.text)
+        self.assertIn("BF16 KV", self.text)
+        self.assertIn("31.1 tok/s", self.text)
+        self.assertIn("27.1 tok/s", self.text)
+
+    def test_clarifies_m5_max_c4_and_spark_bandwidth(self):
+        self.assertIn("26.5 → 39.2 tok/s", self.text)
+        self.assertIn("short-ctx", self.text)
+        self.assertIn("peak empirical GEMV decode", self.text)
+        self.assertIn("sustained STREAM", self.text)
+
+    def test_replaces_estimated_dev_counts_with_measured_sessions(self):
+        for removed in ("Practical Concurrent-Developer Capacity", "15–20", "25–35", "20–24", "35–45", "45–50", "80–120"):
+            self.assertNotIn(removed, self.text)
+        for measured in ("bench/bench_muse_sessions.py", "30.7 tok/s", "42.8 tok/s", "55.4 tok/s", "13.5 tok/s", "20.6 tok/s"):
+            self.assertIn(measured, self.text)
+
+    def test_drops_decommissioned_reap256_name(self):
+        self.assertNotIn("REAP256", self.text)
+        self.assertNotIn("1214-REAP", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()

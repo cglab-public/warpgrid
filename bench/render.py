@@ -99,7 +99,7 @@ Official single source of truth for `warpgrid v1.0.0` (Waves 1–3 + the cross-p
 
 | Model / Feature | PR | Key `v1.0.0` Result |
 |---|---|---|
-| **`Muse-Glimmer-1.5-30B-NVFP4`** (`c>1` stack + `--kv-int2`) | `#465`, `#466` | **`103.6 tok/s`** at `c=16` 20K ctx · **`39.2 tok/s`** at `c=4` (`+47.9%`) · `--kv-int2` (PinForge-NoLU) cuts `16×262K` KV **`58.09 → 13.00 GiB`** (20K NIAH PASS) |
+| **`Muse-Glimmer-1.5-30B-NVFP4`** (`c>1` stack + `--kv-int2`) | `#465`, `#466` | **`103.6 tok/s`** at `c=16` 20K ctx · **`39.2 tok/s`** at `c=4`, `20K` ctx (`26.5 → 39.2 tok/s`, **`+47.9%`** with packed batched DFlash2; vs `v0.10.0` short-ctx `k=0` `50.2–56+ tok/s`) · `--kv-int2` (PinForge-NoLU) cuts `16×262K` KV **`58.09 → 13.00 GiB`** (20K NIAH PASS) |
 | **`Dory2`** | `#451` | **`+16.7%`** P2526 prefill |
 | **`NemoChonk`** | `#451`, `#459`, `#460` | **`+5.4%`** prefill & **`1.45×`** `lm_head` (`#451`) · Rank-256 PCA draft `lm_head` **`6.79×`** `M=1` / **`9.33×`** `M=8` (`#460`) · TreeStack **`360 → 90 MiB/slot`** (`#459`) |
 | **`Qwen4`** | `#456` | TreeStack **`480 → 120 MiB/slot`** (`0-ULP`) |
@@ -122,13 +122,57 @@ Official single source of truth for `warpgrid v1.0.0` (Waves 1–3 + the cross-p
 | **`NemoChonk` (`--prefill-mode fast`)** | `#455` | **`370.3 tok/s`** 16K (`+36.7%` 4K, **`-6.73 GB`** VRAM, `3/3` NIAH PASS) |
 | **`PAP-ACE` (`--pap-ace` on `Qwen4`)** | `#457` | Opt-in reasoning early stopping: **`+5.0 pts`** Exact Acc (**`95%`**), **`-26.3%`** tokens |
 
-### Practical Concurrent-Developer Capacity (`Muse-Glimmer-1.5-30B-NVFP4`, `262K` Context)
+### Measured Multi-Session Staggered Throughput (`Muse-Glimmer-1.5-30B-NVFP4`, `bench/bench_muse_sessions.py`)
 
-| Hardware | Heavy Continuous Agents | Interactive Devs (BF16 KV) | Interactive Devs (`--kv-int2`) |
-|---|---:|---:|---:|
-| **`1× Strix Halo (128 GB)`** | **`6–8`** | `15–20` | **`25–35`** |
-| **`1× DGX Spark (128 GB)`** | **`8–10`** | `20–24` | **`35–45`** |
-| **`2× DGX Spark TP=2 (256 GB)`** | **`16–24`** | `45–50` | **`80–120`** |"""
+Measured with [`bench/bench_muse_sessions.py`](bench/bench_muse_sessions.py) (`20K` shared repository prefix, 6 turns/session, 4s staggered starts, empirical tool-execution pauses):
+
+| Hardware | Concurrency | Aggregate Throughput | User Median | Warm Turn (p50) | Median TTFT | Cache Hit |
+|---|---:|---:|---:|---:|---:|---:|
+| **`2× DGX Spark TP=2 (256 GB)`** | `c=4` | **`30.7 tok/s`** | — | **`14.2s`** | **`0.72s`** | — |
+| **`2× DGX Spark TP=2 (256 GB)`** | `c=8` | **`42.8 tok/s`** | — | **`16.1s`** | **`0.71s`** | — |
+| **`2× DGX Spark TP=2 (256 GB)`** | `c=16` | **`55.4 tok/s`** | — | **`23.0s`** | **`1.01s`** | — |
+| **`1× Strix Halo (128 GB)`** | `c=4` | **`13.5 tok/s`** | **`20.5 tok/s`** | **`23.4s`** | — | **`81.5%`** |
+| **`1× Strix Halo (128 GB)`** | `c=8` | **`20.6 tok/s`** | **`24.3 tok/s`** | **`31.6s`** | — | **`88.9%`** |"""
+
+
+V0130_HIGHLIGHTS = r"""## v0.13.0 Highlights
+
+### `Dory2.0-4B` (NVIDIA Nemotron-Labs Looped Hybrid Transformer, `NVFP4+MXFP8`, `4 × 262K` / `1 × 262K`)
+
+52-layer (`14` input + `24` recurrent + `14` output) looped hybrid transformer (`3.3 GiB` weights) with configurable `--num-loops 1..4`, lossless `K=1 → K=4` self-speculative decoding (`--self-spec --draft-k 2`, `mean_a = 2.61–2.89`), Shared-KV Split-K attention, and opt-in per-head-token FP8 E4M3 KV (`--kv-dtype fp8`). See [RECIPES.md](RECIPES.md#7-dory20-4b-nvidia-nemotron-labs-looped-hybrid-transformer) for exact launch commands.
+
+| Platform | Config | Prefill | Decode (`--self-spec --draft-k 2`) | Memory |
+|---|---|---:|---:|---|
+| **Apple M4 Mac mini (16 GB)** | `K=3`, `chunk=2048`, `--kv-dtype fp8`, `1×262K` | **`220–226 tok/s`** | **`19.0–19.8 tok/s`** (`16.3–16.8` @ `10K–14K` ctx) | **`4.87 GiB` RSS, `0 MB` swap** |
+| **Apple M5 Max (Metal 4.0)** | `K=4`, `chunk=2048`, `--kv-dtype fp8`, `4×262K` | **`1,147 tok/s`** (`2,982` @ `K=1`) | **`37.7 tok/s`** @ `62K` ctx FP8 KV (`32.6` BF16 KV) | **`12.2 GiB` KV** (`-49.2%`) |
+| **NVIDIA DGX Spark (CUDA `sm_121a`)** | `K=4`, `chunk=2048`, `--kv-dtype fp8`, `4×262K` | **`4,917 tok/s`** @ `1K` (`11,830` @ `K=1`) · **`4,627`** @ `4K` · **`2,630`** @ `62K` (`9.6×`) | **`29.94 tok/s`** @ `62K` ctx | **`-11.6 GiB` RSS** |
+| **AMD Strix Halo (ROCm `gfx1151`)** | `K=4`, `chunk=2048`, `4×262K` | **`659 tok/s`** @ `4K` (`37.7×`) · **`1,551`** @ `K=1` | **`31.1 tok/s`** short (BF16 KV; `31.0` FP8 KV) · **`27.1 tok/s`** @ `16K` ctx (BF16 KV; `26.5` FP8 KV) | **`-48.4%` KV VRAM** (`--kv-dtype fp8`) |"""
+
+
+V0120_HIGHLIGHTS = r"""## v0.12.0 Highlights
+
+### `Hy4.1-flash-FITQ2-3.05bpw` (Single-Box 128 GB, `4 × 262K`, FP8 KV, Built-In `DFly2.1` + Vision)
+
+Serves [`cglab-org/Hy4.1-flash-FITQ2-3.05bpw`](https://huggingface.co/cglab-org/Hy4.1-flash-FITQ2-3.05bpw) (`83.58 GiB`, INT4 Engram 100% resident with zero disk offload) across **1× NVIDIA DGX Spark (CUDA `sm_121a`)**, **AMD Strix Halo (ROCm `gfx1151`)**, and **Apple M5 Max (Metal 4.0)** with `--max-slots 4 --max-seq 262144 --max-chunk 2048 --kv-dtype fp8 --reserve-answer-tokens 128`.
+
+#### Single-Box 128 GB Performance (`4 × 262K`, FP8 KV, Vision ON)
+
+| Platform (128 GB) | Undrafted `k=0` (`c=1`) | **Built-in `DFly2.1` (`c=1`)** | Undrafted `k=0` (`c=4` total) | **Built-in `DFly2.1` (`c=4` total)** | Prefill (`chunk=2048`) |
+|---|---:|---|---:|---:|---|
+| **1× NVIDIA DGX Spark** (`sm_121a`, `DRAFT_K=3`) | `24.10 tok/s` | **`32.12`** mean · **`50.36`** Python code | `54.02 tok/s` | **`54.46 tok/s`** | **`1,058`** (`6K`) · **`901 tok/s`** (`16K`) |
+| **AMD Strix Halo** (`gfx1151`, `DRAFT_K=4`) | **`22.7 tok/s`** (`23.3` graphed) | **`27.0`** thinking · **`28.9`** 4K prose · **`34.5`** code · **`41.6–46.7`** (`8.6K–12K` ctx) | **`55.9`** mixed · **`73.5`** 4× story | **`62.4`** mixed · **`89.1`** 4× prose · **`119.3`** 4× code | **`858`** (`1K`) · **`844`** (`4K`) · **`830 tok/s`** (`6K`) |
+| **Apple M5 Max** (Metal 4.0, `DRAFT_K=3`) | **`26.7`** live (`31.17` engine) | **`33.65 tok/s`** (`33.4–33.9`) | `39.4` live (`63.30` engine) | **`43.0 tok/s`** (`42.1–43.9`) | **`593`** (`1K`) · **`852`** (`3K`) · **`922`** (`6K`) · **`797 tok/s`** (`16K`) |
+
+#### Verification & Quality Scorecard (`Hy4.1-flash-FITQ2-3.05bpw`, `4 × 262K`, Vision ON, `DFly2.1` ON)
+
+| Gate / Benchmark | Result | Details |
+|---|---|---|
+| **E2E Hardening Suite (with Vision)** | **`54 / 54`** | Passed on all 3 platforms (CUDA, ROCm, Metal) |
+| **TEB Hardmode** | **`91/100`** | `TC-45` PASS (`2/2`) |
+| **LiveCodeBench (`150` items)** | **`132/150` (`88.0%`)** | `66.0%` `code_generation` · `100.0%` `code_execution` · `98.0%` `test_output_prediction` |
+| **CRUXEval** | **`49/50` (`98.0%`)** | — |
+| **IFEval** | **`46/50` (`92.0%`)** | — |
+| **MMLU-Pro** | **`39/50` (`78.0%`)** | — |"""
 
 
 V0103_HIGHLIGHTS = r"""## v0.10.3 Highlights
@@ -145,7 +189,7 @@ V0103_HIGHLIGHTS = r"""## v0.10.3 Highlights
 
 - **Zero-Stutter 393K Runtime (`#212`):** HTTP/SSE `TCP_NODELAY`, lock-free `DeepSeekSsdSlotCache::entry_count()` + out-of-lock file unlinks, 16 MiB pinned host staging + contiguous block-run coalescing in `ds_slot_state_io.cuh`, in-place DSpark resume on prefix-cached turns, and incremental `NgramSuffixDrafter::sync_history()`.
 - **Sampled `top_k` & EXL3 Prefill Dead-Zone Fixes (`#213`):** End-to-end `top_k` plumbing + exact bounded per-shard Top-`K` (`1 <= top_k <= 64`, `0%` full-vocab D2H fallback) + `WARPGRID_DRAFT_Q4` on sampled draft + 3 EXL3 prefill dead-zone fixes (`big_rdma T>=32`, `FP8 MoE T>=64`, `M=128` dense occupancy).
-- **Live `2× DGX Spark TP=2` Verified** (`DeepSeek-V4.1-Flash-1214-REAP256-7dom-EXL3-3.07bpw`, `--max-seq-len 393216`, `--draft-k 5`, `--ssd-cache` active):
+- **Live `2× DGX Spark TP=2` Verified** (`DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw`, `--max-seq-len 393216`, `--draft-k 5`, `--ssd-cache` active):
 
 | Workload / Metric | Measured Result | Notes |
 |---|---|---|
@@ -272,7 +316,7 @@ V0100_HIGHLIGHTS = r"""## v0.10.0 Highlights
 
 | Platform / Backend | Lossless No-Spec `c=1` | Lossless `--dflash2` `c=1` (`temp=0.0` / `temp=1.0`) | Concurrent `c=4` | Prefill | Quality |
 |---|---:|---:|---:|---:|---|
-| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` | **`1,011.2 tok/s`** wall / **`1,077.8 tok/s`** GPU (`90%` BF16 ceiling) | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **Apple M5 Max** (`128 GB`, Metal 4.0) | `32.8 tok/s` (`92%` blit peak) | **`82.0`** (code) / **`95.9`** (math) / **`141.1 tok/s`** (QA) | `50.2–56+ tok/s` (short-ctx, `k=0`) | **`1,011.2 tok/s`** wall / **`1,077.8 tok/s`** GPU (`90%` BF16 ceiling) | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
 | **NVIDIA DGX Spark** (`sm_121a`, CUDA) | `14.7 tok/s` (`93.7%` empirical BW) | **`32.90 tok/s`** (`temp=0.0`) / **`25.07 tok/s`** (`temp=1.0`, `2.86×` fix) | `51.5 tok/s` | **`1,110.4 tok/s`** | — |
 | **AMD Strix Halo** (`gfx1151`, ROCm 7.2) | `13.1 tok/s` (`80.7%` BW) | **`25.9–26.2 tok/s`** (`temp=0.0`) / **`20.22 tok/s`** (`temp=1.0`, `2.65×` fix) | `38.1 tok/s` | **`622.6 tok/s`** (wave32 WMMA, `~90%` ceiling) | **`97/100` TEB** |
 
@@ -281,7 +325,7 @@ V0100_HIGHLIGHTS = r"""## v0.10.0 Highlights
 | Platform / Backend | Lossless No-Spec `c=1` (`--max-seq-len 263000`) | Lossless `--dflash2` `c=1` | Opt-In `--fast-fp8` (`c=1` / `--dflash2`) | Batched & Live `263K` Ctx Dogfooding | Prefill (`1024`-tok bench) | Quality |
 |---|---:|---:|---:|---|---:|---|
 | **Apple M5 Max** (`128 GB`, Metal 4.0) | `70.8 tok/s` | **`182.0 tok/s`** (code) | `98.8 tok/s` (`c=1` no-spec) | `200+ tok/s` (`c=4`) | **`1,735.8 tok/s`** | **`97/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
-| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#195`) | **`39.59–40.05 tok/s`** (`96%` of `235 GB/s` empirical BW ceiling) | **`72.73 tok/s`** (`256`-tok code/tests, `mean_a=2.75`) · **`104.54 tok/s`** (`256`-tok math) | **`83.39 tok/s`** (`c=1` no-spec) / **`85.96 tok/s`** (`--dflash2`) | Lossless `c=2` **`65.12`**, `c=4` **`100.94 tok/s`**; `--fast-fp8` `c=4` **`159.06 tok/s`**; live `21K` ctx **`64–69 tok/s`** (`3,706 tok/s` 17K prefill) | **`2,458.2 tok/s`** lossless / **`2,556.0 tok/s`** `--fast-fp8` | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
+| **NVIDIA DGX Spark** (`sm_121a`, CUDA, `#195`) | **`39.59–40.05 tok/s`** (`96%` of `235 GB/s` peak empirical GEMV decode BW; `222.3 GB/s` sustained STREAM in `suite.toml`) | **`72.73 tok/s`** (`256`-tok code/tests, `mean_a=2.75`) · **`104.54 tok/s`** (`256`-tok math) | **`83.39 tok/s`** (`c=1` no-spec) / **`85.96 tok/s`** (`--dflash2`) | Lossless `c=2` **`65.12`**, `c=4` **`100.94 tok/s`**; `--fast-fp8` `c=4` **`159.06 tok/s`**; live `21K` ctx **`64–69 tok/s`** (`3,706 tok/s` 17K prefill) | **`2,458.2 tok/s`** lossless / **`2,556.0 tok/s`** `--fast-fp8` | **`100/100` TEB** · **`100%` IFEVAL & CRUXEVAL** |
 | **AMD Strix Halo** (`gfx1151`, ROCm 7.2, `#196`) | **`36.19 tok/s`** (`--bench --bench-prefill 512 --bench-tokens 128 --max-slots 1`; `+60.5%`, `84.5%` physical BW ceiling) | **`60.44–76.99 tok/s`** (`--draft-k 3`, `temp=0.0`, `mean_a=3.04–3.66`) | **`55.00 tok/s`** (`c=1` no-spec, `+22.8%`) / `69.4–88.9 tok/s` (`--dflash2`; `102.1` w/ `--kv-dtype fp8` + N-gram) | Live `21–22K` ctx **`42.16–44.48 tok/s`** (`1,121 tok/s` 17K prefill) | **`1,356.5 tok/s`** | **`97/100` TEB** |"""
 
 
@@ -479,6 +523,8 @@ def render_benchmarks(
     if evals:
         parts.append(_quality_evals(suite, sort_evals(suite, evals)))
     if include_highlights:
+        parts.append(V0130_HIGHLIGHTS)
+        parts.append(V0120_HIGHLIGHTS)
         parts.append(V0103_HIGHLIGHTS)
         parts.append(V0102_HIGHLIGHTS)
         parts.append(V0101_HIGHLIGHTS)
