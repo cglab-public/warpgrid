@@ -915,18 +915,14 @@ __device__ __forceinline__ void dflash2_select_path_body(
         if (r == 0) {
             float pre_conf = 0.0f;
             if (out_q) {
-                float pre_max = -1e38f;
-                float pre_s[16];
-                for (int k = 0; k < 16; ++k) {
-                    float raw = top_vals[pos * 16 + k];
-                    float v = (softcap > 0.0f) ? (tanhf(raw * inv_cap) * softcap) : raw;
-                    pre_s[k] = v;
-                    if (v > pre_max) pre_max = v;
+                float pre_max = s_scores[0];
+                for (int k = 1; k < 16; ++k) {
+                    if (s_scores[k] > pre_max) pre_max = s_scores[k];
                 }
                 float conf_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
                 float pre_sum = 0.0f;
                 for (int k = 0; k < 16; ++k) {
-                    pre_sum += expf((pre_s[k] - pre_max) * conf_scale);
+                    pre_sum += expf((s_scores[k] - pre_max) * conf_scale);
                 }
                 pre_conf = (pre_sum > 0.0f) ? (1.0f / pre_sum) : 0.0f;
             }

@@ -63,6 +63,8 @@ public:
     int max_slots = 4;
     bool loaded = false;
     bool use_hip_graph = true;
+    bool use_full_vocab = true;
+    bool use_fix_swa = true;
 
     std::vector<int> target_layer_ids = {1, 13, 25, 37, 49};
 
@@ -95,7 +97,8 @@ public:
               hipblasHandle_t shared_hipblas,
               hipStream_t shared_stream,
               int max_ctx_chunk,
-              int n_slots);
+              int n_slots,
+              int max_seq_len = 32768);
 
     void reset_slot(int slot_id);
     void store_context_kv(const __hip_bfloat16* aux_taps, int aux_stride, int T, int start_pos, int slot_id = 0);

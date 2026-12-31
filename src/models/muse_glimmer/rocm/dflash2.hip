@@ -91,7 +91,8 @@ void MuseGlimmerDFlash2Rocm::load(
     hipblasHandle_t shared_hipblas,
     hipStream_t shared_stream,
     int max_ctx_chunk,
-    int n_slots) {
+    int n_slots,
+    int max_seq_len) {
     target_embed_fp4 = embed_fp4;
     target_embed_sc = embed_sc;
     target_embed_gscale = embed_gscale;
@@ -102,13 +103,20 @@ void MuseGlimmerDFlash2Rocm::load(
     hipblas = shared_hipblas;
     stream = shared_stream;
 
+    const MuseGlimmerDf2Opts df2_opts = muse_glimmer_df2_opts_from_env();
+    use_full_vocab = muse_glimmer_df2_use_full_vocab(
+        df2_opts.full_vocab, vocab_size, lm_head_fp4 != nullptr, lm_head_sc != nullptr);
+    use_fix_swa = df2_opts.fix_swa;
+
     auto pre_cfg = DFlash2Config::load_from_dir(df2_dir, DFlash2Config::muse_glimmer_defaults());
 
     DFlash2RocmLoadOptions opts;
     opts.df2_dir = df2_dir;
     opts.defaults = DFlash2Config::muse_glimmer_defaults();
     opts.target_vocab_size = target_vocab_size;
-    opts.override_kv_cap = MuseGlimmerConfig::dflash2_kv_cap_for(pre_cfg.sliding_window);
+    opts.max_seq_len = std::max(1, max_seq_len);
+    opts.override_kv_cap = muse_glimmer_df2_resolve_override_kv_cap(
+        use_fix_swa, pre_cfg.sliding_window, dflash2_server_swa_window(pre_cfg));
     opts.hipblas = shared_hipblas;
     opts.stream = shared_stream;
     opts.max_ctx_chunk = max_ctx_chunk;
@@ -256,7 +264,8 @@ void MuseGlimmerDFlash2Rocm::load(
     head_dim = engine.cfg.head_dim;
     inter_size = engine.cfg.intermediate_size;
     block_size = engine.cfg.block_size;
-    window_size = engine.cfg.sliding_window;
+    window_size = muse_glimmer_df2_resolve_window_size(
+        use_fix_swa, engine.cfg.sliding_window, engine.swa_window);
     kv_cap = engine.max_kv_cap;
     group_size = engine.cfg.conv_group_size;
     sel_rank = engine.cfg.selector_rank;
@@ -269,22 +278,32 @@ void MuseGlimmerDFlash2Rocm::load(
 
     const int D = hidden_size;
     const int n_taps = (int)target_layer_ids.size();
-    auto hot_map = dflash2_build_simple_hot_vocab_map(vocab_size, 65536, 200000);
-    draft_vocab_size = (int)hot_map.size();
-    d_draft_to_target = reinterpret_cast<int32_t*>(engine.gpu_alloc((size_t)draft_vocab_size * sizeof(int32_t)));
-    MGDF_CHECK_HIP(hipMemcpy(d_draft_to_target, hot_map.data(), (size_t)draft_vocab_size * sizeof(int32_t), hipMemcpyHostToDevice));
+    if (use_full_vocab) {
+        draft_vocab_size = vocab_size;
+        d_draft_to_target = nullptr;
+        pruned_lm_head.N = vocab_size;
+        pruned_lm_head.K = D;
+        pruned_lm_head.global_scale = lm_head_gscale;
+        pruned_lm_head.fp4 = const_cast<uint8_t*>(lm_head_fp4);
+        pruned_lm_head.sc = const_cast<uint8_t*>(lm_head_sc);
+    } else {
+        auto hot_map = dflash2_build_simple_hot_vocab_map(vocab_size, 65536, 200000);
+        draft_vocab_size = (int)hot_map.size();
+        d_draft_to_target = reinterpret_cast<int32_t*>(engine.gpu_alloc((size_t)draft_vocab_size * sizeof(int32_t)));
+        MGDF_CHECK_HIP(hipMemcpy(d_draft_to_target, hot_map.data(), (size_t)draft_vocab_size * sizeof(int32_t), hipMemcpyHostToDevice));
 
-    const int fp4_row = D / 2;
-    const int sc_row = D / 16;
-    const size_t fp4_bytes = (size_t)draft_vocab_size * (size_t)fp4_row;
-    const size_t sc_bytes = (size_t)draft_vocab_size * (size_t)sc_row;
-    pruned_lm_head.N = draft_vocab_size;
-    pruned_lm_head.K = D;
-    pruned_lm_head.global_scale = lm_head_gscale;
-    pruned_lm_head.fp4 = reinterpret_cast<uint8_t*>(engine.gpu_alloc(fp4_bytes));
-    pruned_lm_head.sc = reinterpret_cast<uint8_t*>(engine.gpu_alloc(sc_bytes));
-    dflash2_rocm::launch_gather_rows_u8(lm_head_fp4, d_draft_to_target, pruned_lm_head.fp4, draft_vocab_size, fp4_row, stream);
-    dflash2_rocm::launch_gather_rows_u8(lm_head_sc, d_draft_to_target, pruned_lm_head.sc, draft_vocab_size, sc_row, stream);
+        const int fp4_row = D / 2;
+        const int sc_row = D / 16;
+        const size_t fp4_bytes = (size_t)draft_vocab_size * (size_t)fp4_row;
+        const size_t sc_bytes = (size_t)draft_vocab_size * (size_t)sc_row;
+        pruned_lm_head.N = draft_vocab_size;
+        pruned_lm_head.K = D;
+        pruned_lm_head.global_scale = lm_head_gscale;
+        pruned_lm_head.fp4 = reinterpret_cast<uint8_t*>(engine.gpu_alloc(fp4_bytes));
+        pruned_lm_head.sc = reinterpret_cast<uint8_t*>(engine.gpu_alloc(sc_bytes));
+        dflash2_rocm::launch_gather_rows_u8(lm_head_fp4, d_draft_to_target, pruned_lm_head.fp4, draft_vocab_size, fp4_row, stream);
+        dflash2_rocm::launch_gather_rows_u8(lm_head_sc, d_draft_to_target, pruned_lm_head.sc, draft_vocab_size, sc_row, stream);
+    }
 
     const size_t max_w_elems = std::max((size_t)D * (size_t)(n_taps * D), (size_t)inter_size * (size_t)D);
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * max_w_elems));
@@ -297,8 +316,9 @@ void MuseGlimmerDFlash2Rocm::load(
     MGDF_CHECK_HIP(hipStreamSynchronize(stream));
     loaded = true;
     fprintf(stderr,
-            "[warpgrid] MuseGlimmer DFlash2 ROCm loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1)\n",
-            num_layers, block_size, mask_id, draft_vocab_size);
+            "[warpgrid] MuseGlimmer DFlash2 ROCm loaded (%d layers, block=%d, mask=%d, hot_vocab=%d, nvfp4=1, full_vocab=%d, fix_swa=%d)\n",
+            num_layers, block_size, mask_id, draft_vocab_size,
+            use_full_vocab ? 1 : 0, use_fix_swa ? 1 : 0);
 }
 
 void MuseGlimmerDFlash2Rocm::reset_slot(int slot_id) {

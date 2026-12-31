@@ -217,14 +217,15 @@ inline float muse_glimmer_dflash2_embed_eps() {
 }
 
 inline DFlash2SelectParams muse_glimmer_dflash2_resolve_select_params(
-    const DFlash2SelectParams* user_sp, float output_multiplier, float target_logit_softcap) {
+    const DFlash2SelectParams* user_sp, float output_multiplier, float target_logit_softcap,
+    bool allow_stochastic = false) {
     DFlash2SelectParams sp{};
     sp.inv_temp = 0.0f;
     sp.top_p = 1.0f;
     sp.top_k = 0;
     sp.softcap = 0.0f;
     sp.min_p = 0.0f;
-    if (!user_sp || user_sp->inv_temp <= 0.0f) {
+    if (!allow_stochastic || !user_sp || user_sp->inv_temp <= 0.0f) {
         return sp;
     }
     sp = *user_sp;
@@ -305,7 +306,7 @@ inline DFlash2SelectParams muse_glimmer_resolve_dflash2_select_params(
     sp.top_p = 1.0f;
     sp.top_k = 0;
     sp.min_p = 0.0f;
-    sp.softcap = target_logit_softcap;
+    sp.softcap = 0.0f;
     return sp;
 }
 
@@ -636,7 +637,7 @@ inline bool muse_glimmer_parse_coal256_v2(const char* env_val) {
 }
 
 inline bool muse_glimmer_parse_coal256_v3(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_env_flag(env_val, true);
 }
 
 inline constexpr int muse_glimmer_c1_verify_o_proj_max_splitk(bool use_coal256_v3) {
@@ -648,7 +649,7 @@ inline constexpr int muse_glimmer_c1_verify_down_proj_max_splitk(bool use_coal25
 }
 
 inline bool muse_glimmer_parse_gate_up_sk2(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_env_flag(env_val, true);
 }
 
 inline int muse_glimmer_parse_ffn_w4a4_tc_mode(const char* env_val) {
@@ -788,10 +789,10 @@ inline constexpr bool muse_glimmer_gqa16_splitk_tc_eligible(
 }
 
 inline int muse_glimmer_parse_verify_fast_epilogue_mode(const char* env_val) {
-    if (!env_val || env_val[0] == '\0') return 0;
+    if (!env_val || env_val[0] == '\0') return 2;
     const char* p = env_val;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-    if (*p == '\0') return 0;
+    if (*p == '\0') return 2;
     char* endp = nullptr;
     const long v = std::strtol(p, &endp, 10);
     if (endp == p) return 0;
@@ -888,7 +889,7 @@ inline int muse_glimmer_parse_verify_splitk_tc_splits(const char* env_val) {
 }
 
 inline bool muse_glimmer_parse_df2_tc_attn(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_env_flag(env_val, true);
 }
 
 inline constexpr bool muse_glimmer_verify_splitk_tc_eligible(
@@ -1086,11 +1087,11 @@ inline constexpr bool muse_glimmer_verify_argmax_par_eligible(
 }
 
 inline bool muse_glimmer_parse_df2_fix_swa(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_env_flag(env_val, true);
 }
 
 inline bool muse_glimmer_parse_df2_fast_commit(const char* env_val) {
-    return muse_glimmer_parse_env_flag(env_val, false);
+    return muse_glimmer_parse_env_flag(env_val, true);
 }
 
 inline int muse_glimmer_parse_prefill_fast_mode(const char* env_val) {
@@ -1645,19 +1646,19 @@ inline constexpr int muse_glimmer_df2_resolve_window_size(
 }
 
 struct MuseGlimmerDf2Opts {
-    bool full_vocab = false;      // WARPGRID_MG_DF2_FULL_VOCAB (default 0 OFF)
-    bool splitv_topk16 = false;   // WARPGRID_MG_DF2_SPLITV_TOPK16 (default 0 OFF)
-    bool select_par = false;      // WARPGRID_MG_DF2_SELECT_PAR (default 0 OFF)
-    bool tc_attn = false;         // WARPGRID_MG_DF2_TC_ATTN (default 0 OFF)
-    int coal256_pipe_mode = 0;    // WARPGRID_MG_COAL256_PIPE (default 0 OFF, 1 opt-in)
-    bool coal256_pipe = false;    // coal256_pipe_mode > 0
-    bool coal256_v2 = false;      // WARPGRID_MG_COAL256_V2 (default 0 OFF)
-    bool coal256_v3 = false;      // WARPGRID_MG_COAL256_V3 (default 0 OFF)
-    bool gate_up_sk2 = false;     // WARPGRID_MG_GATE_UP_SK2 (default 0 OFF)
-    int verify_fast_epilogue_mode = 0; // WARPGRID_MG_VERIFY_FAST_EPILOGUE (0=OFF, 1=W3 SWA16, 2=exact SWA32)
-    bool verify_fast_epilogue = false; // verify_fast_epilogue_mode > 0
-    bool fix_swa = false;         // WARPGRID_MG_DF2_FIX_SWA (default 0 OFF)
-    bool fast_commit = false;     // WARPGRID_MG_DF2_FAST_COMMIT (default 0 OFF)
+    bool full_vocab = true;
+    bool splitv_topk16 = true;
+    bool select_par = true;
+    bool tc_attn = true;
+    int coal256_pipe_mode = 0;
+    bool coal256_pipe = false;
+    bool coal256_v2 = false;
+    bool coal256_v3 = true;
+    bool gate_up_sk2 = true;
+    int verify_fast_epilogue_mode = 2;
+    bool verify_fast_epilogue = true;
+    bool fix_swa = true;
+    bool fast_commit = true;
 };
 
 inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
@@ -1673,9 +1674,9 @@ inline MuseGlimmerDf2Opts muse_glimmer_df2_opts_from_strings(
     const char* gate_up_sk2_env = nullptr,
     const char* coal256_v3_env = nullptr) {
     MuseGlimmerDf2Opts o{};
-    o.full_vocab = muse_glimmer_parse_env_flag(full_vocab_env, false);
-    o.splitv_topk16 = muse_glimmer_parse_env_flag(splitv_topk16_env, false);
-    o.select_par = muse_glimmer_parse_env_flag(select_par_env, false);
+    o.full_vocab = muse_glimmer_parse_env_flag(full_vocab_env, true);
+    o.splitv_topk16 = muse_glimmer_parse_env_flag(splitv_topk16_env, true);
+    o.select_par = muse_glimmer_parse_env_flag(select_par_env, true);
     o.tc_attn = muse_glimmer_parse_df2_tc_attn(tc_attn_env);
     o.coal256_pipe_mode = muse_glimmer_parse_coal256_pipe_mode(coal256_pipe_env);
     o.coal256_pipe = (o.coal256_pipe_mode > 0);

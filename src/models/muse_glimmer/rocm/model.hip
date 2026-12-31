@@ -825,7 +825,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             embed_tokens.fp4, embed_tokens.sc, embed_tokens.global_scale,
             lm_head.fp4, lm_head.sc, lm_head.global_scale,
             cfg.vocab_size, cfg.output_multiplier, logit_softcap_, cfg.rms_norm_eps,
-            hipblas, stream, max_T, max_slots);
+            hipblas, stream, max_T, max_slots, max_seq_len);
         aux_taps_stride = max_T;
         const size_t n_taps = df2.target_layer_ids.size();
         d_aux_taps = reinterpret_cast<__hip_bfloat16*>(
