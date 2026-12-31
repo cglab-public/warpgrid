@@ -7,6 +7,7 @@
 #include "model_backend.hpp"
 #include "models/inkling/rocm/kernels.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/cpu_topk64.hpp"
 #include "models/muse_glimmer/kvqsa.hpp"
 #include "models/muse_glimmer/vision.hpp"
 #include "models/muse_glimmer/rocm/dflash2.hpp"
@@ -36,6 +37,7 @@ struct MuseGlimmerNvfp4Weight {
     int N = 0;
     int K = 0;
     float global_scale = 1.0f;
+    bool borrowed = false;
 };
 
 struct MuseGlimmerLayerWeightsRocm {
@@ -52,10 +54,12 @@ struct MuseGlimmerLayerWeightsRocm {
     MuseGlimmerNvfp4Weight k_proj;
     MuseGlimmerNvfp4Weight v_proj;
     MuseGlimmerNvfp4Weight gate_proj;
+    MuseGlimmerNvfp4Weight qkvg_proj;
     MuseGlimmerNvfp4Weight o_proj;
 
     MuseGlimmerNvfp4Weight mlp_gate_proj;
     MuseGlimmerNvfp4Weight mlp_up_proj;
+    MuseGlimmerNvfp4Weight mlp_gate_up_proj;
     MuseGlimmerNvfp4Weight mlp_down_proj;
 
     bool has_kvqsa = false;
@@ -208,6 +212,7 @@ public:
     __hip_bfloat16* d_gate = nullptr;
     __hip_bfloat16* d_attn_out = nullptr;
     __hip_bfloat16* d_sub_out = nullptr;
+    __hip_bfloat16* d_mlp_gate_up = nullptr;
     __hip_bfloat16* d_mlp_gate = nullptr;
     __hip_bfloat16* d_mlp_up = nullptr;
     __hip_bfloat16* d_mlp_act = nullptr;
@@ -278,6 +283,9 @@ public:
     size_t kv_bytes_total_ = 0;
     size_t weight_bytes_total_ = 0;
     bool unified_memory_ = false;
+    int cu_count_ = 40;
+    MuseGlimmerRocmPrefillOpts rocm_prefill_opts_;
+    bool prefill_cpu_topk64_ = false;
     std::vector<void*> owned_allocs;
 
     MuseGlimmerModel() {
@@ -298,6 +306,11 @@ public:
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
     bool supports_tail_sampling() const override {
         return pp_cfg.enabled() && pp_cfg.role == PpRole::Head && pp_comm && !pp_comm->is_failed_over();
+    }
+    bool supports_prefill_cpu_topk64() const {
+        return mg_prefill_cpu_topk64_allowed(
+            max_slots, tp_size, pp_cfg.enabled(),
+            cfg.vocab_size, cfg.unpadded_vocab_size, prefill_cpu_topk64_);
     }
     int32_t forward_and_sample(
         const int32_t* h_tokens, int T, int start_pos,
@@ -491,6 +504,14 @@ private:
     MuseGlimmerNvfp4Weight load_nvfp4_tensor_sharded(
         const std::string& prefix, int full_N, int full_K,
         int row_start, int local_N, int col_start, int local_K);
+    void load_nvfp4_qkvg_fused_sharded(
+        const std::string& layer_prefix, int full_Qdim, int full_KVdim, int D,
+        int q_row_start, int Qdim, int kv_row_start, int KVdim,
+        MuseGlimmerLayerWeightsRocm& lw);
+    void load_nvfp4_gate_up_fused_sharded(
+        const std::string& layer_prefix, int full_I, int D,
+        int inter_start, int I,
+        MuseGlimmerLayerWeightsRocm& lw);
     void reset_cache_local(int slot_id);
     int32_t forward_and_greedy_impl(const int32_t* h_tokens, int T, int start_pos, int slot_id);
     int32_t forward_and_sample_impl(const int32_t* h_tokens, int T, int start_pos, const PpSamplingParams& sp, int slot_id);

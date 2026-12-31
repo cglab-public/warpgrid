@@ -89,6 +89,13 @@ void launch_mg_swiglu(
     int n,
     hipStream_t stream);
 
+void launch_mg_swiglu_interleaved(
+    const __hip_bfloat16* gate_up,
+    __hip_bfloat16* out,
+    int T,
+    int inter,
+    hipStream_t stream);
+
 void launch_mg_qk_norm_rope_kv_write(
     __hip_bfloat16* q,
     const __hip_bfloat16* k_in,
@@ -105,6 +112,36 @@ void launch_mg_qk_norm_rope_kv_write(
     float rope_theta,
     float eps,
     float qk_scale_factor,
+    hipStream_t stream);
+
+void launch_mg_qk_norm_rope_kv_write_qkvg(
+    __hip_bfloat16* qkvg,
+    __hip_bfloat16* k_cache,
+    __hip_bfloat16* v_cache,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hq,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float rope_theta,
+    float eps,
+    float qk_scale_factor,
+    hipStream_t stream);
+
+void launch_mg_qk_norm_rope_kv_write_kv_fused(
+    const __hip_bfloat16* kv,
+    __hip_bfloat16* k_cache,
+    __hip_bfloat16* v_cache,
+    const int32_t* d_start_pos,
+    int start_pos_fallback,
+    int T,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    float rope_theta,
+    float eps,
     hipStream_t stream);
 
 void launch_mg_qk_norm_rope_kv_write_batch(
@@ -148,7 +185,10 @@ void launch_mg_attn_gated(
     int kv_cap,
     int sliding_window,
     hipStream_t stream,
-    const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr,
+    int q_stride = 0,
+    int gate_stride = 0,
+    bool use_t1_high_splitk = true);
 
 void launch_mg_attn_gated_batch(
     const __hip_bfloat16* q,
@@ -271,6 +311,26 @@ void launch_mg_dequant_nvfp4_to_bf16(
     float global_scale,
     __hip_bfloat16* dst_bf16,
     int N,
+    int K,
+    hipStream_t stream);
+
+void launch_mg_dequant_nvfp4_qkvg_to_bf16(
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    int Nq, float gsq,
+    int Nk, float gsk,
+    int Nv, float gsv,
+    int Ng, float gsg,
+    __hip_bfloat16* dst_bf16,
+    int K,
+    hipStream_t stream);
+
+void launch_mg_dequant_nvfp4_pair_to_bf16(
+    const uint8_t* w_fp4,
+    const uint8_t* w_sc,
+    int Na, float gsa,
+    int Nb, float gsb,
+    __hip_bfloat16* dst_bf16,
     int K,
     hipStream_t stream);
 

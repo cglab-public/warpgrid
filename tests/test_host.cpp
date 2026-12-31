@@ -48737,6 +48737,42 @@ int main(int argc, char** argv) {
         const int32_t pos_short[2] = {599, 500};
         EXPECT_EQ(ink::muse_glimmer_common_prefix_len(ptrs, pos_short, 2), 496);
     });
+    run_test("muse_glimmer_rocm_port478_policies", []() {
+        EXPECT_EQ(ink::kMgAttnRocmMaxSplits, 64);
+
+        EXPECT_TRUE(ink::muse_glimmer_rocm_fused_qkvg_load_eligible(4096, 256, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_fused_qkvg_load_eligible(4000, 256, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_fused_qkvg_load_eligible(4096, 192, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_fused_qkvg_load_eligible(4096, 256, 6600));
+
+        EXPECT_TRUE(ink::muse_glimmer_rocm_fused_gate_up_load_eligible(19968, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_fused_gate_up_load_eligible(19900, 6656));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_fused_gate_up_load_eligible(19968, 6600));
+
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 0, 2048, true, true, 64, 40), 20);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 0, 0, true, true, 64, 40), 64);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 128, 0, false, true, 64, 40), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 8192, 0, false, true, 64, 40), 64);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 1024, 2048, false, true, 64, 40), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 4096, 2048, false, true, 64, 40), 32);
+        EXPECT_EQ(ink::muse_glimmer_rocm_t1_gqa_attn_num_splits(2, 8192, 0, false, false, 64, 40), 1);
+
+        const auto dflt = ink::muse_glimmer_rocm_prefill_opts_from_strings(
+            nullptr, nullptr, nullptr, nullptr, nullptr);
+        EXPECT_TRUE(dflt.fused_qkvg);
+        EXPECT_TRUE(dflt.fused_gate_up);
+        EXPECT_TRUE(dflt.last_layer_m1);
+        EXPECT_TRUE(!dflt.t1_high_splitk);
+        EXPECT_TRUE(!dflt.prefill_cpu_topk64);
+
+        const auto off = ink::muse_glimmer_rocm_prefill_opts_from_strings(
+            "0", "0", "0", "1", "1");
+        EXPECT_TRUE(!off.fused_qkvg);
+        EXPECT_TRUE(!off.fused_gate_up);
+        EXPECT_TRUE(!off.last_layer_m1);
+        EXPECT_TRUE(off.t1_high_splitk);
+        EXPECT_TRUE(off.prefill_cpu_topk64);
+    });
     run_test("muse_glimmer_cuda_c_gt_1_stack_helpers", []() {
         EXPECT_EQ(ink::muse_glimmer_pad_n_128(202048), 202112);
         EXPECT_EQ(ink::muse_glimmer_pad_n_128(128), 128);

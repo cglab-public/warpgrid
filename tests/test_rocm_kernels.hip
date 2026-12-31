@@ -6896,6 +6896,224 @@ static void test_muse_glimmer_rocm_kernels_parity() {
         CHECK_HIP(hipFree(dvc)); CHECK_HIP(hipFree(dout));
     }
 
+    {
+        const int T = 40, Hq = 32, Hkv = 2, HD = 128, Qdim = Hq * HD, KVdim = Hkv * HD;
+        const int N_qkvg = Qdim + 2 * KVdim + Qdim;
+        const int K = 256;
+        const int kv_cap = 128;
+        const int start_pos = 12;
+        const float eps = 1e-5f, qk_sc = 3.87f, theta = 500000.0f;
+
+        std::vector<uint8_t> h_fp4((size_t)N_qkvg * (K / 2));
+        std::vector<uint8_t> h_sc((size_t)N_qkvg * (K / 16));
+        for (size_t i = 0; i < h_fp4.size(); ++i) h_fp4[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        for (size_t i = 0; i < h_sc.size(); ++i) h_sc[i] = (uint8_t)(0x30u + (i % 13u));
+        const float gsq = 0.25f, gsk = 0.50f, gsv = 0.75f, gsg = 1.25f;
+
+        uint8_t *d_fp4 = nullptr, *d_sc = nullptr;
+        __hip_bfloat16 *d_fused = nullptr, *d_sep = nullptr;
+        CHECK_HIP(hipMalloc(&d_fp4, h_fp4.size()));
+        CHECK_HIP(hipMalloc(&d_sc, h_sc.size()));
+        CHECK_HIP(hipMalloc(&d_fused, (size_t)N_qkvg * K * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&d_sep, (size_t)N_qkvg * K * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(d_fp4, h_fp4.data(), h_fp4.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_sc, h_sc.data(), h_sc.size(), hipMemcpyHostToDevice));
+
+        ink::launch_mg_dequant_nvfp4_qkvg_to_bf16(
+            d_fp4, d_sc, Qdim, gsq, KVdim, gsk, KVdim, gsv, Qdim, gsg, d_fused, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(
+            d_fp4, d_sc, gsq, d_sep, Qdim, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(
+            d_fp4 + (size_t)Qdim * (K / 2), d_sc + (size_t)Qdim * (K / 16), gsk,
+            d_sep + (size_t)Qdim * K, KVdim, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(
+            d_fp4 + (size_t)(Qdim + KVdim) * (K / 2), d_sc + (size_t)(Qdim + KVdim) * (K / 16), gsv,
+            d_sep + (size_t)(Qdim + KVdim) * K, KVdim, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(
+            d_fp4 + (size_t)(Qdim + 2 * KVdim) * (K / 2), d_sc + (size_t)(Qdim + 2 * KVdim) * (K / 16), gsg,
+            d_sep + (size_t)(Qdim + 2 * KVdim) * K, Qdim, K, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<uint16_t> bf_fused((size_t)N_qkvg * K), bf_sep((size_t)N_qkvg * K);
+        CHECK_HIP(hipMemcpy(bf_fused.data(), d_fused, bf_fused.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(bf_sep.data(), d_sep, bf_sep.size() * 2, hipMemcpyDeviceToHost));
+        if (bf_fused != bf_sep) {
+            fprintf(stderr, "FAIL: mg_dequant_nvfp4_qkvg_to_bf16 bit-exact mismatch\n");
+            std::exit(1);
+        }
+
+        const int Na = 512, Nb = 512;
+        ink::launch_mg_dequant_nvfp4_pair_to_bf16(
+            d_fp4, d_sc, Na, gsq, Nb, gsg, d_fused, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(d_fp4, d_sc, gsq, d_sep, Na, K, stream);
+        ink::launch_mg_dequant_nvfp4_to_bf16(
+            d_fp4 + (size_t)Na * (K / 2), d_sc + (size_t)Na * (K / 16), gsg,
+            d_sep + (size_t)Na * K, Nb, K, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<uint16_t> p_fused((size_t)(Na + Nb) * K), p_sep((size_t)(Na + Nb) * K);
+        CHECK_HIP(hipMemcpy(p_fused.data(), d_fused, p_fused.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(p_sep.data(), d_sep, p_sep.size() * 2, hipMemcpyDeviceToHost));
+        if (p_fused != p_sep) {
+            fprintf(stderr, "FAIL: mg_dequant_nvfp4_pair_to_bf16 bit-exact mismatch\n");
+            std::exit(1);
+        }
+
+        const int inter = 512;
+        std::vector<__hip_bfloat16> h_gu((size_t)T * 2 * inter), h_g((size_t)T * inter), h_u((size_t)T * inter);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < inter; ++i) {
+                const float gv = -1.5f + 3.0f * (float)((t * 31 + i) % 97) / 96.0f;
+                const float uv = -1.0f + 2.0f * (float)((t * 17 + i * 3) % 89) / 88.0f;
+                h_g[(size_t)t * inter + i] = h_f2bf(gv);
+                h_u[(size_t)t * inter + i] = h_f2bf(uv);
+                h_gu[(size_t)t * 2 * inter + i] = h_f2bf(gv);
+                h_gu[(size_t)t * 2 * inter + inter + i] = h_f2bf(uv);
+            }
+        }
+        __hip_bfloat16 *d_gu = nullptr, *d_g = nullptr, *d_u = nullptr, *d_act_f = nullptr, *d_act_r = nullptr;
+        CHECK_HIP(hipMalloc(&d_gu, h_gu.size() * 2));
+        CHECK_HIP(hipMalloc(&d_g, h_g.size() * 2));
+        CHECK_HIP(hipMalloc(&d_u, h_u.size() * 2));
+        CHECK_HIP(hipMalloc(&d_act_f, h_g.size() * 2));
+        CHECK_HIP(hipMalloc(&d_act_r, h_g.size() * 2));
+        CHECK_HIP(hipMemcpy(d_gu, h_gu.data(), h_gu.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_g, h_g.data(), h_g.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_u, h_u.data(), h_u.size() * 2, hipMemcpyHostToDevice));
+        ink::launch_mg_swiglu_interleaved(d_gu, d_act_f, T, inter, stream);
+        ink::launch_mg_swiglu(d_g, d_u, d_act_r, T * inter, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        std::vector<uint16_t> act_f(h_g.size()), act_r(h_g.size());
+        CHECK_HIP(hipMemcpy(act_f.data(), d_act_f, act_f.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(act_r.data(), d_act_r, act_r.size() * 2, hipMemcpyDeviceToHost));
+        if (act_f != act_r) {
+            fprintf(stderr, "FAIL: mg_swiglu_interleaved bit-exact mismatch\n");
+            std::exit(1);
+        }
+
+        std::vector<__hip_bfloat16> h_qkvg((size_t)T * N_qkvg);
+        std::vector<__hip_bfloat16> h_q_sep((size_t)T * Qdim), h_k_sep((size_t)T * KVdim), h_v_sep((size_t)T * KVdim), h_g_sep((size_t)T * Qdim);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < N_qkvg; ++i) {
+                const float v = -0.5f + (float)((t * 53 + i * 7) % 101) / 100.0f;
+                const __hip_bfloat16 bv = h_f2bf(v);
+                h_qkvg[(size_t)t * N_qkvg + i] = bv;
+                if (i < Qdim) h_q_sep[(size_t)t * Qdim + i] = bv;
+                else if (i < Qdim + KVdim) h_k_sep[(size_t)t * KVdim + (i - Qdim)] = bv;
+                else if (i < Qdim + 2 * KVdim) h_v_sep[(size_t)t * KVdim + (i - Qdim - KVdim)] = bv;
+                else h_g_sep[(size_t)t * Qdim + (i - Qdim - 2 * KVdim)] = bv;
+            }
+        }
+        __hip_bfloat16 *d_qkvg = nullptr, *d_qs = nullptr, *d_ks = nullptr, *d_vs = nullptr, *d_gs = nullptr;
+        __hip_bfloat16 *d_kc_f = nullptr, *d_vc_f = nullptr, *d_kc_r = nullptr, *d_vc_r = nullptr;
+        __hip_bfloat16 *d_ao_f = nullptr, *d_ao_r = nullptr;
+        const size_t kv_bytes = (size_t)kv_cap * KVdim * 2;
+        CHECK_HIP(hipMalloc(&d_qkvg, h_qkvg.size() * 2));
+        CHECK_HIP(hipMalloc(&d_qs, h_q_sep.size() * 2));
+        CHECK_HIP(hipMalloc(&d_ks, h_k_sep.size() * 2));
+        CHECK_HIP(hipMalloc(&d_vs, h_v_sep.size() * 2));
+        CHECK_HIP(hipMalloc(&d_gs, h_g_sep.size() * 2));
+        CHECK_HIP(hipMalloc(&d_kc_f, kv_bytes));
+        CHECK_HIP(hipMalloc(&d_vc_f, kv_bytes));
+        CHECK_HIP(hipMalloc(&d_kc_r, kv_bytes));
+        CHECK_HIP(hipMalloc(&d_vc_r, kv_bytes));
+        CHECK_HIP(hipMalloc(&d_ao_f, h_q_sep.size() * 2));
+        CHECK_HIP(hipMalloc(&d_ao_r, h_q_sep.size() * 2));
+        CHECK_HIP(hipMemset(d_kc_f, 0, kv_bytes));
+        CHECK_HIP(hipMemset(d_vc_f, 0, kv_bytes));
+        CHECK_HIP(hipMemset(d_kc_r, 0, kv_bytes));
+        CHECK_HIP(hipMemset(d_vc_r, 0, kv_bytes));
+        CHECK_HIP(hipMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_qs, h_q_sep.data(), h_q_sep.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ks, h_k_sep.data(), h_k_sep.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_vs, h_v_sep.data(), h_v_sep.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_gs, h_g_sep.data(), h_g_sep.size() * 2, hipMemcpyHostToDevice));
+
+        ink::launch_mg_qk_norm_rope_kv_write_qkvg(
+            d_qkvg, d_kc_f, d_vc_f, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, theta, eps, qk_sc, stream);
+        ink::launch_mg_qk_norm_rope_kv_write(
+            d_qs, d_ks, d_vs, d_kc_r, d_vc_r, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, theta, eps, qk_sc, stream);
+        ink::launch_mg_attn_gated(
+            d_qkvg, d_qkvg + (Qdim + 2 * KVdim), d_kc_f, d_vc_f, d_ao_f,
+            nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, 0, stream, nullptr, N_qkvg, N_qkvg);
+        ink::launch_mg_attn_gated(
+            d_qs, d_gs, d_kc_r, d_vc_r, d_ao_r,
+            nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, 0, stream, nullptr);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<uint16_t> kc_f((size_t)kv_cap * KVdim), kc_r((size_t)kv_cap * KVdim);
+        std::vector<uint16_t> vc_f((size_t)kv_cap * KVdim), vc_r((size_t)kv_cap * KVdim);
+        std::vector<uint16_t> ao_f(h_q_sep.size()), ao_r(h_q_sep.size());
+        CHECK_HIP(hipMemcpy(kc_f.data(), d_kc_f, kv_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(kc_r.data(), d_kc_r, kv_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(vc_f.data(), d_vc_f, kv_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(vc_r.data(), d_vc_r, kv_bytes, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(ao_f.data(), d_ao_f, ao_f.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(ao_r.data(), d_ao_r, ao_r.size() * 2, hipMemcpyDeviceToHost));
+        if (kc_f != kc_r || vc_f != vc_r || ao_f != ao_r) {
+            fprintf(stderr, "FAIL: fused QKVG inplace-Q zero-copy-G prefill mismatch\n");
+            std::exit(1);
+        }
+
+        const int t1_kv_cap = 8192;
+        const int t1_pos = 4095;
+        std::vector<__hip_bfloat16> h_t1_k((size_t)t1_kv_cap * KVdim), h_t1_v((size_t)t1_kv_cap * KVdim);
+        for (size_t i = 0; i < h_t1_k.size(); ++i) {
+            h_t1_k[i] = h_f2bf(-0.4f + 0.8f * (float)((i * 19u) % 97u) / 96.0f);
+            h_t1_v[i] = h_f2bf(-0.4f + 0.8f * (float)((i * 29u + 5u) % 89u) / 88.0f);
+        }
+        __hip_bfloat16 *d_t1_kc = nullptr, *d_t1_vc = nullptr, *d_t1_o_ref = nullptr, *d_t1_o_hi = nullptr;
+        CHECK_HIP(hipMalloc(&d_t1_kc, h_t1_k.size() * 2));
+        CHECK_HIP(hipMalloc(&d_t1_vc, h_t1_v.size() * 2));
+        CHECK_HIP(hipMalloc(&d_t1_o_ref, (size_t)Qdim * 2));
+        CHECK_HIP(hipMalloc(&d_t1_o_hi, (size_t)Qdim * 2));
+        CHECK_HIP(hipMemcpy(d_t1_kc, h_t1_k.data(), h_t1_k.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_t1_vc, h_t1_v.data(), h_t1_v.size() * 2, hipMemcpyHostToDevice));
+        ink::MuseGlimmerAttnSplitkScratch sk64{};
+        sk64.max_T = 1;
+        sk64.max_Hq = Hq;
+        sk64.max_splits = ink::kMgAttnRocmMaxSplits;
+        const size_t ml64 = (size_t)Hq * (size_t)sk64.max_splits;
+        CHECK_HIP(hipMalloc(&sk64.m, ml64 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk64.l, ml64 * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk64.o, ml64 * (size_t)HD * sizeof(float)));
+        int32_t* d_t1_pos = nullptr;
+        CHECK_HIP(hipMalloc(&d_t1_pos, sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_t1_pos, &t1_pos, sizeof(int32_t), hipMemcpyHostToDevice));
+        for (int sw : {0, 2048}) {
+            ink::launch_mg_attn_gated(
+                d_qs, d_gs, d_t1_kc, d_t1_vc, d_t1_o_ref,
+                nullptr, t1_pos, 1, Hq, Hkv, HD, t1_kv_cap, sw, stream, nullptr);
+            ink::launch_mg_attn_gated(
+                d_qs, d_gs, d_t1_kc, d_t1_vc, d_t1_o_hi,
+                d_t1_pos, 0, 1, Hq, Hkv, HD, t1_kv_cap, sw, stream, &sk64, 0, 0, true);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> h_ref(Qdim), h_hi(Qdim);
+            CHECK_HIP(hipMemcpy(h_ref.data(), d_t1_o_ref, (size_t)Qdim * 2, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_hi.data(), d_t1_o_hi, (size_t)Qdim * 2, hipMemcpyDeviceToHost));
+            std::vector<float> f_ref(Qdim), f_hi(Qdim);
+            for (int i = 0; i < Qdim; ++i) {
+                f_ref[i] = h_bf2f(h_ref[i]);
+                f_hi[i] = h_bf2f(h_hi[i]);
+            }
+            check_close(sw == 0 ? "mg_attn_t1_high_splitk_full" : "mg_attn_t1_high_splitk_swa",
+                        f_hi, f_ref, 1.5e-2f, 1.5e-2f);
+        }
+
+        CHECK_HIP(hipFree(d_t1_pos));
+        CHECK_HIP(hipFree(sk64.m)); CHECK_HIP(hipFree(sk64.l)); CHECK_HIP(hipFree(sk64.o));
+        CHECK_HIP(hipFree(d_t1_kc)); CHECK_HIP(hipFree(d_t1_vc));
+        CHECK_HIP(hipFree(d_t1_o_ref)); CHECK_HIP(hipFree(d_t1_o_hi));
+        CHECK_HIP(hipFree(d_fp4)); CHECK_HIP(hipFree(d_sc));
+        CHECK_HIP(hipFree(d_fused)); CHECK_HIP(hipFree(d_sep));
+        CHECK_HIP(hipFree(d_gu)); CHECK_HIP(hipFree(d_g)); CHECK_HIP(hipFree(d_u));
+        CHECK_HIP(hipFree(d_act_f)); CHECK_HIP(hipFree(d_act_r));
+        CHECK_HIP(hipFree(d_qkvg)); CHECK_HIP(hipFree(d_qs)); CHECK_HIP(hipFree(d_ks));
+        CHECK_HIP(hipFree(d_vs)); CHECK_HIP(hipFree(d_gs));
+        CHECK_HIP(hipFree(d_kc_f)); CHECK_HIP(hipFree(d_vc_f));
+        CHECK_HIP(hipFree(d_kc_r)); CHECK_HIP(hipFree(d_vc_r));
+        CHECK_HIP(hipFree(d_ao_f)); CHECK_HIP(hipFree(d_ao_r));
+    }
+
     CHECK_HIP(hipStreamDestroy(stream));
 }
 

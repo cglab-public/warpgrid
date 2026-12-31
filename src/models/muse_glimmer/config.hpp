@@ -346,7 +346,94 @@ inline size_t muse_glimmer_rocm_uma_vram_budget_bytes(
 }
 static constexpr int kMgAttnMaxSplits = 32;
 static constexpr int kMgAttnT1FastMaxSplits = 48;
+static constexpr int kMgAttnRocmMaxSplits = 64;
 static constexpr int kMgAttnSplitkMaxT = 16;
+
+inline constexpr bool muse_glimmer_rocm_fused_qkvg_load_eligible(int Qdim, int KVdim, int D) {
+    return Qdim > 0 && KVdim > 0 && D > 0 &&
+           (Qdim % 128) == 0 && (KVdim % 128) == 0 && (D % 64) == 0;
+}
+
+inline constexpr bool muse_glimmer_rocm_fused_gate_up_load_eligible(int I, int D) {
+    return I > 0 && D > 0 && (I % 128) == 0 && (D % 64) == 0;
+}
+
+inline constexpr int muse_glimmer_rocm_t1_gqa_attn_num_splits(
+    int Hkv, int pos_hint, int sliding_window,
+    bool has_device_pos, bool has_scratch, int max_splits, int cu_count = 40) {
+    if (!has_scratch || Hkv <= 0 || max_splits < 8) return 1;
+    const int cap = (max_splits < kMgAttnRocmMaxSplits) ? max_splits : kMgAttnRocmMaxSplits;
+    if (sliding_window > 0) {
+        const int swa_cap = (cap < 32) ? cap : 32;
+        if (has_device_pos) {
+            const int target_cu = (cu_count > 0) ? cu_count : 40;
+            int s = (target_cu + Hkv - 1) / Hkv;
+            if (s < 8) s = 8;
+            if (s > swa_cap) s = swa_cap;
+            return s;
+        }
+        const int eff_k = (pos_hint + 1 < sliding_window) ? (pos_hint + 1) : sliding_window;
+        if (eff_k < 256) return 1;
+        int s = eff_k / 64;
+        if (s < 4) s = 4;
+        if (s > swa_cap) s = swa_cap;
+        return s;
+    }
+    if (has_device_pos) return cap;
+    const int eff_k = pos_hint + 1;
+    if (eff_k < 256) return 1;
+    int s = eff_k / 64;
+    if (s < 8) s = 8;
+    if (s > cap) s = cap;
+    return s;
+}
+
+struct MuseGlimmerRocmPrefillOpts {
+    bool fused_qkvg = true;
+    bool fused_gate_up = true;
+    bool last_layer_m1 = true;
+    bool t1_high_splitk = false;
+    bool prefill_cpu_topk64 = false;
+};
+
+inline bool muse_glimmer_rocm_parse_flag_default(const char* env_val, bool default_val) {
+    if (!env_val || env_val[0] == '\0') return default_val;
+    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "false") == 0 ||
+        std::strcmp(env_val, "off") == 0 || std::strcmp(env_val, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(env_val, "1") == 0 || std::strcmp(env_val, "true") == 0 ||
+        std::strcmp(env_val, "on") == 0 || std::strcmp(env_val, "ON") == 0) {
+        return true;
+    }
+    return std::atoi(env_val) != 0;
+}
+
+inline MuseGlimmerRocmPrefillOpts muse_glimmer_rocm_prefill_opts_from_strings(
+    const char* fused_qkvg_env,
+    const char* fused_gate_up_env,
+    const char* last_layer_m1_env,
+    const char* t1_high_splitk_env,
+    const char* prefill_cpu_topk64_env) {
+    MuseGlimmerRocmPrefillOpts o{};
+    o.fused_qkvg = muse_glimmer_rocm_parse_flag_default(fused_qkvg_env, true);
+    o.fused_gate_up = muse_glimmer_rocm_parse_flag_default(fused_gate_up_env, true);
+    o.last_layer_m1 = muse_glimmer_rocm_parse_flag_default(last_layer_m1_env, true);
+    o.t1_high_splitk = muse_glimmer_rocm_parse_flag_default(t1_high_splitk_env, false);
+    o.prefill_cpu_topk64 = (prefill_cpu_topk64_env &&
+                            prefill_cpu_topk64_env[0] == '1' &&
+                            prefill_cpu_topk64_env[1] == '\0');
+    return o;
+}
+
+inline MuseGlimmerRocmPrefillOpts muse_glimmer_rocm_prefill_opts_from_env() {
+    return muse_glimmer_rocm_prefill_opts_from_strings(
+        std::getenv("WARPGRID_MG_PREFILL_FUSED_QKVG"),
+        std::getenv("WARPGRID_MG_PREFILL_FUSED_GATE_UP"),
+        std::getenv("WARPGRID_MG_PREFILL_LAST_LAYER_M1"),
+        std::getenv("WARPGRID_MG_ROCM_T1_HIGH_SPLITK"),
+        std::getenv("WARPGRID_MG_PREFILL_CPU_TOPK64"));
+}
 
 inline constexpr int muse_glimmer_rocm_attn_num_splits(
     int T, int start_pos, int sliding_window, bool has_device_pos, bool has_scratch) {
