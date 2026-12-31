@@ -642,6 +642,7 @@ Normalized quality results from `bench/evals/` generated via `python3 -m bench.r
 | Apple M5 Max 128 GB | Muse-Glimmer-1.5-30B-NVFP4 | NVFP4 | `v1.0.0` | on | 16,384 | 78.0% | 98.0% | 96.0% | 80.0% | 93.6% | 94.0% | 42 |
 | Apple M5 Max 128 GB | NemoChonk-Nano-95B | MXFP4 | `v1.0.0` | on | 16,384 | — | — | — | — | 93.1% | 94.0% | 42 |
 | Apple M5 Max 128 GB | Qwen4-35B-A3B-FP8 | FP8 | `v1.0.0` | on | 16,384 | 64.0% | 96.0% | 90.0% | 76.0% | 83.5% | 78.0% | 42 |
+| NVIDIA DGX Spark (GB10) 128 GB | Hy4.1-flash | FITQ2-3.05bpw | `v1.0.0` | on | 16,384 | — | — | — | — | 89.5% | 91.0% | 42 |
 | Beelink AMD Ryzen AI Max+ 395 128 GB | Hy4.1-flash | FITQ2-3.05bpw | `v1.0.0` | on | 16,384 | 76.0% | 98.0% | 96.0% | 78.0% | 90.8% | 89.0% | 42 |
 | 2x NVIDIA DGX Spark (TP=2, RoCE) | DeepSeek-V4.1-Flash | EXL3-3.07bpw | `v1.0.0` | on | 16,384 | 90.0% | — | — | 70.0% | — | — | — |
 | 2x NVIDIA DGX Spark (TP=2, RoCE) | NemoChonk-Flash-422B | FITQ2-3.5bpw | `v1.0.0` | on | 16,384 | 80.0% | 96.0% | 96.0% | 88.0% | 94.5% | 94.0% | 42 |

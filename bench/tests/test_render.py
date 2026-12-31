@@ -334,6 +334,7 @@ class CliTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = main([
                 "--suite", str(SUITE_PATH), "--root", str(self.store.root),
+                "--evals-root", str(self.dir / "evals"),
                 "--benchmarks", str(self.bench_md), "--community", str(self.community_md), *extra,
             ])
         return code, out.getvalue()
