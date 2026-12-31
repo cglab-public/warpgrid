@@ -26,6 +26,7 @@
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/vision.hpp"
+#include "models/muse_glimmer/metal/slot_state_blit.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include <random>
@@ -20814,6 +20815,305 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
             }
         });
         muse_glimmer_c_gt_1_metal_test::run_all();
+        run_test("muse_glimmer_private_slot_state_blit", []() {
+            const int max_slots = 3;
+            const int slot_id = 1;
+            const int kv_heads = 8;
+            const int head_dim = 128;
+            const int swa_cap = 16;
+            const int full_cap = 128;
+            const int sliding_window = 10;
+            const int valid_len = 23;
+            const int kvqsa_ratio = 4;
+            const int kvqsa_idx_dim = 16;
+            const int kvqsa_max_blocks = 32;
+
+            ink::MuseGlimmerSlotStateLayout lay{};
+            lay.num_layers = 3;
+            lay.kv_heads = kv_heads;
+            lay.head_dim = head_dim;
+            lay.sliding_window = sliding_window;
+            lay.max_seq_len = full_cap;
+            lay.kv_int2 = true;
+            lay.kvqsa_enabled = true;
+            lay.kvqsa_ratio = kvqsa_ratio;
+            lay.kvqsa_idx_dim = kvqsa_idx_dim;
+            lay.kvqsa_max_blocks = kvqsa_max_blocks;
+            lay.layer_is_sliding = {true, false, false};
+            lay.layer_kv_cap = {swa_cap, full_cap, full_cap};
+            lay.layer_has_kvqsa = {false, true, false};
+            lay.layer_uses_pinforge = {false, false, true};
+
+            const size_t kv_row_bytes = (size_t)kv_heads * (size_t)head_dim * sizeof(uint16_t);
+            const size_t swa_slot_bytes = (size_t)swa_cap * kv_row_bytes;
+            const size_t full_slot_bytes = (size_t)full_cap * kv_row_bytes;
+            const size_t tail_slot_bytes = (size_t)kvqsa_ratio * (size_t)kvqsa_idx_dim * sizeof(uint16_t);
+            const size_t blk_slot_bytes = (size_t)kvqsa_max_blocks * (size_t)kvqsa_idx_dim * sizeof(uint16_t);
+            const size_t i2_row_bytes = (size_t)kv_heads * 32u;
+            const size_t sc_row_bytes = (size_t)kv_heads * sizeof(uint16_t);
+            const size_t i2_slot_bytes = (size_t)full_cap * i2_row_bytes;
+            const size_t sc_slot_bytes = (size_t)full_cap * sc_row_bytes;
+            const size_t mu_slot_bytes = (size_t)kv_heads * (size_t)head_dim * sizeof(uint16_t);
+
+            auto fill_pattern = [](std::vector<uint8_t>& v, uint64_t seed) {
+                uint64_t s = seed * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    s += 0x9E3779B97F4A7C15ULL;
+                    uint64_t z = s;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                    v[i] = static_cast<uint8_t>((z ^ (z >> 31)) & 0xFFu);
+                }
+            };
+
+            std::vector<uint8_t> h_l0_k((size_t)max_slots * swa_slot_bytes);
+            std::vector<uint8_t> h_l0_v((size_t)max_slots * swa_slot_bytes);
+            std::vector<uint8_t> h_l1_k((size_t)max_slots * full_slot_bytes);
+            std::vector<uint8_t> h_l1_v((size_t)max_slots * full_slot_bytes);
+            std::vector<uint8_t> h_l1_tail((size_t)max_slots * tail_slot_bytes);
+            std::vector<uint8_t> h_l1_blk((size_t)max_slots * blk_slot_bytes);
+            std::vector<uint8_t> h_l2_ki2((size_t)max_slots * i2_slot_bytes);
+            std::vector<uint8_t> h_l2_vi2((size_t)max_slots * i2_slot_bytes);
+            std::vector<uint8_t> h_l2_ksc((size_t)max_slots * sc_slot_bytes);
+            std::vector<uint8_t> h_l2_vsc((size_t)max_slots * sc_slot_bytes);
+            std::vector<uint8_t> h_l2_mu((size_t)max_slots * mu_slot_bytes);
+
+            fill_pattern(h_l0_k, 1);
+            fill_pattern(h_l0_v, 2);
+            fill_pattern(h_l1_k, 3);
+            fill_pattern(h_l1_v, 4);
+            fill_pattern(h_l1_tail, 5);
+            fill_pattern(h_l1_blk, 6);
+            fill_pattern(h_l2_ki2, 7);
+            fill_pattern(h_l2_vi2, 8);
+            fill_pattern(h_l2_ksc, 9);
+            fill_pattern(h_l2_vsc, 10);
+            fill_pattern(h_l2_mu, 11);
+
+            auto make_private = [&](const std::vector<uint8_t>& init) -> id<MTLBuffer> {
+                id<MTLBuffer> priv = [g_ctx.dev newBufferWithLength:init.size() options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> stg = [g_ctx.dev newBufferWithBytes:init.data() length:init.size() options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:stg sourceOffset:0 toBuffer:priv destinationOffset:0 size:init.size()];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                return priv;
+            };
+
+            auto read_private = [&](id<MTLBuffer> priv, size_t bytes) -> std::vector<uint8_t> {
+                id<MTLBuffer> stg = [g_ctx.dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:priv sourceOffset:0 toBuffer:stg destinationOffset:0 size:bytes];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                std::vector<uint8_t> out(bytes);
+                std::memcpy(out.data(), stg.contents, bytes);
+                return out;
+            };
+
+            id<MTLBuffer> p_l0_k = make_private(h_l0_k);
+            id<MTLBuffer> p_l0_v = make_private(h_l0_v);
+            id<MTLBuffer> p_l1_k = make_private(h_l1_k);
+            id<MTLBuffer> p_l1_v = make_private(h_l1_v);
+            id<MTLBuffer> p_l1_tail = make_private(h_l1_tail);
+            id<MTLBuffer> p_l1_blk = make_private(h_l1_blk);
+            id<MTLBuffer> p_l2_ki2 = make_private(h_l2_ki2);
+            id<MTLBuffer> p_l2_vi2 = make_private(h_l2_vi2);
+            id<MTLBuffer> p_l2_ksc = make_private(h_l2_ksc);
+            id<MTLBuffer> p_l2_vsc = make_private(h_l2_vsc);
+            id<MTLBuffer> p_l2_mu = make_private(h_l2_mu);
+
+            EXPECT_TRUE(p_l0_k.storageMode == MTLStorageModePrivate && p_l0_k.contents == nil);
+            EXPECT_TRUE(p_l1_k.storageMode == MTLStorageModePrivate && p_l1_k.contents == nil);
+            EXPECT_TRUE(p_l2_ki2.storageMode == MTLStorageModePrivate && p_l2_ki2.contents == nil);
+
+            std::vector<ink::MuseGlimmerSlotLayerHostView> host_views(3);
+            host_views[0].k_bf16 = reinterpret_cast<uint16_t*>(h_l0_k.data() + (size_t)slot_id * swa_slot_bytes);
+            host_views[0].v_bf16 = reinterpret_cast<uint16_t*>(h_l0_v.data() + (size_t)slot_id * swa_slot_bytes);
+            host_views[1].k_bf16 = reinterpret_cast<uint16_t*>(h_l1_k.data() + (size_t)slot_id * full_slot_bytes);
+            host_views[1].v_bf16 = reinterpret_cast<uint16_t*>(h_l1_v.data() + (size_t)slot_id * full_slot_bytes);
+            host_views[1].kvqsa_k_tail = reinterpret_cast<uint16_t*>(h_l1_tail.data() + (size_t)slot_id * tail_slot_bytes);
+            host_views[1].kvqsa_blk_cache = reinterpret_cast<uint16_t*>(h_l1_blk.data() + (size_t)slot_id * blk_slot_bytes);
+            host_views[2].k_i2 = h_l2_ki2.data() + (size_t)slot_id * i2_slot_bytes;
+            host_views[2].v_i2 = h_l2_vi2.data() + (size_t)slot_id * i2_slot_bytes;
+            host_views[2].k_sc = reinterpret_cast<uint16_t*>(h_l2_ksc.data() + (size_t)slot_id * sc_slot_bytes);
+            host_views[2].v_sc = reinterpret_cast<uint16_t*>(h_l2_vsc.data() + (size_t)slot_id * sc_slot_bytes);
+            host_views[2].mu_k = reinterpret_cast<uint16_t*>(h_l2_mu.data() + (size_t)slot_id * mu_slot_bytes);
+
+            std::vector<uint8_t> ref_blob;
+            EXPECT_TRUE(ink::mg_export_slot_state_host(lay, host_views, valid_len, ref_blob));
+
+            std::vector<ink::MuseGlimmerSlotLayerMetalView> metal_views(3);
+            metal_views[0].k_bf16 = p_l0_k;
+            metal_views[0].v_bf16 = p_l0_v;
+            metal_views[0].kv_slot_offset = (size_t)slot_id * swa_slot_bytes;
+            metal_views[1].k_bf16 = p_l1_k;
+            metal_views[1].v_bf16 = p_l1_v;
+            metal_views[1].kv_slot_offset = (size_t)slot_id * full_slot_bytes;
+            metal_views[1].kvqsa_k_tail = p_l1_tail;
+            metal_views[1].kvqsa_tail_offset = (size_t)slot_id * tail_slot_bytes;
+            metal_views[1].kvqsa_blk_cache = p_l1_blk;
+            metal_views[1].kvqsa_blk_offset = (size_t)slot_id * blk_slot_bytes;
+            metal_views[2].k_i2 = p_l2_ki2;
+            metal_views[2].v_i2 = p_l2_vi2;
+            metal_views[2].i2_slot_offset = (size_t)slot_id * i2_slot_bytes;
+            metal_views[2].k_sc = p_l2_ksc;
+            metal_views[2].v_sc = p_l2_vsc;
+            metal_views[2].sc_slot_offset = (size_t)slot_id * sc_slot_bytes;
+            metal_views[2].mu_k = p_l2_mu;
+            metal_views[2].mu_slot_offset = (size_t)slot_id * mu_slot_bytes;
+
+            std::vector<uint8_t> metal_blob;
+            EXPECT_TRUE(ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, metal_blob));
+            EXPECT_TRUE(metal_blob == ref_blob);
+
+            {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl fillBuffer:p_l0_k range:NSMakeRange((size_t)slot_id * swa_slot_bytes, swa_slot_bytes) value:0];
+                [bl fillBuffer:p_l0_v range:NSMakeRange((size_t)slot_id * swa_slot_bytes, swa_slot_bytes) value:0];
+                [bl fillBuffer:p_l1_k range:NSMakeRange((size_t)slot_id * full_slot_bytes, full_slot_bytes) value:0];
+                [bl fillBuffer:p_l1_v range:NSMakeRange((size_t)slot_id * full_slot_bytes, full_slot_bytes) value:0];
+                [bl fillBuffer:p_l1_tail range:NSMakeRange((size_t)slot_id * tail_slot_bytes, tail_slot_bytes) value:0];
+                [bl fillBuffer:p_l1_blk range:NSMakeRange((size_t)slot_id * blk_slot_bytes, blk_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_ki2 range:NSMakeRange((size_t)slot_id * i2_slot_bytes, i2_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_vi2 range:NSMakeRange((size_t)slot_id * i2_slot_bytes, i2_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_ksc range:NSMakeRange((size_t)slot_id * sc_slot_bytes, sc_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_vsc range:NSMakeRange((size_t)slot_id * sc_slot_bytes, sc_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_mu range:NSMakeRange((size_t)slot_id * mu_slot_bytes, mu_slot_bytes) value:0];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            EXPECT_TRUE(ink::mg_import_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, metal_blob));
+
+            auto r_l0_k = read_private(p_l0_k, h_l0_k.size());
+            auto r_l0_v = read_private(p_l0_v, h_l0_v.size());
+            auto r_l1_k = read_private(p_l1_k, h_l1_k.size());
+            auto r_l1_v = read_private(p_l1_v, h_l1_v.size());
+            auto r_l1_tail = read_private(p_l1_tail, h_l1_tail.size());
+            auto r_l1_blk = read_private(p_l1_blk, h_l1_blk.size());
+            auto r_l2_ki2 = read_private(p_l2_ki2, h_l2_ki2.size());
+            auto r_l2_vi2 = read_private(p_l2_vi2, h_l2_vi2.size());
+            auto r_l2_ksc = read_private(p_l2_ksc, h_l2_ksc.size());
+            auto r_l2_vsc = read_private(p_l2_vsc, h_l2_vsc.size());
+            auto r_l2_mu = read_private(p_l2_mu, h_l2_mu.size());
+
+            auto check_other_slots = [&](const std::vector<uint8_t>& got, const std::vector<uint8_t>& exp, size_t slot_bytes) {
+                for (int s = 0; s < max_slots; ++s) {
+                    if (s == slot_id) continue;
+                    EXPECT_TRUE(std::memcmp(got.data() + (size_t)s * slot_bytes,
+                                            exp.data() + (size_t)s * slot_bytes,
+                                            slot_bytes) == 0);
+                }
+            };
+            check_other_slots(r_l0_k, h_l0_k, swa_slot_bytes);
+            check_other_slots(r_l0_v, h_l0_v, swa_slot_bytes);
+            check_other_slots(r_l1_k, h_l1_k, full_slot_bytes);
+            check_other_slots(r_l1_v, h_l1_v, full_slot_bytes);
+            check_other_slots(r_l1_tail, h_l1_tail, tail_slot_bytes);
+            check_other_slots(r_l1_blk, h_l1_blk, blk_slot_bytes);
+            check_other_slots(r_l2_ki2, h_l2_ki2, i2_slot_bytes);
+            check_other_slots(r_l2_vi2, h_l2_vi2, i2_slot_bytes);
+            check_other_slots(r_l2_ksc, h_l2_ksc, sc_slot_bytes);
+            check_other_slots(r_l2_vsc, h_l2_vsc, sc_slot_bytes);
+            check_other_slots(r_l2_mu, h_l2_mu, mu_slot_bytes);
+
+            uint32_t swa_start = 0u, swa_rows = 0u;
+            ink::mg_slot_swa_window(sliding_window, swa_cap, valid_len, swa_start, swa_rows);
+            EXPECT_TRUE(swa_start == 13u && swa_rows == 10u);
+            for (uint32_t i = 0; i < swa_rows; ++i) {
+                const size_t row = (size_t)((swa_start + i) % (uint32_t)swa_cap);
+                const size_t off = (size_t)slot_id * swa_slot_bytes + row * kv_row_bytes;
+                EXPECT_TRUE(std::memcmp(r_l0_k.data() + off, h_l0_k.data() + off, kv_row_bytes) == 0);
+                EXPECT_TRUE(std::memcmp(r_l0_v.data() + off, h_l0_v.data() + off, kv_row_bytes) == 0);
+            }
+            for (size_t row = 7u; row <= 12u; ++row) {
+                const size_t off = (size_t)slot_id * swa_slot_bytes + row * kv_row_bytes;
+                for (size_t b = 0; b < kv_row_bytes; ++b) {
+                    EXPECT_TRUE(r_l0_k[off + b] == 0u && r_l0_v[off + b] == 0u);
+                }
+            }
+
+            const size_t full_active = (size_t)valid_len * kv_row_bytes;
+            EXPECT_TRUE(std::memcmp(r_l1_k.data() + (size_t)slot_id * full_slot_bytes,
+                                    h_l1_k.data() + (size_t)slot_id * full_slot_bytes,
+                                    full_active) == 0);
+            EXPECT_TRUE(std::memcmp(r_l1_v.data() + (size_t)slot_id * full_slot_bytes,
+                                    h_l1_v.data() + (size_t)slot_id * full_slot_bytes,
+                                    full_active) == 0);
+            for (size_t b = full_active; b < full_slot_bytes; ++b) {
+                EXPECT_TRUE(r_l1_k[(size_t)slot_id * full_slot_bytes + b] == 0u);
+                EXPECT_TRUE(r_l1_v[(size_t)slot_id * full_slot_bytes + b] == 0u);
+            }
+
+            EXPECT_TRUE(std::memcmp(r_l1_tail.data() + (size_t)slot_id * tail_slot_bytes,
+                                    h_l1_tail.data() + (size_t)slot_id * tail_slot_bytes,
+                                    tail_slot_bytes) == 0);
+            const size_t n_blks = (size_t)(valid_len / kvqsa_ratio);
+            const size_t blk_active = n_blks * (size_t)kvqsa_idx_dim * sizeof(uint16_t);
+            EXPECT_TRUE(std::memcmp(r_l1_blk.data() + (size_t)slot_id * blk_slot_bytes,
+                                    h_l1_blk.data() + (size_t)slot_id * blk_slot_bytes,
+                                    blk_active) == 0);
+
+            EXPECT_TRUE(std::memcmp(r_l2_ki2.data() + (size_t)slot_id * i2_slot_bytes,
+                                    h_l2_ki2.data() + (size_t)slot_id * i2_slot_bytes,
+                                    (size_t)valid_len * i2_row_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(r_l2_vi2.data() + (size_t)slot_id * i2_slot_bytes,
+                                    h_l2_vi2.data() + (size_t)slot_id * i2_slot_bytes,
+                                    (size_t)valid_len * i2_row_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(r_l2_ksc.data() + (size_t)slot_id * sc_slot_bytes,
+                                    h_l2_ksc.data() + (size_t)slot_id * sc_slot_bytes,
+                                    (size_t)valid_len * sc_row_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(r_l2_vsc.data() + (size_t)slot_id * sc_slot_bytes,
+                                    h_l2_vsc.data() + (size_t)slot_id * sc_slot_bytes,
+                                    (size_t)valid_len * sc_row_bytes) == 0);
+            EXPECT_TRUE(std::memcmp(r_l2_mu.data() + (size_t)slot_id * mu_slot_bytes,
+                                    h_l2_mu.data() + (size_t)slot_id * mu_slot_bytes,
+                                    mu_slot_bytes) == 0);
+
+            std::vector<uint8_t> re_exported;
+            EXPECT_TRUE(ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, re_exported));
+            EXPECT_TRUE(re_exported == ref_blob);
+
+            std::vector<uint8_t> chunked_blob;
+            EXPECT_TRUE(ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, chunked_blob, 4096u));
+            EXPECT_TRUE(chunked_blob == ref_blob);
+            {
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl fillBuffer:p_l0_k range:NSMakeRange((size_t)slot_id * swa_slot_bytes, swa_slot_bytes) value:0];
+                [bl fillBuffer:p_l1_k range:NSMakeRange((size_t)slot_id * full_slot_bytes, full_slot_bytes) value:0];
+                [bl fillBuffer:p_l2_ki2 range:NSMakeRange((size_t)slot_id * i2_slot_bytes, i2_slot_bytes) value:0];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            EXPECT_TRUE(ink::mg_import_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, chunked_blob, 4096u));
+            std::vector<uint8_t> chunked_re_exported;
+            EXPECT_TRUE(ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, chunked_re_exported));
+            EXPECT_TRUE(chunked_re_exported == ref_blob);
+
+            auto bad_views = metal_views;
+            bad_views[0].k_bf16 = nil;
+            std::vector<uint8_t> dummy;
+            EXPECT_TRUE(!ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, bad_views, valid_len, dummy));
+            EXPECT_TRUE(!ink::mg_import_slot_state_metal(g_ctx.dev, g_ctx.q, lay, bad_views, valid_len, metal_blob));
+
+            auto oob_views = metal_views;
+            oob_views[1].kv_slot_offset = p_l1_k.length;
+            EXPECT_TRUE(!ink::mg_export_slot_state_metal(g_ctx.dev, g_ctx.q, lay, oob_views, valid_len, dummy));
+            EXPECT_TRUE(!ink::mg_import_slot_state_metal(g_ctx.dev, g_ctx.q, lay, oob_views, valid_len, metal_blob));
+
+            std::vector<uint8_t> corrupt = metal_blob;
+            corrupt[0] = 'X';
+            EXPECT_TRUE(!ink::mg_import_slot_state_metal(g_ctx.dev, g_ctx.q, lay, metal_views, valid_len, corrupt));
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
