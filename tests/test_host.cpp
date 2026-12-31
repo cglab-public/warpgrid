@@ -30356,6 +30356,38 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.exec", &empty_tools), std::string("bash.exec"));
         EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name(".exec", &declared_tools), std::string(".exec"));
         EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("functions.", &declared_tools), std::string("functions."));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.bash", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("read.read", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("edit.edit", &declared_tools), std::string("edit"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("write:write", &declared_tools), std::string("write"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.run", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("shell.bash", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("agent:read", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("mcp.tools.read", &declared_tools), std::string("read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.shell.run", &declared_tools), std::string("bash"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.read", &declared_tools), std::string("bash.read"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("read:write", &declared_tools), std::string("read:write"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("foo.bar", &declared_tools), std::string("foo.bar"));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name("bash.", &declared_tools), std::string("bash."));
+        EXPECT_EQ(ink::Tokenizer::resolve_declared_tool_name(".bash", &declared_tools), std::string(".bash"));
+
+        {
+            const std::string xml =
+                "<atem:function_calls>"
+                "<atem:invoke name=\"bash.bash\"><atem:parameter name=\"command\">git status</atem:parameter><atem:parameter name=\"timeout\">10</atem:parameter></atem:invoke>"
+                "<atem:invoke name=\"read.read\"><atem:parameter name=\"path\">package.json</atem:parameter><atem:parameter name=\"limit\">20</atem:parameter></atem:invoke>"
+                "</atem:function_calls>";
+            auto calls = ink::Tokenizer::parse_atem_tool_calls(xml, &declared_tools);
+            EXPECT_EQ(calls.size(), static_cast<size_t>(2));
+            EXPECT_EQ(calls[0].first, std::string("bash"));
+            auto args0 = json::parse(calls[0].second);
+            EXPECT_EQ(args0["command"].as_str(), std::string("git status"));
+            EXPECT_EQ(args0["timeout"].as_int(), 10);
+            EXPECT_EQ(calls[1].first, std::string("read"));
+            auto args1 = json::parse(calls[1].second);
+            EXPECT_EQ(args1["path"].as_str(), std::string("package.json"));
+            EXPECT_EQ(args1["limit"].as_int(), 20);
+        }
 
         {
             const std::string xml =

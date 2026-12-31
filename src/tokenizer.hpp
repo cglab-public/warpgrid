@@ -3966,6 +3966,23 @@ public:
                 }
             }
         }
+        const size_t first_sep = raw_name.find_first_of(".:");
+        const size_t last_sep = raw_name.find_last_of(".:");
+        if (first_sep != std::string::npos && first_sep > 0 && last_sep + 1 < raw_name.size()) {
+            const std::string_view head(raw_name.data(), first_sep);
+            const std::string_view tail(raw_name.data() + last_sep + 1, raw_name.size() - last_sep - 1);
+            const bool head_ok = has_declared(head);
+            const bool tail_ok = has_declared(tail);
+            if (head_ok && tail_ok) {
+                if (head == tail) {
+                    return std::string(head);
+                }
+            } else if (head_ok) {
+                return std::string(head);
+            } else if (tail_ok) {
+                return std::string(tail);
+            }
+        }
         return raw_name;
     }
 
