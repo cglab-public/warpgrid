@@ -7,6 +7,7 @@
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
 #include "ssd_prefix_cache.hpp"
+#include "stress_guard.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
 #include <chrono>
@@ -138,7 +139,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
     std::condition_variable sched_cv_;
     std::deque<std::shared_ptr<RequestState>> pending_;
     std::atomic<bool> stop_worker_{false};
+    std::atomic<bool> mem_evict_requested_{false};
     bool ssd_profile_dirty_ = false;
+    StressGuard stress_guard_;
     std::thread worker_;
 
     static int32_t sample_token(const std::vector<float>& logits, float temp, float top_p,
@@ -713,12 +716,48 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
             bool defer_prefill_for_decode = has_active_decoders && !yield_for_prefill;
             bool ran_prefill_work = false;
+            const bool evict_triggered = mem_evict_requested_.exchange(false, std::memory_order_acq_rel);
+            if (evict_triggered || stress_guard_.mem_throttled()) {
+                if (slot_pc_info.enabled) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        if (slot_used[s] || slot_pc.slot_len(s) == 0) continue;
+                        if (ssd_spill_enabled) try_spill_slot(s);
+                        slot_pc.clear_slot(s);
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_start[s] = -1;
+                        slot_dspark_written[s] = 0;
+                        model_.reset_cache(s);
+                    }
+                } else {
+                    for (int s = 0; s < max_slots; ++s) {
+                        if (slot_used[s] || slot_blocks[s].empty()) continue;
+                        prefix_cache.release_slot_blocks(slot_blocks[s]);
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_start[s] = -1;
+                        slot_dspark_written[s] = 0;
+                        model_.reset_cache(s);
+                    }
+                    if (active.empty() && prefix_cache.free_block_count() < prefix_cache.total_blocks()) {
+                        for (int s = 0; s < max_slots; ++s) {
+                            slot_blocks[s].clear();
+                            slot_dspark_valid[s] = false;
+                            slot_dspark_start[s] = -1;
+                            slot_dspark_written[s] = 0;
+                            model_.reset_cache(s);
+                        }
+                        prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+                    }
+                }
+            }
 
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             if (!defer_prefill_for_decode) {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty()) {
-                    sched_cv_.wait(lk, [&]() { return stop_worker_ || ssd_profile_dirty_ || !pending_.empty(); });
+                    sched_cv_.wait(lk, [&]() {
+                        return stop_worker_ || ssd_profile_dirty_ || !pending_.empty() ||
+                               mem_evict_requested_.load(std::memory_order_acquire);
+                    });
                     if (stop_worker_) break;
                     if (ssd_profile_dirty_) {
                         ssd_profile_dirty_ = false;
@@ -739,7 +778,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     lk.lock();
                     prune_cancelled_pending_locked(pending_);
                 }
-                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
+                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader() &&
+                       stress_guard_.allow_slot_admission(active.size())) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
                         if (!slot_used[s]) { first_free = s; break; }
@@ -948,6 +988,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             //    - Otherwise run ONE prefill chunk (max_chunk) on ONE prefilling request (leader first),
             //      then interleave batched decode steps for all ready-to-decode slots!
             int chunk = has_active_decoders ? std::min(model_.max_batch_tokens, kShortPrefillWorkMaxTokens) : model_.max_batch_tokens;
+            chunk = stress_guard_.effective_prefill_chunk(chunk);
             bool did_heavy_chunk = false;
             bool defer_heavy_for_ttft = false;
             bool pool_blocked_admission = false;
@@ -1306,6 +1347,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (r->cp_ssd > 0 && p == r->cp_ssd) {
                     try_spill_slot(r->slot_id);
                     r->cp_ssd = 0;
+                }
+                if (!last) {
+                    stress_guard_.cooldown_if_thermal(stop_worker_);
                 }
 
                 if ((r->cp_shared > 0 && p == r->cp_shared) || (!defer_cp_end && r->cp_end > 0 && p == r->cp_end)) {
@@ -3213,10 +3257,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     void on_before_start() override {
         metrics_.set_vision_enabled(model_.has_vision());
+        stress_guard_.start();
         worker_ = std::thread(&DeepSeekOpenAIServer::worker_loop, this);
     }
 
     void on_request_stop() override {
+        stress_guard_.stop();
         stop_worker_.store(true, std::memory_order_release);
         sched_cv_.notify_all();
     }
@@ -3263,7 +3309,23 @@ public:
         return pending_.size();
     }
 
+    void set_stress_guard(const StressGuardConfig& cfg) {
+        stress_guard_.configure(cfg);
+        stress_guard_.set_mem_pressure_callback([this]() {
+            {
+                std::lock_guard<std::mutex> lk(sched_mu_);
+                mem_evict_requested_.store(true, std::memory_order_release);
+            }
+            sched_cv_.notify_all();
+        });
+        metrics_.set_stress_guard_sampler([this](StressGuardSnapshot& out) {
+            out = stress_guard_.snapshot();
+            return true;
+        });
+    }
+
     ~DeepSeekOpenAIServer() override {
+        stress_guard_.stop();
         shutdown_worker_and_clients(stop_worker_, sched_cv_, worker_);
     }
 };

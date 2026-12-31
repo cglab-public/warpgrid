@@ -135,6 +135,7 @@ struct GenericRunOptions {
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
     ink::PapAceConfig pap_ace_cfg;
+    ink::StressGuardConfig stress_guard_cfg;
     bool verbose = false, loop_stop = true, dashboard = false;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
     bool loop_nudge = false;
@@ -473,6 +474,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         scfg.default_top_k = o.default_top_k;
         scfg.default_reserve_answer_tokens = o.default_reserve_answer_tokens;
         scfg.pap_ace_cfg = o.pap_ace_cfg;
+        scfg.stress_guard_cfg = o.stress_guard_cfg;
         ink::run_openai_server<ink::OpenAIServer<ink::GenericTransformerModel>>(
             model, tok, scfg, [&](ink::OpenAIServer<ink::GenericTransformerModel>& server) {
                 if (model.pp_comm) {
@@ -1765,6 +1767,7 @@ int main(int argc, char** argv) {
     int default_thinking_budget = 0;
     int default_reserve_answer_tokens = 0;
     ink::PapAceConfig pap_ace_cfg;
+    ink::StressGuardConfig stress_guard_cfg;
     bool verbose = false;
     bool loop_stop = true;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -1846,6 +1849,45 @@ int main(int argc, char** argv) {
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) { max_seq = std::stoi(argv[++i]); max_seq_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen); }
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxChunk); }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots); }
+        else if (a == "--max-temp") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --max-temp requires a numeric temperature in Celsius (0 to disable)\n");
+                return 1;
+            }
+            char* endp = nullptr;
+            double v = std::strtod(argv[++i], &endp);
+            if (!endp || *endp != '\0' || !std::isfinite(v) || v < 0.0 || v > 150.0) {
+                fprintf(stderr, "Error: --max-temp must be a number in [0, 150]\n");
+                return 1;
+            }
+            stress_guard_cfg.max_temp_c = v;
+        }
+        else if (a == "--min-free-mem-gb") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --min-free-mem-gb requires a numeric value in GiB (0 to disable)\n");
+                return 1;
+            }
+            char* endp = nullptr;
+            double v = std::strtod(argv[++i], &endp);
+            if (!endp || *endp != '\0' || !std::isfinite(v) || v < 0.0 || v > 4096.0) {
+                fprintf(stderr, "Error: --min-free-mem-gb must be a number in [0, 4096]\n");
+                return 1;
+            }
+            stress_guard_cfg.min_free_mem_gb = v;
+        }
+        else if (a == "--thermal-cooldown-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --thermal-cooldown-ms requires an integer in [0, 5000]\n");
+                return 1;
+            }
+            char* endp = nullptr;
+            long v = std::strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || v < 0 || v > 5000) {
+                fprintf(stderr, "Error: --thermal-cooldown-ms must be an integer in [0, 5000]\n");
+                return 1;
+            }
+            stress_guard_cfg.thermal_cooldown_ms = static_cast<int>(v);
+        }
         else if (a == "--num-loops" && i + 1 < argc) { dory2_num_loops = std::stoi(argv[++i]); }
         else if (a == "--self-spec") { dory2_self_spec = true; }
         else if (a == "--kv-cache-mode" && i + 1 < argc) {
@@ -2430,6 +2472,9 @@ int main(int argc, char** argv) {
                     "  --max-seq-len <N>      Max context length (default: 32768)\n"
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
+                    "  --max-temp <C>         Opt-in thermal guard threshold in Celsius (default: 0 = off; -5C hysteresis)\n"
+                    "  --min-free-mem-gb <GB> Opt-in free unified/host memory floor in GiB (default: 0 = off; +0.5 GiB hysteresis)\n"
+                    "  --thermal-cooldown-ms <ms> Inter-chunk cooldown while thermally throttled (default: 50, range: 0..5000)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
                     "  --draft-pca-head <p>   Rank-r PCA draft lm_head (.safetensors/.wgpca, NemoChonk CUDA/Metal)\n"
                     "  --eagle3 <file>        EAGLE3-3Tap safetensors overlay for NemoChonk MTP\n"
@@ -2809,6 +2854,7 @@ int main(int argc, char** argv) {
             scfg.default_reserve_answer_tokens = default_reserve_answer_tokens;
             scfg.scout_cfg = scout_cfg;
             scfg.pap_ace_cfg = ink::clamp_pap_ace_config(pap_ace_cfg);
+            scfg.stress_guard_cfg = stress_guard_cfg;
             return scfg;
         };
 #endif
@@ -2856,6 +2902,7 @@ int main(int argc, char** argv) {
             o.default_thinking_budget = default_thinking_budget;
             o.default_reserve_answer_tokens = default_reserve_answer_tokens;
             o.pap_ace_cfg = ink::clamp_pap_ace_config(pap_ace_cfg);
+            o.stress_guard_cfg = stress_guard_cfg;
             o.verbose = verbose;
             o.loop_stop = loop_stop;
             o.loop_action = loop_action;
@@ -3175,6 +3222,7 @@ int main(int argc, char** argv) {
             server.set_model_display_name(ink::resolve_dashboard_model_name(
                 served_name, served_name_explicit, model_dir));
             server.set_expert_pool_client(ds_expert_pool_guard.client.get());
+            server.set_stress_guard(stress_guard_cfg);
             ink::SignalShutdownGuard sig_guard(server);
             server.run();
             return 0;

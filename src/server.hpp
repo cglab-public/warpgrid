@@ -12,6 +12,7 @@
 #include "sampling.hpp"
 #include "speculative_driver.hpp"
 #include "ssd_prefix_cache.hpp"
+#include "stress_guard.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
 #include <charconv>
@@ -389,9 +390,11 @@ class OpenAIServer : public HttpServerBase {
     std::deque<std::shared_ptr<ReapDumpRequest>> pending_reap_;
     std::atomic<bool> stop_worker_{false};
     std::atomic<bool> kv_trim_requested_{false};
+    std::atomic<bool> mem_evict_requested_{false};
     std::atomic<int> dynamic_prefill_chunk_cap_{0};
     std::atomic<double> last_prefill_tps_{0.0};
     std::atomic<double> last_decode_tps_{0.0};
+    StressGuard stress_guard_;
     std::thread worker_;
 
     void drain_pending_reap_requests(const std::string& reason) {
@@ -1086,13 +1089,61 @@ class OpenAIServer : public HttpServerBase {
                 }
             }
             reclaim_cancelled_active();
+            const bool evict_triggered = mem_evict_requested_.exchange(false, std::memory_order_acq_rel);
+            if (evict_triggered || stress_guard_.mem_throttled()) {
+                bool evicted_any = false;
+                for (int s = 0; s < max_slots; ++s) {
+                    if (slot_used[s]) continue;
+                    if (!slot_blocks[s].empty() || (use_inplace_cache && !slot_inplace_toks[s].empty())) {
+                        if (use_inplace_cache) try_spill_inplace_slot(s, false);
+                        prefix_cache.release_slot_blocks(slot_blocks[s]);
+                        if (use_inplace_cache) {
+                            slot_inplace_toks[s].clear();
+                            slot_inplace_hwm[s] = 0;
+                            slot_inplace_min_swa[s] = 0;
+                            slot_inplace_spillable[s] = false;
+                        }
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_start[s] = -1;
+                        slot_dspark_written[s] = 0;
+                        if constexpr (requires(ModelT& m, int slot) { m.clear_slot_block_table(slot); }) {
+                            model_.clear_slot_block_table(s);
+                        }
+                        model_.reset_cache(s);
+                        evicted_any = true;
+                    }
+                }
+                if (!use_inplace_cache && active.empty() &&
+                    prefix_cache.free_block_count() < prefix_cache.total_blocks()) {
+                    for (int s = 0; s < max_slots; ++s) {
+                        slot_blocks[s].clear();
+                        slot_dspark_valid[s] = false;
+                        slot_dspark_start[s] = -1;
+                        slot_dspark_written[s] = 0;
+                        if constexpr (requires(ModelT& m, int slot) { m.clear_slot_block_table(slot); }) {
+                            model_.clear_slot_block_table(s);
+                        }
+                        model_.reset_cache(s);
+                    }
+                    if constexpr (requires(ModelT& m) { m.clear_boundary_snapshots(); }) {
+                        model_.clear_boundary_snapshots();
+                    }
+                    prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+                    evicted_any = true;
+                }
+                if (evicted_any) {
+                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                             prefix_cache.total_blocks());
+                }
+            }
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 if (active.empty() && pending_.empty() && pending_reap_.empty()) {
                     sched_cv_.wait(lk, [&]() {
                         return stop_worker_ || !pending_.empty() || !pending_reap_.empty() ||
-                               kv_trim_requested_.load(std::memory_order_acquire);
+                               kv_trim_requested_.load(std::memory_order_acquire) ||
+                               mem_evict_requested_.load(std::memory_order_acquire);
                     });
                     if (stop_worker_) break;
                 }
@@ -1163,7 +1214,8 @@ class OpenAIServer : public HttpServerBase {
                 const bool pc_enabled = (model_.num_snapshots > 0 && model_.num_kv_blocks > 0);
                 const bool is_draining = draining_.load(std::memory_order_acquire);
                 const auto admit_now = std::chrono::steady_clock::now();
-                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
+                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader() &&
+                       stress_guard_.allow_slot_admission(active.size())) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
                         if (!slot_used[s]) { first_free = s; break; }
@@ -1440,6 +1492,7 @@ class OpenAIServer : public HttpServerBase {
             int chunk = model_.max_batch_tokens;
             const int dyn_cap = dynamic_prefill_chunk_cap_.load(std::memory_order_acquire);
             if (dyn_cap > 0 && dyn_cap < chunk) chunk = dyn_cap;
+            chunk = stress_guard_.effective_prefill_chunk(chunk);
             bool defer_heavy_for_ttft = false;
             size_t prefilling_cnt = 0;
             size_t decoding_cnt = 0;
@@ -1767,8 +1820,10 @@ class OpenAIServer : public HttpServerBase {
             bool yield_to_decode = false;
             if (batch_prefill_enabled_compat(model_) && !has_active_leader()) {
                 int mega_chunk_bp = chunk;
-                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
-                    mega_chunk_bp = model_.prefill_mega_chunk_size();
+                if (!stress_guard_.throttled()) {
+                    if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                        mega_chunk_bp = model_.prefill_mega_chunk_size();
+                    }
                 }
                 const int bp_chunk_cap = std::min(mega_chunk_bp, stop.chunk(mega_chunk_bp));
                 const int bp_max_seqs = batch_prefill_max_seqs_compat(model_);
@@ -1972,8 +2027,10 @@ class OpenAIServer : public HttpServerBase {
                 if (!stop.allows(rem, unread_short_tokens())) { ++idx; continue; }
 
                 int mega_chunk = chunk;
-                if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
-                    mega_chunk = model_.prefill_mega_chunk_size();
+                if (!stress_guard_.throttled()) {
+                    if constexpr (requires(const ModelT& m) { m.prefill_mega_chunk_size(); }) {
+                        mega_chunk = model_.prefill_mega_chunk_size();
+                    }
                 }
                 const int prefill_chunk = stop.chunk(mega_chunk);
                 int p = r->pos;
@@ -2096,6 +2153,9 @@ class OpenAIServer : public HttpServerBase {
                     publish_checkpoint(r, p);
                 }
                 if (!is_tiny) ++heavy_chunks_done;
+                if (!last) {
+                    stress_guard_.cooldown_if_thermal(stop_worker_);
+                }
 
                 if (last) {
                     r->prefill_done = true;
@@ -5194,6 +5254,7 @@ class OpenAIServer : public HttpServerBase {
         }
         metrics_.set_runtime_profile(rp);
         metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
+        stress_guard_.start();
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
     }
 
@@ -5206,6 +5267,7 @@ class OpenAIServer : public HttpServerBase {
     }
 
     void on_after_stop() override {
+        stress_guard_.stop();
         if (worker_.joinable()) worker_.join();
         if (ssd_slot_cache_ != nullptr) ssd_slot_cache_->flush();
     }
@@ -5281,8 +5343,24 @@ public:
           dry_breaker_table_(t.build_dry_breaker_table()) {}
 
     ~OpenAIServer() override {
+        stress_guard_.stop();
         shutdown_worker_and_clients(stop_worker_, sched_cv_, worker_);
         if (ssd_slot_cache_ != nullptr) ssd_slot_cache_->flush();
+    }
+
+    void set_stress_guard(const StressGuardConfig& cfg) {
+        stress_guard_.configure(cfg);
+        stress_guard_.set_mem_pressure_callback([this]() {
+            {
+                std::lock_guard<std::mutex> lk(sched_mu_);
+                mem_evict_requested_.store(true, std::memory_order_release);
+            }
+            sched_cv_.notify_all();
+        });
+        metrics_.set_stress_guard_sampler([this](StressGuardSnapshot& out) {
+            out = stress_guard_.snapshot();
+            return true;
+        });
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {

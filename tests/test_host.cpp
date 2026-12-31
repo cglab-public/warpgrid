@@ -194,6 +194,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/tier_policy.hpp"
 #include "../src/mobile_memory_policy.hpp"
 #include "../src/telemetry.hpp"
+#include "../src/stress_guard.hpp"
 #include "../src/memory_budget.hpp"
 #include "../src/expert_eviction.hpp"
 #include "../src/qwen4_expert_stream.hpp"
@@ -50875,6 +50876,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(m->calls[2].start_pos >= 128);
     });
 #include "test_ssd_cache_flagships.inc"
+#include "test_stress_guard.inc"
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

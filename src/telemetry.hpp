@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "memory_budget.hpp"
 #include "runtime_profile.hpp"
+#include "stress_guard.hpp"
 #include "win32_compat.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -712,6 +713,17 @@ class ServerMetrics {
     std::function<bool(GpuMemoryInfo&)> gpu_mem_sampler_;
     std::function<bool(ExpertPoolStatusSnapshot&)> expert_pool_sampler_;
     std::function<bool(PipelineParallelStatusSnapshot&)> pipeline_parallel_sampler_;
+    std::function<bool(StressGuardSnapshot&)> stress_guard_sampler_;
+
+    bool sample_stress_guard(StressGuardSnapshot& out) const {
+        std::function<bool(StressGuardSnapshot&)> sampler;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sampler = stress_guard_sampler_;
+        }
+        if (!sampler) return false;
+        return sampler(out);
+    }
 
     bool sample_expert_pool(ExpertPoolStatusSnapshot& out) const {
         std::function<bool(ExpertPoolStatusSnapshot&)> sampler;
@@ -1008,6 +1020,11 @@ public:
         profile_set_ = true;
     }
 
+    void set_stress_guard_sampler(std::function<bool(StressGuardSnapshot&)> fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        stress_guard_sampler_ = std::move(fn);
+    }
+
     void update_cold_moe_metrics(const ColdMoeMetrics& cm) {
         std::lock_guard<std::mutex> lk(mu_);
         cold_moe_ = cm;
@@ -1206,6 +1223,23 @@ public:
         root["kv_cache"]["blocks_used"] = json::Value{json::Value::Number, false, (double)s.kv_blocks_used};
         root["kv_cache"]["blocks_total"] = json::Value{json::Value::Number, false, (double)s.kv_blocks_total};
         root["kv_cache"]["utilization_pct"] = json::Value{json::Value::Number, false, kv_util_pct};
+
+        {
+            StressGuardSnapshot sg{};
+            sample_stress_guard(sg);
+            json::Value& jsg = root["stress_guard"];
+            jsg["enabled"] = json::Value{json::Value::Bool, sg.enabled, 0};
+            jsg["throttled"] = json::Value{json::Value::Bool, sg.throttled, 0};
+            jsg["thermal_active"] = json::Value{json::Value::Bool, sg.thermal_active, 0};
+            jsg["mem_active"] = json::Value{json::Value::Bool, sg.mem_active, 0};
+            jsg["temp_c"] = json::Value{json::Value::Number, false, std::isfinite(sg.temp_c) ? sg.temp_c : -1.0};
+            jsg["free_mem_gb"] = json::Value{json::Value::Number, false, std::isfinite(sg.free_mem_gb) ? sg.free_mem_gb : -1.0};
+            jsg["max_temp_c"] = json::Value{json::Value::Number, false, sg.max_temp_c};
+            jsg["min_free_mem_gb"] = json::Value{json::Value::Number, false, sg.min_free_mem_gb};
+            jsg["thermal_cooldown_ms"] = json::Value{json::Value::Number, false, static_cast<double>(sg.thermal_cooldown_ms)};
+            jsg["thermal_events"] = json::Value{json::Value::Number, false, static_cast<double>(sg.thermal_events)};
+            jsg["mem_events"] = json::Value{json::Value::Number, false, static_cast<double>(sg.mem_events)};
+        }
 
         {
             const ColdMoeMetrics& cm = s.cold_moe;
@@ -1633,6 +1667,17 @@ public:
         counter("warpgrid_warplink_hedge_wins_total", "Total WarpLink multi-path hedge race wins.", wl_hedge_wins);
         counter("warpgrid_warplink_udp_fec_recovered_total", "Total WarpLink UDP XOR-FEC packet recoveries.", wl_udp_fec_recovered);
         gauge("warpgrid_warplink_spec_rtt_amortization", "WarpLink speculative batching RTT amortization factor.", wl_spec_rtt_amort);
+        {
+            StressGuardSnapshot sg{};
+            sample_stress_guard(sg);
+            gauge("warpgrid_stress_throttled", "1 when thermal or memory stress guard throttling is active.", sg.throttled ? 1.0 : 0.0);
+            gauge("warpgrid_stress_thermal_active", "1 when thermal stress guard throttling is active.", sg.thermal_active ? 1.0 : 0.0);
+            gauge("warpgrid_stress_mem_active", "1 when unified-memory stress guard throttling is active.", sg.mem_active ? 1.0 : 0.0);
+            gauge("warpgrid_stress_temp_celsius", "Last GPU temperature observed by stress guard in Celsius (-1 if unavailable).", sg.temp_c);
+            gauge("warpgrid_stress_free_mem_gb", "Last available memory observed by stress guard in GiB (-1 if unavailable).", sg.free_mem_gb);
+            counter("warpgrid_stress_thermal_events_total", "Total thermal stress guard throttle activation transitions.", sg.thermal_events);
+            counter("warpgrid_stress_mem_events_total", "Total memory stress guard throttle activation transitions.", sg.mem_events);
+        }
         if (s.profile_set) {
             o << "# HELP warpgrid_runtime_info Static runtime profile (labels only).\n"
               << "# TYPE warpgrid_runtime_info gauge\n"

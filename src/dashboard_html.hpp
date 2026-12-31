@@ -157,6 +157,7 @@ tbody tr:hover{background:#f8fbfa}
         <span class="pill ver" id="version-pill" style="display:none"></span>
         <span class="pill model" id="model-pill" style="display:none"></span>
         <span class="pill" id="vision-pill" style="display:none">VISION</span>
+        <span class="pill err" id="stress-pill" style="display:none">THROTTLED</span>
         <span class="pill" id="cluster-pill"><span class="dot"></span><span id="cluster-pill-text">Connecting…</span></span>
       </div>
       <div class="controls">
@@ -1545,6 +1546,33 @@ tbody tr:hover{background:#f8fbfa}
     const visPill = document.getElementById("vision-pill");
     const hasVision = okSnaps.some(x => Boolean(x.snap.data.vision_enabled));
     visPill.style.display = hasVision ? "" : "none";
+    const stressPill = document.getElementById("stress-pill");
+    if (stressPill) {
+      let anyThermal = false, anyMem = false, maxTemp = -1, minFreeGb = -1, thEvents = 0, memEvents = 0;
+      for (const { snap } of okSnaps) {
+        const sg = snap.data.stress_guard || {};
+        if (sg.thermal_active) anyThermal = true;
+        if (sg.mem_active) anyMem = true;
+        if (typeof sg.temp_c === "number" && sg.temp_c >= 0 && sg.temp_c > maxTemp) maxTemp = sg.temp_c;
+        if (typeof sg.free_mem_gb === "number" && sg.free_mem_gb >= 0 && (minFreeGb < 0 || sg.free_mem_gb < minFreeGb)) minFreeGb = sg.free_mem_gb;
+        thEvents += num(sg.thermal_events);
+        memEvents += num(sg.mem_events);
+      }
+      if (anyThermal || anyMem) {
+        const reasons = [];
+        if (anyThermal) reasons.push("thermal");
+        if (anyMem) reasons.push("mem");
+        stressPill.textContent = "THROTTLED (" + reasons.join(" + ") + ")";
+        const parts = [];
+        if (maxTemp >= 0) parts.push("Temp: " + fmtNum(maxTemp, 1) + " C");
+        if (minFreeGb >= 0) parts.push("Free mem: " + fmtNum(minFreeGb, 2) + " GiB");
+        parts.push("Events: thermal=" + thEvents + " mem=" + memEvents);
+        stressPill.title = parts.join(" · ");
+        stressPill.style.display = "";
+      } else {
+        stressPill.style.display = "none";
+      }
+    }
     const verPill = document.getElementById("version-pill");
     const verText = versions.join(" · ");
     if (verText) {
