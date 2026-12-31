@@ -1,4 +1,5 @@
 #include "config_file.hpp"
+#include "gqa_kv_quant.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/glm_loop/config.hpp"
 #include "models/hy4_flash/config.hpp"
@@ -2387,13 +2388,14 @@ int main(int argc, char** argv) {
         else if (a == "--tc-dtype" && i + 1 < argc) tc_dtype_str = argv[++i];
         else if (a == "--kv-dtype") {
             if (i + 1 >= argc) {
-                fprintf(stderr, "Error: --kv-dtype requires a value (bf16 or fp8)\n");
+                fprintf(stderr, "Error: --kv-dtype requires a value (bf16, fp8, or int4_bms)\n");
                 return 1;
             }
             kv_dtype_str = argv[++i];
             kv_dtype_explicit = true;
-            if (kv_dtype_str != "bf16" && kv_dtype_str != "fp8") {
-                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16 or fp8)\n", kv_dtype_str.c_str());
+            ink::GqaKvDtype parsed_kv_dt = ink::GqaKvDtype::BF16;
+            if (!ink::gqa_kv_dtype_from_string(kv_dtype_str, parsed_kv_dt)) {
+                fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16, fp8, or int4_bms)\n", kv_dtype_str.c_str());
                 return 1;
             }
         }
@@ -2495,7 +2497,7 @@ int main(int argc, char** argv) {
                     "  --head-screen-offload  Qwen4 CUDA certified LM-head screen with exact BF16 offloaded to Host RAM\n"
                     "  --head-screen-bits <B> Certified LM-head screen bitwidth: 6 (Q6_G64) or 8 (Q8); default auto (6 under --low-mem offload)\n"
                     "  --tc-dtype <D>         Qwen4 CUDA dense NVFP4 TC dtype: bf16 (default), fp16, tf32, or off (exact SIMT)\n"
-                    "  --kv-dtype <D>         KV cache dtype (Qwen4 CUDA, Dory2 Metal/CUDA): bf16 (default) or fp8 (dynamic per-head-token FP8 E4M3, -49.2%% KV VRAM)\n"
+                    "  --kv-dtype <D>         KV cache dtype: bf16 (default), fp8 (dynamic E4M3, ~2x smaller), or int4_bms (SealKV INT4+BMS, ~3.6x smaller; Muse-Glimmer Metal/CUDA/ROCm)\n"
                     "  --moe-tc-dtype <D>     Qwen4 CUDA 3-tier Q3 MoE L2-hot TC dtype: fp16 (default), bf16, or off (exact SIMT)\n"
                     "  --moe-tc-thresh <N>    Qwen4 CUDA 3-tier Q3 MoE min tokens/expert for TC path (default: 8)\n"
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
@@ -4358,6 +4360,12 @@ int main(int argc, char** argv) {
             mgmodel.tp_rank = tp_rank;
             mgmodel.tp_master = tp_master;
             mgmodel.disable_vision = disable_vision;
+            {
+                ink::GqaKvDtype mg_kv_dt = ink::GqaKvDtype::BF16;
+                if (ink::gqa_kv_dtype_from_string(kv_dtype_str, mg_kv_dt)) {
+                    mgmodel.kv_dtype = mg_kv_dt;
+                }
+            }
 #if !defined(WARPGRID_ROCM)
             mgmodel.kv_int2 = kv_int2;
 #else
@@ -4365,6 +4373,11 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[warpgrid] Note: --kv-int2 for MuseGlimmer is not enabled on this backend; using BF16 KV\n");
             }
 #endif
+            if (mgmodel.kv_dtype != ink::GqaKvDtype::BF16 && mgmodel.kv_int2) {
+                fprintf(stderr, "[warpgrid] Note: --kv-dtype %s overrides --kv-int2 for MuseGlimmer\n",
+                        ink::gqa_kv_dtype_name(mgmodel.kv_dtype));
+                mgmodel.kv_int2 = false;
+            }
             mgmodel.kvqsa_cfg.dir = kvqsa_dir;
             mgmodel.kvqsa_cfg.top_k = kvqsa_topk;
             mgmodel.kvqsa_cfg.pin_recent = kvqsa_pin_recent;

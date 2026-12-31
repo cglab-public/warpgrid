@@ -5668,4 +5668,63 @@ void launch_mg_attn_gated_sparse(
         T, start_pos, Hq, Hkv, HD, compress_ratio, n_sel, n_pin);
 }
 
+namespace {
+
+__global__ void mg_qk_norm_inplace_rocm_kernel(
+    __hip_bfloat16* __restrict__ q,
+    __hip_bfloat16* __restrict__ k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale)
+{
+    __shared__ float smem[32];
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x;
+    if (t >= rows || h >= Hq + Hkv) return;
+    __hip_bfloat16* ptr = (h < Hq)
+        ? (q + ((int64_t)t * Hq + h) * HD)
+        : (k + ((int64_t)t * Hkv + (h - Hq)) * HD);
+    float scale = (h < Hq) ? qk_scale : 1.0f;
+    int elems = HD >> 5;
+    float v[8];
+    float ss = 0.0f;
+    for (int i = 0; i < elems; ++i) {
+        v[i] = __bfloat162float(ptr[lane + (i << 5)]);
+        ss += v[i] * v[i];
+    }
+    smem[lane] = ss;
+    __syncthreads();
+    for (int s = 16; s > 0; s >>= 1) {
+        if (lane < s) smem[lane] += smem[lane + s];
+        __syncthreads();
+    }
+    float inv = rsqrtf(smem[0] / (float)HD + eps) * scale;
+    for (int i = 0; i < elems; ++i) {
+        ptr[lane + (i << 5)] = __float2bfloat16(v[i] * inv);
+    }
+}
+
+}
+
+void launch_mg_qk_norm_inplace(
+    __hip_bfloat16* q,
+    __hip_bfloat16* k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale,
+    hipStream_t stream)
+{
+    if (rows <= 0 || Hq + Hkv <= 0) return;
+    hipLaunchKernelGGL(
+        mg_qk_norm_inplace_rocm_kernel, dim3(Hq + Hkv, rows), dim3(32), 0, stream,
+        q, k, rows, Hq, Hkv, HD, eps, qk_scale);
+}
+
 }

@@ -10328,6 +10328,7 @@ static void test_qwen4_verify_rollback_snapshots_parity() {
 #include "test_dory2_metal.inc"
 #include "test_muse_glimmer_kvqsa_metal.inc"
 #include "test_pinforge_kv_metal.inc"
+#include "test_gqa_kv_quant_metal.inc"
 #include "test_muse_glimmer_c_gt_1_metal.inc"
 #include "test_hy4_flash_vision_metal.inc"
 
@@ -20562,6 +20563,7 @@ kernel void test_wg_tg_reduce(device const float* x [[buffer(0)]],
         dory2_metal_test::run_all();
         muse_glimmer_kvqsa_metal_test::run_all();
         pinforge_kv_metal_test::run_all();
+        gqa_kv_quant_metal_test::run_all();
         run_test("muse_glimmer_metal_gqa_splitk_attn_parity", []() {
             auto p_attn_d = g_ctx.pso("mg_attn_gated_decode");
             auto p_attn_b = g_ctx.pso("mg_attn_gated_batch");

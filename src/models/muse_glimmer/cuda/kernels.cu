@@ -17791,4 +17791,107 @@ void launch_mg_qk_norm_rope_kv_write_qkvg(
         rope_theta, eps, qk_scale_factor, d_inv_freq, d_real_T, q_out_row_stride);
 }
 
+namespace {
+
+__global__ void mg_qk_norm_inplace_kernel(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale)
+{
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int lane = threadIdx.x;
+    if (t >= rows || h >= Hq + Hkv) return;
+    __nv_bfloat16* ptr = (h < Hq)
+        ? (q + ((int64_t)t * Hq + h) * HD)
+        : (k + ((int64_t)t * Hkv + (h - Hq)) * HD);
+    float scale = (h < Hq) ? qk_scale : 1.0f;
+    int elems = HD >> 5;
+    float v[8];
+    float ss = 0.0f;
+    for (int i = 0; i < elems; ++i) {
+        v[i] = __bfloat162float(ptr[lane + (i << 5)]);
+        ss += v[i] * v[i];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    float inv = rsqrtf(ss / (float)HD + eps) * scale;
+    for (int i = 0; i < elems; ++i) {
+        ptr[lane + (i << 5)] = __float2bfloat16(v[i] * inv);
+    }
+}
+
+template <typename SlotT>
+__global__ void mg_gather_gqa_slots_kernel(
+    const int32_t* __restrict__ d_slots,
+    const SlotT* __restrict__ d_slot_table,
+    SlotT* __restrict__ d_batch_table,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers)
+{
+    int l = layer_begin + blockIdx.x;
+    int b = threadIdx.x;
+    if (l > layer_end || b >= B) return;
+    int s = d_slots[b];
+    d_batch_table[(size_t)l * (size_t)B + (size_t)b] =
+        d_slot_table[(size_t)s * (size_t)num_layers + (size_t)l];
+}
+
+}
+
+void launch_mg_qk_norm_inplace(
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale,
+    cudaStream_t stream)
+{
+    if (rows <= 0 || Hq + Hkv <= 0) return;
+    mg_qk_norm_inplace_kernel<<<dim3(Hq + Hkv, rows), 32, 0, stream>>>(
+        q, k, rows, Hq, Hkv, HD, eps, qk_scale);
+}
+
+void launch_mg_gather_gqa_fp8_slots(
+    const int32_t* d_slots,
+    const GqaFp8KvSlot* d_slot_table,
+    GqaFp8KvSlot* d_batch_table,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream)
+{
+    int n_layers = layer_end - layer_begin + 1;
+    if (B <= 0 || n_layers <= 0) return;
+    mg_gather_gqa_slots_kernel<GqaFp8KvSlot><<<n_layers, B, 0, stream>>>(
+        d_slots, d_slot_table, d_batch_table, B, layer_begin, layer_end, num_layers);
+}
+
+void launch_mg_gather_gqa_sealkv_slots(
+    const int32_t* d_slots,
+    const GqaSealKvSlot* d_slot_table,
+    GqaSealKvSlot* d_batch_table,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream)
+{
+    int n_layers = layer_end - layer_begin + 1;
+    if (B <= 0 || n_layers <= 0) return;
+    mg_gather_gqa_slots_kernel<GqaSealKvSlot><<<n_layers, B, 0, stream>>>(
+        d_slots, d_slot_table, d_batch_table, B, layer_begin, layer_end, num_layers);
+}
+
 }

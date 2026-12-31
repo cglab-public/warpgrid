@@ -2,6 +2,8 @@
 #include "ds_tp_comm.hpp"
 #include "edit_copy_drafter.hpp"
 #include "elastic_decode.hpp"
+#include "gqa_kv_quant.hpp"
+#include "rocm/gqa_kv_quant.hpp"
 #include "model_backend.hpp"
 #include "models/inkling/rocm/kernels.hpp"
 #include "models/muse_glimmer/config.hpp"
@@ -71,6 +73,8 @@ struct MuseGlimmerSlotCacheRocm {
     std::vector<uint16_t*> k_scales_i2;
     std::vector<uint16_t*> v_scales_i2;
     std::vector<uint16_t*> mu_k_i2;
+    std::vector<GqaFp8KvSlotRocm> fp8_slots;
+    std::vector<GqaSealKvSlotRocm> sealkv_slots;
     std::vector<__hip_bfloat16*> kvqsa_k_tails;
     std::vector<__hip_bfloat16*> kvqsa_blk_caches;
     std::vector<__hip_bfloat16*> kvqsa_tail_snaps;
@@ -158,6 +162,7 @@ public:
     bool spec_ngram = false;
     bool disable_vision = false;
     bool kv_int2 = false;
+    GqaKvDtype kv_dtype = GqaKvDtype::BF16;
     KvqsaConfig kvqsa_cfg;
     bool kvqsa_loaded_ = false;
     int kvqsa_max_blocks_ = 0;
@@ -210,6 +215,11 @@ public:
     float* d_splitk_scratch = nullptr;
     size_t splitk_scratch_floats = 0;
     MuseGlimmerAttnSplitkScratch attn_splitk{};
+    GqaKvAttnScratchRocm gqa_attn_scratch{};
+    GqaFp8KvSlotRocm* d_batch_fp8_slots = nullptr;
+    GqaSealKvSlotRocm* d_batch_sealkv_slots = nullptr;
+    std::vector<GqaFp8KvSlotRocm> h_batch_fp8_slots;
+    std::vector<GqaSealKvSlotRocm> h_batch_sealkv_slots;
     float* d_logits_f32 = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;

@@ -1,4 +1,5 @@
 #pragma once
+#include "cuda/gqa_kv_quant.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -868,6 +869,37 @@ void launch_mg_split_qkvg_scale_bf16(
     __nv_bfloat16* yv, float scale_v, int Nv,
     __nv_bfloat16* yg, float scale_g, int Ng,
     int T,
+    cudaStream_t stream);
+
+void launch_mg_qk_norm_inplace(
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale,
+    cudaStream_t stream);
+
+void launch_mg_gather_gqa_fp8_slots(
+    const int32_t* d_slots,
+    const GqaFp8KvSlot* d_slot_table,
+    GqaFp8KvSlot* d_batch_table,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
+    cudaStream_t stream);
+
+void launch_mg_gather_gqa_sealkv_slots(
+    const int32_t* d_slots,
+    const GqaSealKvSlot* d_slot_table,
+    GqaSealKvSlot* d_batch_table,
+    int B,
+    int layer_begin,
+    int layer_end,
+    int num_layers,
     cudaStream_t stream);
 
 }

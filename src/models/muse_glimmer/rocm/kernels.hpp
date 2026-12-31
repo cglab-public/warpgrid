@@ -352,4 +352,15 @@ void launch_mg_attn_gated_sparse(
     int n_pin,
     hipStream_t stream);
 
+void launch_mg_qk_norm_inplace(
+    __hip_bfloat16* q,
+    __hip_bfloat16* k,
+    int rows,
+    int Hq,
+    int Hkv,
+    int HD,
+    float eps,
+    float qk_scale,
+    hipStream_t stream);
+
 }

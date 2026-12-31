@@ -2128,6 +2128,26 @@ kernel void mg_qk_norm_rope_kv_write(
     }
 }
 
+kernel void mg_qk_norm_inplace(
+    device bfloat* q                 [[buffer(0)]],
+    device bfloat* k                 [[buffer(1)]],
+    constant MgQkRopeParams& p       [[buffer(2)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.T) return;
+    if (h < p.Hq) {
+        device bfloat* qr = q + (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+        mg_head_qk_norm_rope_reg128(qr, qr, 0u, 0.0f, p.eps, p.qk_scale, lane);
+    } else if (h < p.Hq + p.Hkv) {
+        uint kh = h - p.Hq;
+        device bfloat* kr = k + (ulong(t) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+        mg_head_qk_norm_rope_reg128(kr, kr, 0u, 0.0f, p.eps, 1.0f, lane);
+    }
+}
+
 kernel void mg_qk_norm_rope_kv_write_batch(
     device bfloat* q                 [[buffer(0)]],
     device const bfloat* k_in        [[buffer(1)]],

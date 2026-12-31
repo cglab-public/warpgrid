@@ -1,5 +1,6 @@
 #pragma once
 #include "elastic_decode.hpp"
+#include "gqa_kv_quant.hpp"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/kvqsa.hpp"
@@ -30,6 +31,7 @@ public:
     bool spec_ngram = false;
     bool disable_vision = false;
     bool kv_int2 = false;
+    GqaKvDtype kv_dtype = GqaKvDtype::BF16;
     KvqsaConfig kvqsa_cfg;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;

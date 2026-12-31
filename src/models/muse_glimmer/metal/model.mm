@@ -321,6 +321,22 @@ struct MetalLayerWeights {
     id<MTLBuffer> v_scale_i2 = nil;
     id<MTLBuffer> mu_k = nil;
 
+    GqaKvDtype gqa_kv_dtype = GqaKvDtype::BF16;
+    uint64_t gqa_slot_tok_stride = 0;
+    uint64_t gqa_slot_sb_stride = 0;
+    id<MTLBuffer> k_cache_fp8 = nil;
+    id<MTLBuffer> v_cache_fp8 = nil;
+    id<MTLBuffer> k_scale_fp8 = nil;
+    id<MTLBuffer> v_scale_fp8 = nil;
+    id<MTLBuffer> k_cache_i4 = nil;
+    id<MTLBuffer> v_cache_i4 = nil;
+    id<MTLBuffer> k_scale_i4 = nil;
+    id<MTLBuffer> v_scale_i4 = nil;
+    id<MTLBuffer> k_mu_i4 = nil;
+    id<MTLBuffer> v_mu_i4 = nil;
+    id<MTLBuffer> k_mu_scale_i4 = nil;
+    id<MTLBuffer> v_mu_scale_i4 = nil;
+
     bool has_kvqsa = false;
     id<MTLBuffer> kvqsa_q_proj = nil;
     id<MTLBuffer> kvqsa_k_proj = nil;
@@ -411,6 +427,29 @@ struct MuseGlimmerModel::Impl {
     size_t d_pf_q_bias_cap = 0;
     size_t d_pf_part_ml_cap = 0;
     size_t d_pf_part_o_cap = 0;
+
+    GqaKvDtype kv_dtype = GqaKvDtype::BF16;
+    id<MTLComputePipelineState> p_qk_norm_inplace = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_w = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_wb = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_sk = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_gqa4_sk = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_red = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_bsk = nil;
+    id<MTLComputePipelineState> p_gqa_fp8_bred = nil;
+    id<MTLComputePipelineState> p_gqa_skv_seal = nil;
+    id<MTLComputePipelineState> p_gqa_skv_wt = nil;
+    id<MTLComputePipelineState> p_gqa_skv_wb = nil;
+    id<MTLComputePipelineState> p_gqa_skv_sk = nil;
+    id<MTLComputePipelineState> p_gqa_skv_gqa4_sk = nil;
+    id<MTLComputePipelineState> p_gqa_skv_red = nil;
+    id<MTLComputePipelineState> p_gqa_skv_bsk = nil;
+    id<MTLComputePipelineState> p_gqa_skv_bred = nil;
+    id<MTLBuffer> d_gqa_part_m = nil;
+    id<MTLBuffer> d_gqa_part_l = nil;
+    id<MTLBuffer> d_gqa_part_o = nil;
+    size_t d_gqa_part_ml_cap = 0;
+    size_t d_gqa_part_o_cap = 0;
 
     id<MTLComputePipelineState> p_bf16_gemv = nil;
     id<MTLComputePipelineState> p_bf16_gemm32 = nil;
@@ -1322,6 +1361,269 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    void ensure_gqa_scratch(uint32_t rows, uint32_t Hq, uint32_t HD, uint32_t n_splits) {
+        const size_t ml_bytes = (size_t)rows * (size_t)Hq * (size_t)n_splits * sizeof(float);
+        const size_t o_bytes = ml_bytes * (size_t)HD;
+        if (ml_bytes > d_gqa_part_ml_cap || d_gqa_part_m == nil || d_gqa_part_l == nil) {
+            d_gqa_part_m = alloc_private(ml_bytes);
+            d_gqa_part_l = alloc_private(ml_bytes);
+            d_gqa_part_ml_cap = ml_bytes;
+        }
+        if (o_bytes > d_gqa_part_o_cap || d_gqa_part_o == nil) {
+            d_gqa_part_o = alloc_private(o_bytes);
+            d_gqa_part_o_cap = o_bytes;
+        }
+    }
+
+    void encode_gqa_quant_single_slot(
+        id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+        const MetalLayerWeights& lw, uint32_t T, uint32_t start_pos,
+        uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t k_len = start_pos + T;
+        const uint32_t n_splits = (T >= 16u)
+            ? 1u
+            : std::min<uint32_t>(kAttnMaxSplits, std::max<uint32_t>(1u, (k_len + 511u) / 512u));
+        ensure_gqa_scratch(T, Hq, HD, n_splits);
+
+        MgQkRopeParams qkp{
+            T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
+            0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor
+        };
+        [enc setComputePipelineState:p_qk_norm_inplace];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_k offset:0 atIndex:1];
+        [enc setBytes:&qkp length:sizeof(qkp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        if (lw.gqa_kv_dtype == GqaKvDtype::FP8) {
+            GqaKvWriteParams wp{T, start_pos, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, 0u};
+            [enc setComputePipelineState:p_gqa_fp8_w];
+            [enc setBuffer:d_k offset:0 atIndex:0];
+            [enc setBuffer:d_v offset:0 atIndex:1];
+            [enc setBuffer:lw.k_cache_fp8 offset:0 atIndex:2];
+            [enc setBuffer:lw.v_cache_fp8 offset:0 atIndex:3];
+            [enc setBuffer:lw.k_scale_fp8 offset:0 atIndex:4];
+            [enc setBuffer:lw.v_scale_fp8 offset:0 atIndex:5];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            GqaKvAttnParams ap{T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, n_splits, 1u, 0u};
+            const bool use_gqa4 = (HD == 128u && Hkv > 0u && (Hq % Hkv) == 0u && ((Hq / Hkv) % 4u) == 0u && p_gqa_fp8_gqa4_sk != nil);
+            [enc setComputePipelineState:use_gqa4 ? p_gqa_fp8_gqa4_sk : p_gqa_fp8_sk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache_fp8 offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache_fp8 offset:0 atIndex:2];
+            [enc setBuffer:lw.k_scale_fp8 offset:0 atIndex:3];
+            [enc setBuffer:lw.v_scale_fp8 offset:0 atIndex:4];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:5];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:6];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:7];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(use_gqa4 ? ((Hq + 3u) / 4u) : Hq, T, n_splits)
+                threadsPerThreadgroup:MTLSizeMake(use_gqa4 ? 128 : 32, 1, 1)];
+
+            [enc setComputePipelineState:p_gqa_fp8_red];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:1];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:2];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            const uint32_t first_sb_pos = (start_pos + 15u) & ~15u;
+            const uint32_t end_pos = start_pos + T;
+            const uint32_t sealed_sbs = (end_pos > first_sb_pos) ? ((end_pos - first_sb_pos) >> 4) : 0u;
+            const uint32_t lead_T = (sealed_sbs > 0u) ? (first_sb_pos - start_pos) : T;
+            const uint32_t tail_start = (sealed_sbs > 0u) ? (first_sb_pos + sealed_sbs * 16u) : end_pos;
+            const uint32_t tail_T = end_pos - tail_start;
+            const size_t row_bytes = (size_t)Hkv * (size_t)HD * 2u;
+
+            if (lead_T > 0u) {
+                GqaKvWriteParams wp{lead_T, start_pos, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, lw.gqa_slot_sb_stride};
+                [enc setComputePipelineState:p_gqa_skv_wt];
+                [enc setBuffer:d_k offset:0 atIndex:0];
+                [enc setBuffer:d_v offset:0 atIndex:1];
+                [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:2];
+                [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:3];
+                [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:4];
+                [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:5];
+                [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:6];
+                [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:7];
+                [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:8];
+                [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:9];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(Hkv, lead_T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            if (sealed_sbs > 0u) {
+                const size_t sb_off = (size_t)lead_T * row_bytes;
+                GqaKvWriteParams wp{sealed_sbs, first_sb_pos, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, lw.gqa_slot_sb_stride};
+                [enc setComputePipelineState:p_gqa_skv_seal];
+                [enc setBuffer:d_k offset:sb_off atIndex:0];
+                [enc setBuffer:d_v offset:sb_off atIndex:1];
+                [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:2];
+                [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:3];
+                [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:4];
+                [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:5];
+                [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:6];
+                [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:7];
+                [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:8];
+                [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:9];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(Hkv, sealed_sbs, 1) threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+            }
+            if (tail_T > 0u) {
+                const size_t tail_off = (size_t)(tail_start - start_pos) * row_bytes;
+                GqaKvWriteParams wp{tail_T, tail_start, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, lw.gqa_slot_sb_stride};
+                [enc setComputePipelineState:p_gqa_skv_wt];
+                [enc setBuffer:d_k offset:tail_off atIndex:0];
+                [enc setBuffer:d_v offset:tail_off atIndex:1];
+                [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:2];
+                [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:3];
+                [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:4];
+                [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:5];
+                [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:6];
+                [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:7];
+                [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:8];
+                [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:9];
+                [enc setBytes:&wp length:sizeof(wp) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(Hkv, tail_T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+
+            GqaKvAttnParams ap{T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.gqa_slot_tok_stride, n_splits, 1u, lw.gqa_slot_sb_stride};
+            const bool use_gqa4 = (HD == 128u && Hkv > 0u && (Hq % Hkv) == 0u && ((Hq / Hkv) % 4u) == 0u && p_gqa_skv_gqa4_sk != nil);
+            [enc setComputePipelineState:use_gqa4 ? p_gqa_skv_gqa4_sk : p_gqa_skv_sk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:2];
+            [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:3];
+            [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:4];
+            [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:5];
+            [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:6];
+            [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:7];
+            [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:8];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:9];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:10];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:11];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(use_gqa4 ? ((Hq + 3u) / 4u) : Hq, T, n_splits)
+                threadsPerThreadgroup:MTLSizeMake(use_gqa4 ? 128 : 32, 1, 1)];
+
+            [enc setComputePipelineState:p_gqa_skv_red];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:1];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:2];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    }
+
+    void encode_gqa_quant_batch_decode(
+        id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+        const MetalLayerWeights& lw, uint32_t B, uint32_t max_pos_hint,
+        uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t k_len = max_pos_hint + 1u;
+        const uint32_t n_splits = std::min<uint32_t>(
+            kAttnMaxSplits, std::max<uint32_t>(1u, (k_len + 511u) / 512u));
+        ensure_gqa_scratch(B, Hq, HD, n_splits);
+
+        MgQkRopeParams qkp{
+            B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
+            0.0f, cfg.rms_norm_eps, cfg.qk_scale_factor
+        };
+        [enc setComputePipelineState:p_qk_norm_inplace];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_k offset:0 atIndex:1];
+        [enc setBytes:&qkp length:sizeof(qkp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        if (lw.gqa_kv_dtype == GqaKvDtype::FP8) {
+            GqaKvWriteParams wp{B, 0u, Hkv, HD, lw.kv_cap, 0u, lw.gqa_slot_tok_stride, 0u};
+            [enc setComputePipelineState:p_gqa_fp8_wb];
+            [enc setBuffer:d_k offset:0 atIndex:0];
+            [enc setBuffer:d_v offset:0 atIndex:1];
+            [enc setBuffer:lw.k_cache_fp8 offset:0 atIndex:2];
+            [enc setBuffer:lw.v_cache_fp8 offset:0 atIndex:3];
+            [enc setBuffer:lw.k_scale_fp8 offset:0 atIndex:4];
+            [enc setBuffer:lw.v_scale_fp8 offset:0 atIndex:5];
+            [enc setBuffer:d_slots offset:0 atIndex:6];
+            [enc setBuffer:d_positions offset:0 atIndex:7];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            GqaKvAttnParams ap{B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.gqa_slot_tok_stride, n_splits, 1u, 0u};
+            [enc setComputePipelineState:p_gqa_fp8_bsk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache_fp8 offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache_fp8 offset:0 atIndex:2];
+            [enc setBuffer:lw.k_scale_fp8 offset:0 atIndex:3];
+            [enc setBuffer:lw.v_scale_fp8 offset:0 atIndex:4];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:5];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:6];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:7];
+            [enc setBuffer:d_slots offset:0 atIndex:8];
+            [enc setBuffer:d_positions offset:0 atIndex:9];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, n_splits) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc setComputePipelineState:p_gqa_fp8_bred];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:1];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:2];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            GqaKvWriteParams wp{B, 0u, Hkv, HD, lw.kv_cap, 0u, lw.gqa_slot_tok_stride, lw.gqa_slot_sb_stride};
+            [enc setComputePipelineState:p_gqa_skv_wb];
+            [enc setBuffer:d_k offset:0 atIndex:0];
+            [enc setBuffer:d_v offset:0 atIndex:1];
+            [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:2];
+            [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:3];
+            [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:4];
+            [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:5];
+            [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:6];
+            [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:7];
+            [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:8];
+            [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:9];
+            [enc setBuffer:d_slots offset:0 atIndex:10];
+            [enc setBuffer:d_positions offset:0 atIndex:11];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            GqaKvAttnParams ap{B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.gqa_slot_tok_stride, n_splits, 1u, lw.gqa_slot_sb_stride};
+            [enc setComputePipelineState:p_gqa_skv_bsk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache_i4 offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache_i4 offset:0 atIndex:2];
+            [enc setBuffer:lw.k_scale_i4 offset:0 atIndex:3];
+            [enc setBuffer:lw.v_scale_i4 offset:0 atIndex:4];
+            [enc setBuffer:lw.k_mu_i4 offset:0 atIndex:5];
+            [enc setBuffer:lw.v_mu_i4 offset:0 atIndex:6];
+            [enc setBuffer:lw.k_mu_scale_i4 offset:0 atIndex:7];
+            [enc setBuffer:lw.v_mu_scale_i4 offset:0 atIndex:8];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:9];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:10];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:11];
+            [enc setBuffer:d_slots offset:0 atIndex:12];
+            [enc setBuffer:d_positions offset:0 atIndex:13];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:14];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, n_splits) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc setComputePipelineState:p_gqa_skv_bred];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_gqa_part_m offset:0 atIndex:1];
+            [enc setBuffer:d_gqa_part_l offset:0 atIndex:2];
+            [enc setBuffer:d_gqa_part_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+    }
+
     void encode_pinforge_single_slot(
         id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
         const MetalLayerWeights& lw, uint32_t T, uint32_t start_pos,
@@ -1711,6 +2013,8 @@ struct MuseGlimmerModel::Impl {
 
                     if (lw.uses_pinforge) {
                         encode_pinforge_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
+                    } else if (lw.gqa_kv_dtype != GqaKvDtype::BF16) {
+                        encode_gqa_quant_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
                     } else {
                         MgQkRopeParams qkp{
                             T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
@@ -1884,6 +2188,8 @@ struct MuseGlimmerModel::Impl {
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 if (lw.uses_pinforge) {
                     encode_pinforge_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
+                } else if (lw.gqa_kv_dtype != GqaKvDtype::BF16) {
+                    encode_gqa_quant_single_slot(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
                 } else {
                     MgQkRopeParams qkp{
                         T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
@@ -2005,7 +2311,7 @@ struct MuseGlimmerModel::Impl {
                                             : std::min(layer_end, cfg.num_hidden_layers - 1);
 
         uint32_t max_pos_hint = 0u;
-        if (kv_int2 && d_positions != nil) {
+        if ((kv_int2 || kv_dtype != GqaKvDtype::BF16) && d_positions != nil) {
             const auto* pos_ptr = static_cast<const int32_t*>(d_positions.contents);
             for (uint32_t b = 0u; b < B; ++b) {
                 if (pos_ptr[b] > 0 && (uint32_t)pos_ptr[b] > max_pos_hint) {
@@ -2059,6 +2365,8 @@ struct MuseGlimmerModel::Impl {
                 run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
                     if (lw.uses_pinforge) {
                         encode_pinforge_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
+                    } else if (lw.gqa_kv_dtype != GqaKvDtype::BF16) {
+                        encode_gqa_quant_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
                     } else {
                         MgQkRopeParams qkp{
                             B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
@@ -2192,6 +2500,8 @@ struct MuseGlimmerModel::Impl {
 
                 if (lw.uses_pinforge) {
                     encode_pinforge_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
+                } else if (lw.gqa_kv_dtype != GqaKvDtype::BF16) {
+                    encode_gqa_quant_batch_decode(enc, cfg, lw, B, max_pos_hint, Hq, Hkv, HD);
                 } else {
                     MgQkRopeParams qkp{
                         B, 0u, Hq, Hkv, HD, lw.kv_cap, 0u, lw.slot_stride,
@@ -2460,6 +2770,38 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         fprintf(stderr, "[warpgrid] Note: --kv-int2 cannot be combined with --kvqsa; using BF16 KV\n");
         kv_int2 = false;
     }
+    if (kv_dtype != GqaKvDtype::BF16 && kvqsa_cfg.enabled()) {
+        fprintf(stderr, "[warpgrid] Note: --kv-dtype %s cannot be combined with --kvqsa; using BF16 KV\n",
+                gqa_kv_dtype_name(kv_dtype));
+        kv_dtype = GqaKvDtype::BF16;
+    }
+    if (kv_dtype != GqaKvDtype::BF16 && !gqa_kv_layer_eligible(kv_dtype, false, cfg.head_dim)) {
+        fprintf(stderr, "[warpgrid] Note: --kv-dtype %s unsupported for head_dim=%d; using BF16 KV\n",
+                gqa_kv_dtype_name(kv_dtype), cfg.head_dim);
+        kv_dtype = GqaKvDtype::BF16;
+    }
+    impl_->kv_dtype = kv_dtype;
+    if (impl_->kv_dtype != GqaKvDtype::BF16) {
+        impl_->p_qk_norm_inplace = impl_->make_pso("mg_qk_norm_inplace");
+        if (impl_->kv_dtype == GqaKvDtype::FP8) {
+            impl_->p_gqa_fp8_w = impl_->make_pso("gqa_kv_fp8_write");
+            impl_->p_gqa_fp8_wb = impl_->make_pso("gqa_kv_fp8_write_batch");
+            impl_->p_gqa_fp8_sk = impl_->make_pso("gqa_attn_fp8_splitk");
+            impl_->p_gqa_fp8_gqa4_sk = impl_->make_pso_optional("gqa_attn_fp8_gqa4_splitk");
+            impl_->p_gqa_fp8_red = impl_->make_pso("gqa_attn_fp8_splitk_reduce");
+            impl_->p_gqa_fp8_bsk = impl_->make_pso("gqa_attn_fp8_batch_splitk");
+            impl_->p_gqa_fp8_bred = impl_->make_pso("gqa_attn_fp8_batch_splitk_reduce");
+        } else {
+            impl_->p_gqa_skv_seal = impl_->make_pso("gqa_kv_sealkv_seal16");
+            impl_->p_gqa_skv_wt = impl_->make_pso("gqa_kv_sealkv_write_tok");
+            impl_->p_gqa_skv_wb = impl_->make_pso("gqa_kv_sealkv_write_batch");
+            impl_->p_gqa_skv_sk = impl_->make_pso("gqa_attn_sealkv_splitk");
+            impl_->p_gqa_skv_gqa4_sk = impl_->make_pso_optional("gqa_attn_sealkv_gqa4_splitk");
+            impl_->p_gqa_skv_red = impl_->make_pso("gqa_attn_sealkv_splitk_reduce");
+            impl_->p_gqa_skv_bsk = impl_->make_pso("gqa_attn_sealkv_batch_splitk");
+            impl_->p_gqa_skv_bred = impl_->make_pso("gqa_attn_sealkv_batch_splitk_reduce");
+        }
+    }
     impl_->kv_int2 = kv_int2;
     if (impl_->kv_int2) {
         impl_->p_pf_mu = impl_->make_pso("mg_pinforge_compute_mu_k");
@@ -2511,6 +2853,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             } else if (impl_->kv_int2 && cfg.is_nope(l) && cfg.head_dim == 128) {
                 total_kv_est += (uint64_t)max_slots * (uint64_t)max_seq_len *
                                 (uint64_t)cfg.num_key_value_heads * (uint64_t)kPinForgeBytesPerTokHeadKv;
+            } else if (impl_->kv_dtype != GqaKvDtype::BF16 && cfg.is_nope(l) &&
+                       gqa_kv_layer_eligible(impl_->kv_dtype, false, cfg.head_dim)) {
+                total_kv_est += (uint64_t)max_slots *
+                                (uint64_t)gqa_kv_bytes_per_slot(impl_->kv_dtype, max_seq_len, cfg.num_key_value_heads, cfg.head_dim);
             } else {
                 total_kv_est += 4ull * (uint64_t)max_slots * (uint64_t)max_seq_len * (uint64_t)KVdim;
             }
@@ -2899,10 +3245,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer Metal 4.0 loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
-            "vision=%s, weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs\n",
+            "vision=%s, weights=%.2f GiB, KV=%.2f GiB [%s] (%d slots, max_seq=%d), load=%.2fs\n",
             impl_->gpu_name.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
             D, I, impl_->vis_loaded ? "on" : "off", (double)impl_->weight_bytes_total / (1024.0 * 1024.0 * 1024.0),
             (double)impl_->kv_bytes_total / (1024.0 * 1024.0 * 1024.0),
+            impl_->kv_int2 ? "PinForge-INT2" : gqa_kv_dtype_label(impl_->kv_dtype),
             max_slots, max_seq_len, impl_->model_load_s);
 }
 
@@ -2965,10 +3312,21 @@ size_t MuseGlimmerModel::kv_bytes_allocated() const {
 }
 
 void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
-    p.kv_format = impl_->kv_int2 ? "PinForge-INT2" : (impl_->kvqsa_loaded ? "BF16+KVQSA" : "BF16");
-    p.kv_compression_ratio = impl_->kv_int2 ? (512.0 / 68.0) : 1.0;
-    const double bytes_per_head_kv = impl_->kv_int2 ? (double)kPinForgeBytesPerTokHeadKv : ((double)cfg.head_dim * 2.0 * 2.0);
-    p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads * bytes_per_head_kv;
+    if (impl_->kv_int2) {
+        p.kv_format = "PinForge-INT2";
+        p.kv_compression_ratio = 512.0 / 68.0;
+        p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads * (double)kPinForgeBytesPerTokHeadKv;
+    } else if (impl_->kv_dtype != GqaKvDtype::BF16) {
+        p.kv_format = gqa_kv_dtype_label(impl_->kv_dtype);
+        p.kv_compression_ratio = gqa_kv_compression_ratio(impl_->kv_dtype, cfg.head_dim);
+        p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
+                               ((double)cfg.head_dim * 4.0 / p.kv_compression_ratio);
+    } else {
+        p.kv_format = impl_->kvqsa_loaded ? "BF16+KVQSA" : "BF16";
+        p.kv_compression_ratio = 1.0;
+        p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
+                               ((double)cfg.head_dim * 2.0 * 2.0);
+    }
     p.kv_total_mib = (double)impl_->kv_bytes_total / (1024.0 * 1024.0);
     p.weight_format = "NVFP4";
     p.model_load_s = impl_->model_load_s;
@@ -3002,6 +3360,33 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
                 [bl fillBuffer:lw.k_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
                 [bl fillBuffer:lw.v_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
                 [bl fillBuffer:lw.mu_k range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0];
+                continue;
+            }
+            if (lw.gqa_kv_dtype == GqaKvDtype::FP8) {
+                if (lw.k_cache_fp8 == nil) continue;
+                const size_t dbytes = (size_t)lw.gqa_slot_tok_stride * (size_t)cfg.head_dim;
+                const size_t sbytes = (size_t)lw.gqa_slot_tok_stride * sizeof(float);
+                [bl fillBuffer:lw.k_cache_fp8 range:NSMakeRange((size_t)slot_id * dbytes, dbytes) value:0];
+                [bl fillBuffer:lw.v_cache_fp8 range:NSMakeRange((size_t)slot_id * dbytes, dbytes) value:0];
+                [bl fillBuffer:lw.k_scale_fp8 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.v_scale_fp8 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                continue;
+            }
+            if (lw.gqa_kv_dtype == GqaKvDtype::INT4_BMS) {
+                if (lw.k_cache_i4 == nil) continue;
+                const size_t half_hd = (size_t)(cfg.head_dim / 2);
+                const size_t rbytes = (size_t)lw.gqa_slot_tok_stride * half_hd;
+                const size_t rsbytes = (size_t)lw.gqa_slot_tok_stride * sizeof(uint16_t);
+                const size_t mbytes = (size_t)lw.gqa_slot_sb_stride * half_hd;
+                const size_t msbytes = (size_t)lw.gqa_slot_sb_stride * sizeof(uint16_t);
+                [bl fillBuffer:lw.k_cache_i4 range:NSMakeRange((size_t)slot_id * rbytes, rbytes) value:0x88];
+                [bl fillBuffer:lw.v_cache_i4 range:NSMakeRange((size_t)slot_id * rbytes, rbytes) value:0x88];
+                [bl fillBuffer:lw.k_scale_i4 range:NSMakeRange((size_t)slot_id * rsbytes, rsbytes) value:0];
+                [bl fillBuffer:lw.v_scale_i4 range:NSMakeRange((size_t)slot_id * rsbytes, rsbytes) value:0];
+                [bl fillBuffer:lw.k_mu_i4 range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0x88];
+                [bl fillBuffer:lw.v_mu_i4 range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0x88];
+                [bl fillBuffer:lw.k_mu_scale_i4 range:NSMakeRange((size_t)slot_id * msbytes, msbytes) value:0];
+                [bl fillBuffer:lw.v_mu_scale_i4 range:NSMakeRange((size_t)slot_id * msbytes, msbytes) value:0];
                 continue;
             }
             if (lw.k_cache == nil || lw.v_cache == nil) continue;
@@ -3095,6 +3480,18 @@ bool MuseGlimmerModel::load_pp_layer_range(
             lw.v_scale_i2 = nil;
             lw.mu_k = nil;
         }
+        if (lw.gqa_kv_dtype != GqaKvDtype::BF16 && (lw.k_cache_fp8 != nil || lw.k_cache_i4 != nil)) {
+            const size_t qbytes = (size_t)max_slots *
+                gqa_kv_bytes_per_slot(lw.gqa_kv_dtype, (int)lw.kv_cap, cfg.num_key_value_heads, cfg.head_dim);
+            if (impl_->kv_bytes_total >= qbytes) impl_->kv_bytes_total -= qbytes;
+            else impl_->kv_bytes_total = 0;
+            lw.gqa_kv_dtype = GqaKvDtype::BF16;
+            lw.gqa_slot_tok_stride = 0;
+            lw.gqa_slot_sb_stride = 0;
+            lw.k_cache_fp8 = nil; lw.v_cache_fp8 = nil; lw.k_scale_fp8 = nil; lw.v_scale_fp8 = nil;
+            lw.k_cache_i4 = nil; lw.v_cache_i4 = nil; lw.k_scale_i4 = nil; lw.v_scale_i4 = nil;
+            lw.k_mu_i4 = nil; lw.v_mu_i4 = nil; lw.k_mu_scale_i4 = nil; lw.v_mu_scale_i4 = nil;
+        }
         if (lw.k_cache != nil || lw.v_cache != nil) {
             const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
             if (impl_->kv_bytes_total >= kv_bytes * 2u) {
@@ -3156,6 +3553,38 @@ bool MuseGlimmerModel::load_pp_layer_range(
             lw.v_scale_i2 = impl_->alloc_private(scale_bytes);
             lw.mu_k = impl_->alloc_private(mu_bytes);
             impl_->kv_bytes_total += 2u * packed_bytes + 2u * scale_bytes + mu_bytes;
+        } else if (impl_->kv_dtype != GqaKvDtype::BF16 && !lw.is_sliding && cfg.is_nope(l) &&
+                   gqa_kv_layer_eligible(impl_->kv_dtype, lw.is_sliding, cfg.head_dim)) {
+            lw.gqa_kv_dtype = impl_->kv_dtype;
+            lw.gqa_slot_tok_stride = (uint64_t)lw.kv_cap * (uint64_t)cfg.num_key_value_heads;
+            const size_t total_tok_heads = (size_t)max_slots * (size_t)lw.gqa_slot_tok_stride;
+            if (lw.gqa_kv_dtype == GqaKvDtype::FP8) {
+                const size_t dbytes = total_tok_heads * (size_t)cfg.head_dim;
+                const size_t sbytes = total_tok_heads * sizeof(float);
+                lw.k_cache_fp8 = impl_->alloc_private(dbytes);
+                lw.v_cache_fp8 = impl_->alloc_private(dbytes);
+                lw.k_scale_fp8 = impl_->alloc_private(sbytes);
+                lw.v_scale_fp8 = impl_->alloc_private(sbytes);
+                impl_->kv_bytes_total += 2u * dbytes + 2u * sbytes;
+            } else {
+                const size_t num_sb = gqa_kv_subblocks((int)lw.kv_cap);
+                lw.gqa_slot_sb_stride = (uint64_t)num_sb * (uint64_t)cfg.num_key_value_heads;
+                const size_t total_sb_heads = (size_t)max_slots * (size_t)lw.gqa_slot_sb_stride;
+                const size_t half_hd = (size_t)(cfg.head_dim / 2);
+                const size_t rbytes = total_tok_heads * half_hd;
+                const size_t rsbytes = total_tok_heads * sizeof(uint16_t);
+                const size_t mbytes = total_sb_heads * half_hd;
+                const size_t msbytes = total_sb_heads * sizeof(uint16_t);
+                lw.k_cache_i4 = impl_->alloc_private(rbytes);
+                lw.v_cache_i4 = impl_->alloc_private(rbytes);
+                lw.k_scale_i4 = impl_->alloc_private(rsbytes);
+                lw.v_scale_i4 = impl_->alloc_private(rsbytes);
+                lw.k_mu_i4 = impl_->alloc_private(mbytes);
+                lw.v_mu_i4 = impl_->alloc_private(mbytes);
+                lw.k_mu_scale_i4 = impl_->alloc_private(msbytes);
+                lw.v_mu_scale_i4 = impl_->alloc_private(msbytes);
+                impl_->kv_bytes_total += 2u * (rbytes + rsbytes + mbytes + msbytes);
+            }
         } else {
             const size_t kv_bytes = (size_t)max_slots * (size_t)lw.slot_stride * 2u;
             lw.k_cache = impl_->alloc_private(kv_bytes);
@@ -3185,6 +3614,33 @@ void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
                 [bl fillBuffer:lw.k_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
                 [bl fillBuffer:lw.v_scale_i2 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
                 [bl fillBuffer:lw.mu_k range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0];
+                continue;
+            }
+            if (lw.gqa_kv_dtype == GqaKvDtype::FP8) {
+                if (lw.k_cache_fp8 == nil) continue;
+                const size_t dbytes = (size_t)lw.gqa_slot_tok_stride * (size_t)cfg.head_dim;
+                const size_t sbytes = (size_t)lw.gqa_slot_tok_stride * sizeof(float);
+                [bl fillBuffer:lw.k_cache_fp8 range:NSMakeRange((size_t)slot_id * dbytes, dbytes) value:0];
+                [bl fillBuffer:lw.v_cache_fp8 range:NSMakeRange((size_t)slot_id * dbytes, dbytes) value:0];
+                [bl fillBuffer:lw.k_scale_fp8 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                [bl fillBuffer:lw.v_scale_fp8 range:NSMakeRange((size_t)slot_id * sbytes, sbytes) value:0];
+                continue;
+            }
+            if (lw.gqa_kv_dtype == GqaKvDtype::INT4_BMS) {
+                if (lw.k_cache_i4 == nil) continue;
+                const size_t half_hd = (size_t)(cfg.head_dim / 2);
+                const size_t rbytes = (size_t)lw.gqa_slot_tok_stride * half_hd;
+                const size_t rsbytes = (size_t)lw.gqa_slot_tok_stride * sizeof(uint16_t);
+                const size_t mbytes = (size_t)lw.gqa_slot_sb_stride * half_hd;
+                const size_t msbytes = (size_t)lw.gqa_slot_sb_stride * sizeof(uint16_t);
+                [bl fillBuffer:lw.k_cache_i4 range:NSMakeRange((size_t)slot_id * rbytes, rbytes) value:0x88];
+                [bl fillBuffer:lw.v_cache_i4 range:NSMakeRange((size_t)slot_id * rbytes, rbytes) value:0x88];
+                [bl fillBuffer:lw.k_scale_i4 range:NSMakeRange((size_t)slot_id * rsbytes, rsbytes) value:0];
+                [bl fillBuffer:lw.v_scale_i4 range:NSMakeRange((size_t)slot_id * rsbytes, rsbytes) value:0];
+                [bl fillBuffer:lw.k_mu_i4 range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0x88];
+                [bl fillBuffer:lw.v_mu_i4 range:NSMakeRange((size_t)slot_id * mbytes, mbytes) value:0x88];
+                [bl fillBuffer:lw.k_mu_scale_i4 range:NSMakeRange((size_t)slot_id * msbytes, msbytes) value:0];
+                [bl fillBuffer:lw.v_mu_scale_i4 range:NSMakeRange((size_t)slot_id * msbytes, msbytes) value:0];
                 continue;
             }
             if (lw.k_cache == nil || lw.v_cache == nil) continue;

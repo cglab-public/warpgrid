@@ -2,6 +2,8 @@
 #include "ds_tp_comm.hpp"
 #include "models/muse_glimmer/cuda/prefill_pack.hpp"
 #include "elastic_decode.hpp"
+#include "gqa_kv_quant.hpp"
+#include "cuda/gqa_kv_quant.cuh"
 #include "model_backend.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/cpu_topk64.hpp"
@@ -83,6 +85,8 @@ struct MuseGlimmerSlotCacheCuda {
     std::vector<__half*> k_sc_caches;
     std::vector<__half*> v_sc_caches;
     std::vector<__half*> mu_k_caches;
+    std::vector<GqaFp8KvSlot> fp8_slots;
+    std::vector<GqaSealKvSlot> sealkv_slots;
     std::vector<__nv_bfloat16*> kvqsa_k_tails;
     std::vector<__nv_bfloat16*> kvqsa_blk_caches;
     std::vector<__nv_bfloat16*> kvqsa_tail_snaps;
@@ -198,6 +202,7 @@ public:
     uint64_t radix_rows = 0;
     uint64_t host_fallback_rows = 0;
     bool kv_int2 = false;
+    GqaKvDtype kv_dtype = GqaKvDtype::BF16;
     int common_prefix_pages = 0;
     bool use_cascade_prefix = true;
     int coal256_pipe_mode = 0;
@@ -308,6 +313,11 @@ public:
     float* d_w4a4_row_inv_alpha_a = nullptr;
     float* d_w4a4_row_inv_alpha_b = nullptr;
     MuseGlimmerCudaAttnSplitkScratch attn_splitk{};
+    GqaKvAttnScratch gqa_attn_scratch{};
+    GqaFp8KvSlot* d_slot_fp8_slots = nullptr;
+    GqaFp8KvSlot* d_batch_fp8_slots = nullptr;
+    GqaSealKvSlot* d_slot_sealkv_slots = nullptr;
+    GqaSealKvSlot* d_batch_sealkv_slots = nullptr;
     SampledRowSummary* d_sampled_summaries = nullptr;
     SampledCand* d_sampled_cands = nullptr;
     SampledRowSummary* h_sampled_sums_pin = nullptr;

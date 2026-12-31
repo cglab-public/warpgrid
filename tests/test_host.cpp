@@ -19010,6 +19010,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_dory2.inc"
 #include "test_muse_glimmer_kvqsa.inc"
 #include "test_pinforge_kv.inc"
+#include "test_gqa_kv_quant.inc"
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
@@ -48702,6 +48703,9 @@ int main(int argc, char** argv) {
     run_test("pinforge_kv_memory_budget_and_smallbox", pinforge_kv_tests::test_kv_memory_budget_and_smallbox);
     run_test("pinforge_kv_config_file_kv_int2_flag", pinforge_kv_tests::test_config_file_kv_int2_flag);
     run_test("pinforge_kv_host_niah_retrieval_100pct", pinforge_kv_tests::test_host_niah_retrieval_100pct);
+    run_test("gqa_kv_quant_cli_dtype_and_memory_accounting", gqa_kv_quant_tests::test_cli_dtype_and_memory_accounting);
+    run_test("gqa_kv_quant_fp8_quant_and_attention_cpu", gqa_kv_quant_tests::test_fp8_quant_and_attention_cpu);
+    run_test("gqa_kv_quant_sealkv_int4_bms_cpu_and_edge_cases", gqa_kv_quant_tests::test_sealkv_int4_bms_cpu_and_edge_cases);
     run_test("muse_glimmer_rocm_c_stack_policies", []() {
         EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(4, 32, 2, 128, true));
         EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_wmma_batch_attn(16, 32, 2, 128, true));
