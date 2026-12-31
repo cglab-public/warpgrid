@@ -1816,6 +1816,11 @@ int main(int argc, char** argv) {
     std::string bench_prompt = "What is 17 * 19? Reply with just the number.";
 
     for (int i = 1; i < argc; ++i) {
+        std::string arity_err;
+        if (!ink::validate_cli_option_arity(argc, argv, i, arity_err)) {
+            fprintf(stderr, "Error: %s\n", arity_err.c_str());
+            return 1;
+        }
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
@@ -2012,6 +2017,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--dashboard") dashboard = true;
+        else if (a == "--no-dashboard") dashboard = false;
         else if (a == "--dashboard-cors-origin" && i + 1 < argc) dashboard_cors_origin = argv[++i];
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
         else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);

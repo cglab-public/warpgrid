@@ -1,4 +1,5 @@
 #pragma once
+#include "cli_options.hpp"
 #include "json.hpp"
 #include <algorithm>
 #include <cctype>
@@ -7,18 +8,12 @@
 #include <map>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace ink {
 
-enum class ConfigKeyKind {
-    Unknown,
-    Value,
-    Bool,
-    RepeatableValue,
-};
+using ConfigKeyKind = CliOptionKind;
 
 struct ConfigEntry {
     std::string key;
@@ -50,129 +45,33 @@ inline std::string normalize_config_key(std::string_view raw) {
         if (c == '_') c = '-';
         else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    if (s == "max-seq") s = "max-seq-len";
-    return s;
-}
-
-inline const std::unordered_map<std::string, ConfigKeyKind>& config_key_schema() {
-    static const std::unordered_map<std::string, ConfigKeyKind> schema = {
-        {"model", ConfigKeyKind::Value},
-        {"chat-template-file", ConfigKeyKind::Value},
-        {"served-model-name", ConfigKeyKind::Value},
-        {"host", ConfigKeyKind::Value},
-        {"port", ConfigKeyKind::Value},
-        {"max-seq-len", ConfigKeyKind::Value},
-        {"max-chunk", ConfigKeyKind::Value},
-        {"max-slots", ConfigKeyKind::Value},
-        {"max-temp", ConfigKeyKind::Value},
-        {"min-free-mem-gb", ConfigKeyKind::Value},
-        {"thermal-cooldown-ms", ConfigKeyKind::Value},
-        {"ssd-cache", ConfigKeyKind::Value},
-        {"ssd-cache-gb", ConfigKeyKind::Value},
-        {"drain-timeout-ms", ConfigKeyKind::Value},
-        {"api-key", ConfigKeyKind::Value},
-        {"api-key-file", ConfigKeyKind::Value},
-        {"otlp-endpoint", ConfigKeyKind::Value},
-        {"default-temp", ConfigKeyKind::Value},
-        {"default-top-p", ConfigKeyKind::Value},
-        {"default-top-k", ConfigKeyKind::Value},
-        {"default-min-p", ConfigKeyKind::Value},
-        {"dry-multiplier", ConfigKeyKind::Value},
-        {"dry-base", ConfigKeyKind::Value},
-        {"dry-allowed-length", ConfigKeyKind::Value},
-        {"dry-penalty-last-n", ConfigKeyKind::Value},
-        {"default-thinking-budget", ConfigKeyKind::Value},
-        {"reserve-answer-tokens", ConfigKeyKind::Value},
-        {"loop-tool-threshold", ConfigKeyKind::Value},
-        {"loop-action", ConfigKeyKind::Value},
-        {"draft-k", ConfigKeyKind::Value},
-        {"draft-model", ConfigKeyKind::Value},
-        {"draft-vocab-file", ConfigKeyKind::Value},
-        {"draft-pca-head", ConfigKeyKind::Value},
-        {"dflash2", ConfigKeyKind::Value},
-        {"eagle3", ConfigKeyKind::Value},
-        {"mtp-draft-vocab", ConfigKeyKind::Value},
-        {"dspark", ConfigKeyKind::Value},
-        {"engram", ConfigKeyKind::Value},
-        {"router-top-p", ConfigKeyKind::Value},
-        {"router-min-k", ConfigKeyKind::Value},
-        {"loop-sidecar", ConfigKeyKind::Value},
-        {"loop-mode", ConfigKeyKind::Value},
-        {"prefill-mode", ConfigKeyKind::Value},
-        {"kv-dtype", ConfigKeyKind::Value},
-        {"tc-dtype", ConfigKeyKind::Value},
-        {"moe-tc-dtype", ConfigKeyKind::Value},
-        {"moe-tc-thresh", ConfigKeyKind::Value},
-        {"num-loops", ConfigKeyKind::Value},
-        {"kv-cache-mode", ConfigKeyKind::Value},
-        {"rank-cache", ConfigKeyKind::Value},
-        {"rank-cache-max-gb", ConfigKeyKind::Value},
-        {"cold-moe-pct", ConfigKeyKind::Value},
-        {"cold-moe-cache-mb", ConfigKeyKind::Value},
-        {"moe-nvme-dir", ConfigKeyKind::Value},
-        {"moe-nvme-max-gb", ConfigKeyKind::Value},
-        {"cache-keep-latest", ConfigKeyKind::Value},
-        {"dashboard-cors-origin", ConfigKeyKind::Value},
-        {"tp-size", ConfigKeyKind::Value},
-        {"tp-rank", ConfigKeyKind::Value},
-        {"tp-master", ConfigKeyKind::Value},
-        {"pp-role", ConfigKeyKind::Value},
-        {"pp-layers", ConfigKeyKind::Value},
-        {"pp-next", ConfigKeyKind::Value},
-        {"pp-listen", ConfigKeyKind::Value},
-        {"pp-timeout-ms", ConfigKeyKind::Value},
-        {"pp-boot-timeout-ms", ConfigKeyKind::Value},
-        {"pp-microbatches", ConfigKeyKind::Value},
-        {"pp-wire-quant", ConfigKeyKind::Value},
-        {"pp-hedge-peers", ConfigKeyKind::Value},
-        {"pp-udp-port-offset", ConfigKeyKind::Value},
-        {"ep-wire-quant", ConfigKeyKind::Value},
-        {"ep-hedge-peers", ConfigKeyKind::Value},
-        {"ep-udp-port-offset", ConfigKeyKind::Value},
-        {"expert-peer-deadline-ms", ConfigKeyKind::Value},
-        {"warplink-wire-quant", ConfigKeyKind::Value},
-        {"warplink-hedge-peers", ConfigKeyKind::Value},
-        {"warplink-udp-port-offset", ConfigKeyKind::Value},
-        {"reap-profile-out", ConfigKeyKind::Value},
-        {"auto", ConfigKeyKind::Bool},
-        {"auto-optimize", ConfigKeyKind::Bool},
-        {"verbose", ConfigKeyKind::Bool},
-        {"no-loop-stop", ConfigKeyKind::Bool},
-        {"loop-nudge", ConfigKeyKind::Bool},
-        {"no-dashboard", ConfigKeyKind::Bool},
-        {"dashboard", ConfigKeyKind::Bool},
-        {"spec-ngram", ConfigKeyKind::Bool},
-        {"dflash2-tree", ConfigKeyKind::Bool},
-        {"mtp-tree", ConfigKeyKind::Bool},
-        {"self-spec", ConfigKeyKind::Bool},
-        {"draft-nvfp4", ConfigKeyKind::Bool},
-        {"fast-fp8", ConfigKeyKind::Bool},
-        {"kv-int4", ConfigKeyKind::Bool},
-        {"kv-int2", ConfigKeyKind::Bool},
-        {"prune-caches", ConfigKeyKind::Bool},
-        {"head-screen", ConfigKeyKind::Bool},
-        {"head-screen-offload", ConfigKeyKind::Bool},
-        {"gumbo-tree", ConfigKeyKind::Bool},
-        {"low-mem", ConfigKeyKind::Bool},
-        {"discover", ConfigKeyKind::Bool},
-        {"pp-local-fallback", ConfigKeyKind::Bool},
-        {"pp-spec-batch", ConfigKeyKind::Bool},
-        {"no-pp-spec-batch", ConfigKeyKind::Bool},
-        {"pp-udp-fec", ConfigKeyKind::Bool},
-        {"pp-ws", ConfigKeyKind::Bool},
-        {"ep-udp-fec", ConfigKeyKind::Bool},
-        {"ep-ws", ConfigKeyKind::Bool},
-        {"warplink-udp-fec", ConfigKeyKind::Bool},
-        {"warplink-ws", ConfigKeyKind::Bool},
-        {"expert-peer", ConfigKeyKind::RepeatableValue},
-    };
-    return schema;
+    return std::string(canonical_cli_option_name(s));
 }
 
 inline ConfigKeyKind lookup_config_key(const std::string& norm_key) {
-    const auto& schema = config_key_schema();
-    auto it = schema.find(norm_key);
-    return (it == schema.end()) ? ConfigKeyKind::Unknown : it->second;
+    const auto* opt = find_toml_option(norm_key);
+    return opt ? opt->kind : ConfigKeyKind::Unknown;
+}
+
+inline void append_config_entries_to_argv(const ParsedConfigFile& cfg,
+                                          const std::unordered_set<std::string>* shadowed_keys,
+                                          std::vector<std::string>& out_args) {
+    for (const auto& e : cfg.entries) {
+        if (shadowed_keys && shadowed_keys->count(e.key) > 0) continue;
+        if (e.is_bool) {
+            if (e.bool_val) {
+                out_args.push_back("--" + e.key);
+            } else {
+                const auto* opt = find_toml_option(e.key);
+                if (opt && !opt->negated_pair.empty() && opt->negated_pair.rfind("no-", 0) == 0) {
+                    out_args.push_back("--" + std::string(opt->negated_pair));
+                }
+            }
+        } else {
+            out_args.push_back("--" + e.key);
+            out_args.push_back(e.value);
+        }
+    }
 }
 
 inline std::string format_json_number(double v) {
@@ -407,6 +306,18 @@ inline bool parse_config_content(const std::string& content,
     return true;
 }
 
+inline bool parse_toml_config_to_argv(const std::string& toml_content,
+                                      std::vector<std::string>& out_argv,
+                                      std::string& out_err) {
+    out_argv.clear();
+    ParsedConfigFile cfg;
+    if (!parse_config_content(toml_content, "config.toml", cfg, out_err)) {
+        return false;
+    }
+    detail::append_config_entries_to_argv(cfg, nullptr, out_argv);
+    return true;
+}
+
 inline bool load_config_file(const std::string& path,
                              ParsedConfigFile& out,
                              std::string& out_err) {
@@ -461,15 +372,17 @@ inline bool expand_config_argv(int argc,
         const std::string& tok = cli_passthrough[i];
         if (tok.rfind("--", 0) != 0) continue;
         std::string key = detail::normalize_config_key(tok);
-        ConfigKeyKind kind = detail::lookup_config_key(key);
-        if (kind == ConfigKeyKind::Value) {
+        const auto* opt = find_toml_option(key);
+        if (!opt) continue;
+        if (opt->kind == ConfigKeyKind::Value) {
             cli_shadowed_keys.insert(key);
             if (i + 1 < cli_passthrough.size()) ++i;
-        } else if (kind == ConfigKeyKind::Bool) {
+        } else if (opt->kind == ConfigKeyKind::Bool) {
             cli_shadowed_keys.insert(key);
-            if (key == "pp-spec-batch") cli_shadowed_keys.insert("no-pp-spec-batch");
-            else if (key == "no-pp-spec-batch") cli_shadowed_keys.insert("pp-spec-batch");
-        } else if (kind == ConfigKeyKind::RepeatableValue) {
+            if (!opt->negated_pair.empty()) {
+                cli_shadowed_keys.insert(std::string(opt->negated_pair));
+            }
+        } else if (opt->kind == ConfigKeyKind::RepeatableValue) {
             if (i + 1 < cli_passthrough.size()) ++i;
         }
     }
@@ -480,19 +393,7 @@ inline bool expand_config_argv(int argc,
         if (!load_config_file(out_config_path, cfg, out_err)) {
             return false;
         }
-        for (const auto& e : cfg.entries) {
-            if (cli_shadowed_keys.count(e.key) > 0) continue;
-            if (e.is_bool) {
-                if (e.bool_val) {
-                    out_args.push_back("--" + e.key);
-                } else if (e.key == "pp-spec-batch") {
-                    out_args.push_back("--no-pp-spec-batch");
-                }
-            } else {
-                out_args.push_back("--" + e.key);
-                out_args.push_back(e.value);
-            }
-        }
+        detail::append_config_entries_to_argv(cfg, &cli_shadowed_keys, out_args);
     }
     for (auto& tok : cli_passthrough) {
         out_args.push_back(std::move(tok));

@@ -19028,6 +19028,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_model_config_loader.inc"
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
+#include "test_cli_options_parity.inc"
 #include "test_openai_sampling_parity.inc"
 #include "test_nemochonk_paged_kv.inc"
 #include "test_jinja_template.inc"
@@ -50877,6 +50878,9 @@ int main(int argc, char** argv) {
     });
 #include "test_ssd_cache_flagships.inc"
 #include "test_stress_guard.inc"
+    run_test("cli_options_registry_integrity", cli_options_parity_tests::test_cli_options_registry_integrity);
+    run_test("cli_options_100pct_main_cpp_parity", cli_options_parity_tests::test_cli_options_100pct_main_cpp_parity);
+    run_test("toml_config_to_argv_roundtrip_new_and_repeatable_flags", cli_options_parity_tests::test_toml_config_to_argv_roundtrip_new_and_repeatable_flags);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
