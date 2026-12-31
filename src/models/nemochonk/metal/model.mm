@@ -2,6 +2,8 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "models/nemochonk/metal/model.hpp"
+#include "models/nemochonk/ssd_cache_format.hpp"
+#include "hicache_policy.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include "exl3_format.hpp"
 #include "exl3_math.hpp"
@@ -4153,6 +4155,7 @@ NemoChonkModel::~NemoChonkModel() = default;
 void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk, int n_slots) {
     @autoreleasepool {
         auto t0 = std::chrono::steady_clock::now();
+        model_dir_ = model_path;
         cfg = NemoChonkConfig::load_from_dir(model_path);
         max_seq_len = max_seq;
         max_chunk = chunk;
@@ -6182,6 +6185,9 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                         num_kv_blocks, (double)num_kv_blocks * (double)pc_plan.bytes_per_kv_block / kGiB,
                         num_snapshots, (double)num_snapshots * (double)pc_plan.one_snap_bytes / kGiB,
                         pc_plan.include_dspark ? 1 : 0);
+                if (!ssd_cache_dir.empty()) {
+                    ssd_cache.init(ssd_cache_dir, slot_state_fingerprint() ^ 0x5041474544ULL, ssd_cache_gb);
+                }
             }
         }
         impl->commit_residency_set();
@@ -6242,6 +6248,296 @@ void NemoChonkModel::set_slot_block_table(int slot_id, const int32_t* blocks, in
     } else {
         impl->slot_block_table[(size_t)slot_id].clear();
     }
+}
+
+void NemoChonkModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled() || !ssd_cache_dir.empty();
+    p.ssd_cache_dirs = ssd_cache.enabled() ? ssd_cache.num_stripes() : 0;
+    p.unified_memory = true;
+    p.model_load_s = model_load_s;
+}
+
+bool NemoChonkModel::supports_slot_state_spill() const {
+    return tp_size == 1 && num_snapshots == 0 && impl && !impl->blocks.empty();
+}
+
+uint64_t NemoChonkModel::slot_state_fingerprint() const {
+    Sha256Hasher sha;
+    const char* tag = "nemochonk_metal_ssd_v1";
+    sha.update(tag, std::strlen(tag));
+    if (!model_dir_.empty()) hicache_hash_checkpoint_files(sha, model_dir_);
+    const uint64_t meta[] = {
+        (uint64_t)cfg.vocab_size, (uint64_t)cfg.dim, (uint64_t)cfg.n_layers,
+        (uint64_t)cfg.num_dsa_indexers, (uint64_t)cfg.num_dsa_blocks,
+        (uint64_t)cfg.num_gdp_blocks, (uint64_t)(mtp.loaded ? 1u : 0u),
+        (uint64_t)kKvBlockSize, (uint64_t)kNcIndexerRowBytes, (uint64_t)kNcKvRowBytes,
+    };
+    sha.update(meta, sizeof(meta));
+    return sha.finalize_u64();
+}
+
+bool NemoChonkModel::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    impl->flush_pending_rollbacks(cfg);
+    impl->wait_async();
+    if (supports_mtp_tap_ring() && !impl->slot_flags[(size_t)slot_id].mtp_ring.empty()) {
+        impl->flush_mtp_tap_ring(cfg, slot_id);
+    }
+    const bool has_mtp = mtp.loaded && impl->mtp_idx_k_cache != nil && impl->mtp_kv_cache != nil;
+    NemoChonkSlotStateHeader hdr{};
+    hdr.valid_len = (uint32_t)valid_len;
+    hdr.num_dsa_indexers = (uint32_t)cfg.num_dsa_indexers;
+    hdr.num_dsa_blocks = (uint32_t)cfg.num_dsa_blocks;
+    hdr.num_gdp_blocks = (uint32_t)cfg.num_gdp_blocks;
+    hdr.dim = (uint32_t)cfg.dim;
+    hdr.idx_row_bytes = (uint32_t)kNcIndexerRowBytes;
+    hdr.kv_row_bytes = (uint32_t)kNcKvRowBytes;
+    hdr.qkv_conv_bytes = (uint32_t)impl->qkv_conv_slot_bytes;
+    hdr.ssm_bytes = (uint32_t)impl->ssm_slot_bytes;
+    hdr.flags = has_mtp ? 1u : 0u;
+
+    const size_t idx_bytes = (size_t)valid_len * kNcIndexerRowBytes;
+    const size_t kv_bytes = (size_t)valid_len * kNcKvRowBytes;
+    const size_t total = sizeof(hdr) +
+        (size_t)cfg.num_dsa_indexers * idx_bytes +
+        (size_t)cfg.num_dsa_blocks * kv_bytes +
+        (has_mtp ? (idx_bytes + kv_bytes) : 0u) +
+        (size_t)cfg.num_gdp_blocks * (impl->qkv_conv_slot_bytes + impl->ssm_slot_bytes);
+    out.resize(total);
+    size_t off = 0;
+    std::memcpy(out.data() + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    const size_t slot_idx_base = (size_t)slot_id * impl->idx_cache_slot_bytes;
+    const size_t slot_kv_base = (size_t)slot_id * impl->kv_cache_slot_bytes;
+    for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->dsa_idx_k_cache[(size_t)ix].contents) + slot_idx_base, idx_bytes);
+        off += idx_bytes;
+    }
+    for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->dsa_kv_cache[(size_t)d].contents) + slot_kv_base, kv_bytes);
+        off += kv_bytes;
+    }
+    if (has_mtp) {
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->mtp_idx_k_cache.contents) + slot_idx_base, idx_bytes);
+        off += idx_bytes;
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->mtp_kv_cache.contents) + slot_kv_base, kv_bytes);
+        off += kv_bytes;
+    }
+    for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->gdp_qkv_conv[(size_t)g].contents) + (size_t)slot_id * impl->qkv_conv_slot_bytes, impl->qkv_conv_slot_bytes);
+        off += impl->qkv_conv_slot_bytes;
+        std::memcpy(out.data() + off, reinterpret_cast<const uint8_t*>(impl->gdp_ssm[(size_t)g].contents) + (size_t)slot_id * impl->ssm_slot_bytes, impl->ssm_slot_bytes);
+        off += impl->ssm_slot_bytes;
+    }
+    return off == total;
+}
+
+bool NemoChonkModel::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len || in.size() < sizeof(NemoChonkSlotStateHeader)) {
+        return false;
+    }
+    NemoChonkSlotStateHeader hdr{};
+    std::memcpy(&hdr, in.data(), sizeof(hdr));
+    const bool has_mtp = mtp.loaded && impl->mtp_idx_k_cache != nil && impl->mtp_kv_cache != nil;
+    if (std::memcmp(hdr.magic, "NCSLOT01", 8) != 0 || hdr.version != kNcSlotStateVersion ||
+        hdr.valid_len != (uint32_t)valid_len ||
+        hdr.num_dsa_indexers != (uint32_t)cfg.num_dsa_indexers ||
+        hdr.num_dsa_blocks != (uint32_t)cfg.num_dsa_blocks ||
+        hdr.num_gdp_blocks != (uint32_t)cfg.num_gdp_blocks ||
+        hdr.dim != (uint32_t)cfg.dim ||
+        hdr.idx_row_bytes != (uint32_t)kNcIndexerRowBytes ||
+        hdr.kv_row_bytes != (uint32_t)kNcKvRowBytes ||
+        hdr.qkv_conv_bytes != (uint32_t)impl->qkv_conv_slot_bytes ||
+        hdr.ssm_bytes != (uint32_t)impl->ssm_slot_bytes ||
+        hdr.flags != (has_mtp ? 1u : 0u)) {
+        return false;
+    }
+    const size_t idx_bytes = (size_t)valid_len * kNcIndexerRowBytes;
+    const size_t kv_bytes = (size_t)valid_len * kNcKvRowBytes;
+    const size_t total = sizeof(hdr) +
+        (size_t)cfg.num_dsa_indexers * idx_bytes +
+        (size_t)cfg.num_dsa_blocks * kv_bytes +
+        (has_mtp ? (idx_bytes + kv_bytes) : 0u) +
+        (size_t)cfg.num_gdp_blocks * (impl->qkv_conv_slot_bytes + impl->ssm_slot_bytes);
+    if (in.size() != total) return false;
+
+    impl->df2_pending_rollbacks.clear_slot(slot_id);
+    impl->wait_async();
+    size_t off = sizeof(hdr);
+    const size_t slot_idx_base = (size_t)slot_id * impl->idx_cache_slot_bytes;
+    const size_t slot_kv_base = (size_t)slot_id * impl->kv_cache_slot_bytes;
+    for (int ix = 0; ix < cfg.num_dsa_indexers; ++ix) {
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->dsa_idx_k_cache[(size_t)ix].contents) + slot_idx_base, in.data() + off, idx_bytes);
+        off += idx_bytes;
+    }
+    for (int d = 0; d < cfg.num_dsa_blocks; ++d) {
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->dsa_kv_cache[(size_t)d].contents) + slot_kv_base, in.data() + off, kv_bytes);
+        off += kv_bytes;
+    }
+    if (has_mtp) {
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->mtp_idx_k_cache.contents) + slot_idx_base, in.data() + off, idx_bytes);
+        off += idx_bytes;
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->mtp_kv_cache.contents) + slot_kv_base, in.data() + off, kv_bytes);
+        off += kv_bytes;
+    }
+    for (int g = 0; g < cfg.num_gdp_blocks; ++g) {
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->gdp_qkv_conv[(size_t)g].contents) + (size_t)slot_id * impl->qkv_conv_slot_bytes, in.data() + off, impl->qkv_conv_slot_bytes);
+        off += impl->qkv_conv_slot_bytes;
+        std::memcpy(reinterpret_cast<uint8_t*>(impl->gdp_ssm[(size_t)g].contents) + (size_t)slot_id * impl->ssm_slot_bytes, in.data() + off, impl->ssm_slot_bytes);
+        off += impl->ssm_slot_bytes;
+    }
+    auto& sf = impl->slot_flags[(size_t)slot_id];
+    sf.verify_pending = false;
+    sf.last_draft_skipped_mtp = false;
+    sf.mtp_context_valid = false;
+    sf.mtp_ring.reset();
+    sf.chain_draft_valid = false;
+    if (slot_id < (int)impl->ngram_drafters.size()) impl->ngram_drafters[(size_t)slot_id].reset();
+    if (slot_id < (int)impl->df2_precommitted_len.size()) impl->df2_precommitted_len[(size_t)slot_id] = 0;
+    if (slot_id < (int)impl->df2_committed_start.size()) {
+        impl->df2_committed_start[(size_t)slot_id] = -1;
+        impl->df2_committed_end[(size_t)slot_id] = 0;
+    }
+    if (slot_id < (int)impl->slot_prefilled_pos.size()) impl->slot_prefilled_pos[(size_t)slot_id] = valid_len;
+    if (slot_id < (int)impl->slot_saved_blocks.size()) impl->slot_saved_blocks[(size_t)slot_id] = 0;
+    return off == in.size();
+}
+
+bool NemoChonkModel::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id) {
+    (void)slot_id;
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || impl->kv_pool_dsa_kv.empty()) return false;
+    if (num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    impl->wait_async();
+    const auto& sn = impl->snapshots[(size_t)snap_id];
+    NemoChonkSsdLayout lay{};
+    lay.num_dsa_indexers = cfg.num_dsa_indexers;
+    lay.num_dsa_blocks = cfg.num_dsa_blocks;
+    lay.num_gdp_blocks = cfg.num_gdp_blocks;
+    lay.has_mtp = mtp.loaded && impl->kv_pool_mtp_idx_k != nil && impl->kv_pool_mtp_kv != nil && sn.mtp_last_hidden != nil;
+    lay.max_seq_len = max_seq_len;
+    lay.dim = cfg.dim;
+    lay.blk_idx_bytes = (size_t)kKvBlockSize * kNcIndexerRowBytes;
+    lay.blk_kv_bytes = (size_t)kKvBlockSize * kNcKvRowBytes;
+    lay.gdp_q_conv_bytes = impl->qkv_conv_slot_bytes;
+    lay.gdp_k_conv_bytes = 0u;
+    lay.gdp_v_conv_bytes = 0u;
+    lay.gdp_ssm_bytes = impl->ssm_slot_bytes;
+
+    NemoChonkHostPoolView view{};
+    view.kv_dsa_idx.resize((size_t)lay.num_dsa_indexers);
+    for (int ix = 0; ix < lay.num_dsa_indexers; ++ix) view.kv_dsa_idx[(size_t)ix] = reinterpret_cast<uint8_t*>(impl->kv_pool_dsa_idx_k[(size_t)ix].contents);
+    view.kv_dsa_kv.resize((size_t)lay.num_dsa_blocks);
+    for (int d = 0; d < lay.num_dsa_blocks; ++d) view.kv_dsa_kv[(size_t)d] = reinterpret_cast<uint8_t*>(impl->kv_pool_dsa_kv[(size_t)d].contents);
+    if (lay.has_mtp) {
+        view.kv_mtp_idx = reinterpret_cast<uint8_t*>(impl->kv_pool_mtp_idx_k.contents);
+        view.kv_mtp_kv = reinterpret_cast<uint8_t*>(impl->kv_pool_mtp_kv.contents);
+        view.snap_mtp_last_hidden = reinterpret_cast<uint8_t*>(sn.mtp_last_hidden.contents);
+    }
+    view.snap_gdp_q_conv.resize((size_t)lay.num_gdp_blocks);
+    view.snap_gdp_k_conv.resize((size_t)lay.num_gdp_blocks, nullptr);
+    view.snap_gdp_v_conv.resize((size_t)lay.num_gdp_blocks, nullptr);
+    view.snap_gdp_ssm.resize((size_t)lay.num_gdp_blocks);
+    for (int g = 0; g < lay.num_gdp_blocks; ++g) {
+        view.snap_gdp_q_conv[(size_t)g] = reinterpret_cast<uint8_t*>(sn.gdp_qkv_conv[(size_t)g].contents);
+        view.snap_gdp_ssm[(size_t)g] = reinterpret_cast<uint8_t*>(sn.gdp_ssm[(size_t)g].contents);
+    }
+    view.snap_pos = sn.pos;
+    view.snap_mtp_valid = sn.mtp_valid;
+    SsdKvPayload payload{};
+    if (!nemochonk_pack_ssd_payload_from_host(lay, view, tokens, num_blocks, num_kv_blocks, phys_blocks, payload)) {
+        return false;
+    }
+    return ssd_cache.save(std::move(payload));
+}
+
+bool NemoChonkModel::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match) {
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || impl->kv_pool_dsa_kv.empty()) return false;
+    SsdKvPayload payload{};
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    NemoChonkSsdLayout lay{};
+    lay.num_dsa_indexers = cfg.num_dsa_indexers;
+    lay.num_dsa_blocks = cfg.num_dsa_blocks;
+    lay.num_gdp_blocks = cfg.num_gdp_blocks;
+    lay.has_mtp = mtp.loaded && impl->kv_pool_mtp_idx_k != nil && impl->kv_pool_mtp_kv != nil && impl->snapshots[0].mtp_last_hidden != nil;
+    lay.max_seq_len = max_seq_len;
+    lay.dim = cfg.dim;
+    lay.blk_idx_bytes = (size_t)kKvBlockSize * kNcIndexerRowBytes;
+    lay.blk_kv_bytes = (size_t)kKvBlockSize * kNcKvRowBytes;
+    lay.gdp_q_conv_bytes = impl->qkv_conv_slot_bytes;
+    lay.gdp_k_conv_bytes = 0u;
+    lay.gdp_v_conv_bytes = 0u;
+    lay.gdp_ssm_bytes = impl->ssm_slot_bytes;
+
+    int num_blocks = 0;
+    if (!nemochonk_validate_ssd_payload(lay, payload, num_blocks)) return false;
+
+    std::vector<int32_t> phys_blocks;
+    phys_blocks.reserve((size_t)num_blocks);
+    struct BlocksGuard {
+        RadixPrefixCache& pc;
+        std::vector<int32_t>& blks;
+        ~BlocksGuard() { if (!blks.empty()) pc.release_slot_blocks(blks); }
+    } blocks_guard{pcache, phys_blocks};
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) return false;
+        phys_blocks.push_back(blk);
+    }
+    int32_t snap_id = pcache.alloc_snapshot();
+    if (snap_id < 0 || snap_id >= num_snapshots) {
+        if (snap_id >= 0) pcache.recycle_unused_snapshot(snap_id);
+        return false;
+    }
+    struct SnapGuard {
+        RadixPrefixCache& pc;
+        int32_t snap = -1;
+        ~SnapGuard() { if (snap >= 0) pc.recycle_unused_snapshot(snap); }
+    } snap_guard{pcache, snap_id};
+
+    impl->wait_async();
+    auto& sn = impl->snapshots[(size_t)snap_id];
+    NemoChonkHostPoolView view{};
+    view.kv_dsa_idx.resize((size_t)lay.num_dsa_indexers);
+    for (int ix = 0; ix < lay.num_dsa_indexers; ++ix) view.kv_dsa_idx[(size_t)ix] = reinterpret_cast<uint8_t*>(impl->kv_pool_dsa_idx_k[(size_t)ix].contents);
+    view.kv_dsa_kv.resize((size_t)lay.num_dsa_blocks);
+    for (int d = 0; d < lay.num_dsa_blocks; ++d) view.kv_dsa_kv[(size_t)d] = reinterpret_cast<uint8_t*>(impl->kv_pool_dsa_kv[(size_t)d].contents);
+    if (lay.has_mtp) {
+        view.kv_mtp_idx = reinterpret_cast<uint8_t*>(impl->kv_pool_mtp_idx_k.contents);
+        view.kv_mtp_kv = reinterpret_cast<uint8_t*>(impl->kv_pool_mtp_kv.contents);
+        view.snap_mtp_last_hidden = reinterpret_cast<uint8_t*>(sn.mtp_last_hidden.contents);
+    }
+    view.snap_gdp_q_conv.resize((size_t)lay.num_gdp_blocks);
+    view.snap_gdp_k_conv.resize((size_t)lay.num_gdp_blocks, nullptr);
+    view.snap_gdp_v_conv.resize((size_t)lay.num_gdp_blocks, nullptr);
+    view.snap_gdp_ssm.resize((size_t)lay.num_gdp_blocks);
+    for (int g = 0; g < lay.num_gdp_blocks; ++g) {
+        view.snap_gdp_q_conv[(size_t)g] = reinterpret_cast<uint8_t*>(sn.gdp_qkv_conv[(size_t)g].contents);
+        view.snap_gdp_ssm[(size_t)g] = reinterpret_cast<uint8_t*>(sn.gdp_ssm[(size_t)g].contents);
+    }
+    if (!nemochonk_unpack_ssd_payload_to_host(lay, payload, phys_blocks, num_kv_blocks, view)) {
+        return false;
+    }
+    sn.pos = view.snap_pos;
+    sn.df2_valid = false;
+    sn.mtp_valid = view.snap_mtp_valid;
+
+    pcache.publish_prefix(payload.tokens, num_blocks, phys_blocks, snap_id);
+    snap_guard.snap = -1;
+    pcache.release_slot_blocks(phys_blocks);
+    phys_blocks.clear();
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    return out_match.hit_tokens > 0;
 }
 
 void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {

@@ -182,6 +182,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/dspark_sampled_chain.hpp"
 #include "../src/elastic_decode.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/models/muse_glimmer/slot_state_format.hpp"
+#include "../src/models/hy4_flash/slot_state_format.hpp"
+#include "../src/models/nemochonk/ssd_cache_format.hpp"
 #include "../src/rank_cache.hpp"
 #include "../src/cache_reclaim.hpp"
 #include "../src/ds_tp_comm.hpp"
@@ -50835,6 +50838,7 @@ int main(int argc, char** argv) {
         EXPECT_EQ(m->calls[2].slot_id, 0);
         EXPECT_TRUE(m->calls[2].start_pos >= 128);
     });
+#include "test_ssd_cache_flagships.inc"
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

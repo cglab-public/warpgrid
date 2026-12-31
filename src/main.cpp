@@ -3901,6 +3901,8 @@ int main(int argc, char** argv) {
             hmodel.tp_master = tp_master;
             hmodel.draft_k = draft_k;
             hmodel.kv_fp8 = kv_dtype_explicit ? (kv_dtype_str == "fp8") : true;
+            hmodel.ssd_cache_dir = ssd_cache_dir;
+            hmodel.ssd_cache_gb = ssd_cache_gb;
             int hy_chunk = max_chunk_explicit ? max_chunk : 1024;
             hmodel.load(model_dir, max_seq, hy_chunk, max_slots);
             tok.eos_id = hmodel.cfg.eos_token_id;
@@ -4008,8 +4010,17 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            ink::DeepSeekSsdSlotCache hy4_ssd_cache;
+            if (!ssd_cache_dir.empty() && hmodel.supports_slot_state_spill()) {
+                hy4_ssd_cache.init(ssd_cache_dir, hmodel.slot_state_fingerprint(), ssd_cache_gb);
+                fprintf(stderr, "[warpgrid-ssd] Hy4.1-flash slot spill cache ready at %s (max=%.1f GiB, entries=%zu)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb, hy4_ssd_cache.entry_count());
+            }
             ink::run_openai_server<ink::OpenAIServer<ink::Hy4FlashModel>>(
-                hmodel, tok, make_server_launch_cfg());
+                hmodel, tok, make_server_launch_cfg(), [&](ink::OpenAIServer<ink::Hy4FlashModel>& server) {
+                    if (hy4_ssd_cache.enabled()) server.set_ssd_slot_cache(&hy4_ssd_cache);
+                });
+            hy4_ssd_cache.flush();
             hmodel.shutdown_tp_workers();
             return 0;
         }
@@ -4097,6 +4108,8 @@ int main(int argc, char** argv) {
             nmodel.tp_master = tp_master;
             nmodel.cold_moe_pct = ds_cold_moe.cold_pct;
             nmodel.moe_nvme_dir = ds_cold_moe.nvme_dir;
+            nmodel.ssd_cache_dir = ssd_cache_dir;
+            nmodel.ssd_cache_gb = ssd_cache_gb;
 #if defined(WARPGRID_ROCM)
             nmodel.head_screen = head_screen;
             nmodel.prefill_topk = std::max(0, prefill_topk);
@@ -4337,13 +4350,21 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            ink::DeepSeekSsdSlotCache nc_ssd_cache;
+            if (!ssd_cache_dir.empty() && nmodel.supports_slot_state_spill()) {
+                nc_ssd_cache.init(ssd_cache_dir, nmodel.slot_state_fingerprint(), ssd_cache_gb);
+                fprintf(stderr, "[warpgrid-ssd] NemoChonk slot spill cache ready at %s (max=%.1f GiB, entries=%zu)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb, nc_ssd_cache.entry_count());
+            }
             auto scfg = make_server_launch_cfg();
             scfg.apply_sampling_defaults(default_temp_explicit, 0.0f, default_top_p_explicit, 1.0f);
             ink::run_openai_server<ink::OpenAIServer<ink::NemoChonkModel>>(
                 nmodel, tok, scfg, [&](ink::OpenAIServer<ink::NemoChonkModel>& server) {
                     server.set_expert_pool_client(expert_pool_guard.client.get());
                     server.set_gumbo_tree(gumbo_tree);
+                    if (nc_ssd_cache.enabled()) server.set_ssd_slot_cache(&nc_ssd_cache);
                 });
+            nc_ssd_cache.flush();
             ink::maybe_write_reap_profile(nmodel, reap_profile_out);
             nmodel.shutdown_tp_workers();
             return 0;
@@ -4366,6 +4387,8 @@ int main(int argc, char** argv) {
                     mgmodel.kv_dtype = mg_kv_dt;
                 }
             }
+            mgmodel.ssd_cache_dir = ssd_cache_dir;
+            mgmodel.ssd_cache_gb = ssd_cache_gb;
 #if !defined(WARPGRID_ROCM)
             mgmodel.kv_int2 = kv_int2;
 #else
@@ -4632,6 +4655,12 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
+            ink::DeepSeekSsdSlotCache mg_ssd_cache;
+            if (!ssd_cache_dir.empty() && mgmodel.supports_slot_state_spill()) {
+                mg_ssd_cache.init(ssd_cache_dir, mgmodel.slot_state_fingerprint(), ssd_cache_gb);
+                fprintf(stderr, "[warpgrid-ssd] Muse-Glimmer-1.5 slot spill cache ready at %s (max=%.1f GiB, entries=%zu)\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb, mg_ssd_cache.entry_count());
+            }
             auto scfg = make_server_launch_cfg();
             scfg.apply_sampling_defaults(
                 default_temp_explicit, 1.0f, default_top_p_explicit, 0.95f, default_top_k_explicit, 64);
@@ -4641,7 +4670,9 @@ int main(int argc, char** argv) {
                         server.set_pipeline_parallel_comm(mgmodel.pp_comm.get(), &mgmodel.pp_wan_telemetry);
                     }
                     server.set_gumbo_tree(gumbo_tree);
+                    if (mg_ssd_cache.enabled()) server.set_ssd_slot_cache(&mg_ssd_cache);
                 });
+            mg_ssd_cache.flush();
             mgmodel.shutdown_tp_workers();
             return 0;
         }

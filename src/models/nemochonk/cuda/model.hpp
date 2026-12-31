@@ -15,7 +15,9 @@
 #include "ngram_suffix_drafter.hpp"
 #include "prefix_cache.hpp"
 #include "reap_profile.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
+#include "ssd_prefix_cache.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -290,6 +292,10 @@ public:
     }
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    SsdPrefixCacheStore ssd_cache;
+    std::string model_dir_;
     std::string mtp_model_dir;
     std::string eagle3_path;
     std::string draft_pca_head_path;
@@ -557,7 +563,8 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool ssd_only_snapshots() const { return false; }
     bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
@@ -731,8 +738,10 @@ public:
         }
     }
     template <typename... Args> void prepare_slot_mrope(Args&&...) {}
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B) {
         for (int b = 0; b < B; ++b) {
             rollback_conv_states(h_lens[b], h_slots[b]);

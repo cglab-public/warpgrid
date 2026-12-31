@@ -5,6 +5,8 @@
 #include "models/hy4_flash/fitq2_layout.hpp"
 #include "models/hy4_flash/metal/load_checks.hpp"
 #include "models/hy4_flash/metal/model.hpp"
+#include "models/hy4_flash/slot_state_format.hpp"
+#include "hicache_policy.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/hy4_flash/vision.hpp"
 #include "prefix_cache.hpp"
@@ -1921,6 +1923,7 @@ bool Hy4FlashModel::has_vision() const { return impl->vit_loaded; }
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
     @autoreleasepool {
         const auto t0 = std::chrono::steady_clock::now();
+        model_dir_ = model_path;
         if (tp_size != 1) throw std::runtime_error("Hy4Flash Metal runs on a single device");
         cfg = Hy4FlashConfig::load(model_path);
         dfly_cfg = Hy4FlashDFlyConfig::load(model_path, cfg);
@@ -1978,6 +1981,136 @@ void Hy4FlashModel::reset_cache(int slot_id) {
     SlotState& s = impl->slots[static_cast<size_t>(slot_id)];
     s.history.clear();
     s.target_topk_len = 0;
+}
+
+void Hy4FlashModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.kv_format = kv_fp8 ? "FP8" : "BF16";
+    p.weight_format = "FITQ2";
+    p.unified_memory = true;
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache_enabled();
+}
+
+bool Hy4FlashModel::supports_slot_state_spill() const {
+    return tp_size == 1 && impl && !impl->layers.empty() && !impl->slots.empty();
+}
+
+uint64_t Hy4FlashModel::slot_state_fingerprint() const {
+    Sha256Hasher sha;
+    const char* tag = "hy4_flash_metal_slot_v1";
+    sha.update(tag, std::strlen(tag));
+    if (!model_dir_.empty()) hicache_hash_checkpoint_files(sha, model_dir_);
+    const uint64_t meta[] = {
+        (uint64_t)cfg.vocab_size,
+        (uint64_t)cfg.hidden_size,
+        (uint64_t)cfg.num_hidden_layers,
+        (uint64_t)cfg.kv_lora_rank,
+        (uint64_t)cfg.qk_rope_head_dim,
+        (uint64_t)cfg.sliding_window,
+        (uint64_t)cfg.compressed_indexer_head_dim,
+        (uint64_t)cfg.compressed_indexer_compress_ratio,
+        (uint64_t)(kv_fp8 ? 1u : 0u),
+    };
+    sha.update(meta, sizeof(meta));
+    return sha.finalize_u64();
+}
+
+bool Hy4FlashModel::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    const Impl& m = *impl;
+    Hy4SlotStateLayout lay{};
+    lay.num_layers = (int)m.layers.size();
+    lay.kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.idx_dim = cfg.compressed_indexer_head_dim;
+    lay.idx_compress_ratio = cfg.compressed_indexer_compress_ratio;
+    lay.idx_token_cap = m.token_cap;
+    lay.idx_pool_cap = m.max_groups;
+    lay.layer_is_swa.resize((size_t)lay.num_layers);
+    lay.layer_is_fp8.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+
+    std::vector<Hy4SlotLayerHostView> views((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const auto& w = m.layers[(size_t)l];
+        const bool is_fp8 = !w.swa && m.kv_fp8;
+        lay.layer_is_swa[(size_t)l] = w.swa;
+        lay.layer_is_fp8[(size_t)l] = is_fp8;
+        lay.layer_kv_cap[(size_t)l] = w.kv_cap;
+        auto& v = views[(size_t)l];
+        const size_t kv_elem = is_fp8 ? 1u : 2u;
+        const size_t kv_slot_bytes = (size_t)w.kv_cap * (size_t)lay.kv_stride * kv_elem;
+        uint8_t* kv_ptr = reinterpret_cast<uint8_t*>(w.kv.contents) + (size_t)slot_id * kv_slot_bytes;
+        if (is_fp8) {
+            v.kv_fp8 = kv_ptr;
+            v.kv_scale = reinterpret_cast<float*>(
+                reinterpret_cast<uint8_t*>(w.kv_scale.contents) + (size_t)slot_id * (size_t)w.kv_cap * 2u * sizeof(float));
+        } else {
+            v.kv_bf16 = reinterpret_cast<uint16_t*>(kv_ptr);
+        }
+        if (!w.swa) {
+            v.idx_token_k = reinterpret_cast<uint16_t*>(
+                reinterpret_cast<uint8_t*>(w.idx_ring.contents) + (size_t)slot_id * (size_t)m.token_cap * (size_t)lay.idx_dim * 2u);
+            v.idx_pool_k = reinterpret_cast<uint16_t*>(
+                reinterpret_cast<uint8_t*>(w.idx_pool.contents) + (size_t)slot_id * (size_t)m.max_groups * (size_t)lay.idx_dim * 2u);
+        }
+    }
+    return hy4_export_slot_state_host(lay, views, m.slots[(size_t)slot_id].history, valid_len, out);
+}
+
+bool Hy4FlashModel::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    Impl& m = *impl;
+    Hy4SlotStateLayout lay{};
+    lay.num_layers = (int)m.layers.size();
+    lay.kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.idx_dim = cfg.compressed_indexer_head_dim;
+    lay.idx_compress_ratio = cfg.compressed_indexer_compress_ratio;
+    lay.idx_token_cap = m.token_cap;
+    lay.idx_pool_cap = m.max_groups;
+    lay.layer_is_swa.resize((size_t)lay.num_layers);
+    lay.layer_is_fp8.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+
+    std::vector<Hy4SlotLayerHostView> views((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const auto& w = m.layers[(size_t)l];
+        const bool is_fp8 = !w.swa && m.kv_fp8;
+        lay.layer_is_swa[(size_t)l] = w.swa;
+        lay.layer_is_fp8[(size_t)l] = is_fp8;
+        lay.layer_kv_cap[(size_t)l] = w.kv_cap;
+        auto& v = views[(size_t)l];
+        const size_t kv_elem = is_fp8 ? 1u : 2u;
+        const size_t kv_slot_bytes = (size_t)w.kv_cap * (size_t)lay.kv_stride * kv_elem;
+        uint8_t* kv_ptr = reinterpret_cast<uint8_t*>(w.kv.contents) + (size_t)slot_id * kv_slot_bytes;
+        if (is_fp8) {
+            v.kv_fp8 = kv_ptr;
+            v.kv_scale = reinterpret_cast<float*>(
+                reinterpret_cast<uint8_t*>(w.kv_scale.contents) + (size_t)slot_id * (size_t)w.kv_cap * 2u * sizeof(float));
+        } else {
+            v.kv_bf16 = reinterpret_cast<uint16_t*>(kv_ptr);
+        }
+        if (!w.swa) {
+            v.idx_token_k = reinterpret_cast<uint16_t*>(
+                reinterpret_cast<uint8_t*>(w.idx_ring.contents) + (size_t)slot_id * (size_t)m.token_cap * (size_t)lay.idx_dim * 2u);
+            v.idx_pool_k = reinterpret_cast<uint16_t*>(
+                reinterpret_cast<uint8_t*>(w.idx_pool.contents) + (size_t)slot_id * (size_t)m.max_groups * (size_t)lay.idx_dim * 2u);
+        }
+    }
+    auto& sl = m.slots[(size_t)slot_id];
+    if (!hy4_import_slot_state_host(lay, views, sl.history, valid_len, in)) return false;
+    sl.target_topk_len = 0;
+    clear_slot_vision(slot_id);
+    return true;
 }
 
 bool Hy4FlashModel::preprocess_images(const json::Value& request, std::vector<PreprocessedImage>& images) const {

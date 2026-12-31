@@ -612,6 +612,8 @@ void Hy4FlashModel::allocate_runtime() {
         }
         kv_views_.push_back(upload(kv.data(), kv.size()));
         index_views_.push_back(upload(index.data(), index.size()));
+        host_kv_views_.push_back(std::move(kv));
+        host_index_views_.push_back(std::move(index));
     }
 
     slots_.resize(static_cast<size_t>(max_slots));
@@ -630,6 +632,7 @@ void Hy4FlashModel::allocate_runtime() {
 
 void Hy4FlashModel::load(const std::string& model_path, int max_seq, int max_chunk_in, int n_slots) {
     const auto t0 = std::chrono::steady_clock::now();
+    model_dir_ = model_path;
     if (tp_size > 1) throw std::runtime_error("Hy4Flash ROCm: tensor parallelism is not supported");
     int device = 0;
     hipDeviceProp_t properties{};

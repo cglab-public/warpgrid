@@ -11,6 +11,7 @@
 #include "models/muse_glimmer/cpu_topk64.hpp"
 #include "sampling.hpp"
 #include "speculative_driver.hpp"
+#include "ssd_prefix_cache.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
 #include <charconv>
@@ -285,6 +286,8 @@ class OpenAIServer : public HttpServerBase {
     PapAceConfig default_pap_ace_cfg_;
     bool verbose_ = false;
     bool gumbo_tree_ = false;
+    DeepSeekSsdSlotCache* ssd_slot_cache_ = nullptr;
+    bool ssd_profile_dirty_ = false;
     bool loop_stop_ = true;
     LoopAction loop_action_ = LoopAction::Stop;
     bool loop_nudge_ = false;
@@ -430,6 +433,79 @@ class OpenAIServer : public HttpServerBase {
         std::vector<std::vector<int64_t>> slot_inplace_toks(max_slots);
         std::vector<int> slot_inplace_hwm(max_slots, 0);
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
+        std::vector<bool> slot_inplace_spillable(max_slots, false);
+        auto try_supports_slot_state_spill = [&]() -> bool {
+            if constexpr (requires(const ModelT& m) { { m.supports_slot_state_spill() } -> std::convertible_to<bool>; }) {
+                return model_.supports_slot_state_spill();
+            }
+            return false;
+        };
+        auto try_export_slot_state = [&](int sid, int valid_len, std::vector<uint8_t>& out) -> bool {
+            if constexpr (requires(ModelT& m, int s, int l, std::vector<uint8_t>& o) { { m.export_slot_state(s, l, o) } -> std::convertible_to<bool>; }) {
+                return model_.export_slot_state(sid, valid_len, out);
+            }
+            return false;
+        };
+        auto try_import_slot_state = [&](int sid, int valid_len, const std::vector<uint8_t>& in) -> bool {
+            if constexpr (requires(ModelT& m, int s, int l, const std::vector<uint8_t>& i) { { m.import_slot_state(s, l, i) } -> std::convertible_to<bool>; }) {
+                return model_.import_slot_state(sid, valid_len, in);
+            }
+            return false;
+        };
+        static constexpr int kSsdMinSpillTokens = 1024;
+        static constexpr int kSsdMinGainTokens = 512;
+        const bool ssd_spill_enabled = (use_inplace_cache && ssd_slot_cache_ != nullptr &&
+                                        ssd_slot_cache_->enabled() && try_supports_slot_state_spill());
+        auto publish_runtime_profile = [&]() {
+            RuntimeProfile rp = collect_runtime_profile(model_);
+            if (ssd_slot_cache_ != nullptr && ssd_slot_cache_->enabled()) {
+                rp.ssd_cache_enabled = true;
+                rp.ssd_cache_dirs = ssd_slot_cache_->num_dirs();
+                rp.prefix_snapshots = (int)ssd_slot_cache_->entry_count();
+            }
+            metrics_.set_runtime_profile(rp);
+        };
+        auto try_spill_inplace_slot = [&](int sid, bool sync = false) {
+            if (!ssd_spill_enabled || sid < 0 || sid >= max_slots) return;
+            if (!slot_inplace_spillable[sid]) return;
+            const auto& toks64 = slot_inplace_toks[sid];
+            const int valid_len = (int)toks64.size();
+            if (valid_len < kSsdMinSpillTokens) return;
+            std::vector<int32_t> toks((size_t)valid_len);
+            for (int i = 0; i < valid_len; ++i) {
+                if (toks64[(size_t)i] < 0 || toks64[(size_t)i] > std::numeric_limits<int32_t>::max()) return;
+                toks[(size_t)i] = (int32_t)toks64[(size_t)i];
+            }
+            if (ssd_slot_cache_->has_exact_snapshot(toks)) return;
+            auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> payload;
+            if (!try_export_slot_state(sid, valid_len, payload)) return;
+            const double export_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double payload_mib = (double)payload.size() / (1024.0 * 1024.0);
+            const uint64_t mem_bytes = (uint64_t)toks.size() * sizeof(int32_t) + (uint64_t)payload.size();
+            const uint64_t async_cap = ssd_slot_cache_->max_pending_bytes();
+            if (sync || (async_cap > 0 && mem_bytes > async_cap)) {
+                if (ssd_slot_cache_->save(toks, payload)) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) in %.1f ms\n",
+                            sid, valid_len, payload_mib, ms);
+                    publish_runtime_profile();
+                }
+                return;
+            }
+            ssd_slot_cache_->save_async(
+                std::move(toks), std::move(payload),
+                [this, sid, valid_len, payload_mib, export_ms](bool ok, double io_ms) {
+                    if (ok) {
+                        fprintf(stderr, "[warpgrid-ssd] spilled slot %d: %d tokens (%.1f MiB) async (export %.1f ms, disk %.1f ms)\n",
+                                sid, valid_len, payload_mib, export_ms, io_ms);
+                        std::lock_guard<std::mutex> lk(sched_mu_);
+                        ssd_profile_dirty_ = true;
+                    }
+                });
+        };
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
@@ -452,10 +528,12 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 if (victim < 0) return false;
+                try_spill_inplace_slot(victim, false);
                 prefix_cache.release_slot_blocks(slot_blocks[victim]);
                 slot_inplace_toks[victim].clear();
                 slot_inplace_hwm[victim] = 0;
                 slot_inplace_min_swa[victim] = 0;
+                slot_inplace_spillable[victim] = false;
                 slot_dspark_valid[victim] = false;
                 slot_dspark_start[victim] = -1;
                 slot_dspark_written[victim] = 0;
@@ -723,11 +801,13 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;
                 slot_inplace_min_swa[sid] = 0;
+                slot_inplace_spillable[sid] = false;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_start[sid] = -1;
                 slot_dspark_written[sid] = 0;
             } else {
                 slot_inplace_hwm[sid] = std::max(slot_inplace_hwm[sid], (int)slot_inplace_toks[sid].size());
+                try_spill_inplace_slot(sid, false);
             }
             slot_used[sid] = false;
             metrics_.clear_slot(sid);
@@ -1022,6 +1102,8 @@ class OpenAIServer : public HttpServerBase {
                         slot_blocks[s].clear();
                         slot_inplace_toks[s].clear();
                         slot_inplace_hwm[s] = 0;
+                        slot_inplace_min_swa[s] = 0;
+                        slot_inplace_spillable[s] = false;
                         slot_dspark_valid[s] = false;
                         slot_dspark_written[s] = 0;
                         if constexpr (requires(ModelT& m, int slot) { m.clear_slot_block_table(slot); }) {
@@ -1120,6 +1202,10 @@ class OpenAIServer : public HttpServerBase {
                                 }
                             }
                             hit = std::max(0, best_s_hit);
+                            if (ssd_spill_enabled && pending_[i]->images.empty() && pending_[i]->num_loops == 0) {
+                                int ssd_h = ssd_slot_cache_->peek_best_match(pending_[i]->prompt_ids, kSsdMinSpillTokens);
+                                if (ssd_h > hit) hit = ssd_h;
+                            }
                         } else {
                             hit = prefix_cache.peek_prefix_hit(cview);
                             bool deferred = false;
@@ -1198,13 +1284,74 @@ class OpenAIServer : public HttpServerBase {
                             int need_earliest = (swa > 0) ? std::max(0, inplace_hit - swa) : 0;
                             if (need_earliest < slot_inplace_min_swa[best_slot]) inplace_hit = 0;
                         }
+                        const int ssd_hit = (ssd_spill_enabled && req->images.empty() && req->num_loops == 0)
+                            ? ssd_slot_cache_->peek_best_match(req->prompt_ids, kSsdMinSpillTokens) : 0;
+                        bool restored_ssd = false;
+                        if (ssd_spill_enabled && req->images.empty() && req->num_loops == 0 &&
+                            ssd_hit >= kSsdMinSpillTokens && ssd_hit >= inplace_hit + kSsdMinGainTokens) {
+                            int evict_sid = best_slot;
+                            size_t evict_len = std::numeric_limits<size_t>::max();
+                            for (int s = 0; s < max_slots; ++s) {
+                                if (slot_used[s]) continue;
+                                if (slot_inplace_toks[s].size() < evict_len) {
+                                    evict_len = slot_inplace_toks[s].size();
+                                    evict_sid = s;
+                                }
+                            }
+                            lk.unlock();
+                            try_spill_inplace_slot(evict_sid, false);
+                            auto t_imp0 = std::chrono::steady_clock::now();
+                            std::vector<int32_t> snap_toks;
+                            std::vector<uint8_t> snap_payload;
+                            if (ssd_slot_cache_->load_best_match(req->prompt_ids, snap_toks, snap_payload, kSsdMinSpillTokens) &&
+                                !snap_toks.empty() && snap_toks.size() < req->prompt_ids.size() &&
+                                try_import_slot_state(evict_sid, (int)snap_toks.size(), snap_payload)) {
+                                best_slot = evict_sid;
+                                slot_inplace_toks[best_slot].resize(snap_toks.size());
+                                for (size_t k = 0; k < snap_toks.size(); ++k) {
+                                    slot_inplace_toks[best_slot][k] = static_cast<int64_t>(snap_toks[k]);
+                                }
+                                slot_inplace_hwm[best_slot] = (int)snap_toks.size();
+                                int swa = model_.cfg.sliding_window_size;
+                                slot_inplace_min_swa[best_slot] = (swa > 0 && (int)snap_toks.size() > swa)
+                                    ? ((int)snap_toks.size() - swa) : 0;
+                                slot_inplace_spillable[best_slot] = true;
+                                slot_dspark_valid[best_slot] = false;
+                                slot_dspark_start[best_slot] = -1;
+                                slot_dspark_written[best_slot] = 0;
+                                restored_ssd = true;
+                                double imp_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t_imp0).count();
+                                fprintf(stderr, "[warpgrid-ssd] restored slot %d: %zu/%zu tokens (%.1f MiB) in %.1f ms\n",
+                                        best_slot, snap_toks.size(), req->prompt_ids.size(),
+                                        (double)snap_payload.size() / (1024.0 * 1024.0), imp_ms);
+                            }
+                            lk.lock();
+                        }
+                        if (!restored_ssd && ssd_spill_enabled && slot_inplace_spillable[best_slot] &&
+                            slot_inplace_toks[best_slot].size() >= (size_t)kSsdMinSpillTokens &&
+                            (inplace_hit == 0 || slot_inplace_toks[best_slot].size() > (size_t)inplace_hit + (size_t)kSsdMinGainTokens)) {
+                            lk.unlock();
+                            try_spill_inplace_slot(best_slot, false);
+                            lk.lock();
+                        }
+                        if (req->cancelled.load(std::memory_order_relaxed)) {
+                            admitting_req.reset();
+                            metrics_.on_dequeue();
+                            req->mark_done();
+                            continue;
+                        }
                         slot_used[best_slot] = true;
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
-                        if (inplace_hit > 0) {
+                        if (restored_ssd) {
+                            req->cached_tokens = (int)slot_inplace_toks[best_slot].size();
+                            req->in_place_hit = false;
+                        } else if (inplace_hit > 0) {
                             slot_inplace_hwm[best_slot] = hwm;
                             slot_inplace_toks[best_slot].resize(inplace_hit);
+                            slot_inplace_spillable[best_slot] = (req->images.empty() && req->num_loops == 0);
                             req->cached_tokens = inplace_hit;
                             req->in_place_hit = true;
                         } else {
@@ -1212,11 +1359,16 @@ class OpenAIServer : public HttpServerBase {
                             slot_inplace_toks[best_slot].clear();
                             slot_inplace_hwm[best_slot] = 0;
                             slot_inplace_min_swa[best_slot] = 0;
+                            slot_inplace_spillable[best_slot] = (req->images.empty() && req->num_loops == 0);
                             slot_dspark_valid[best_slot] = false;
                             slot_dspark_start[best_slot] = -1;
                             slot_dspark_written[best_slot] = 0;
                             req->cached_tokens = 0;
                             req->in_place_hit = false;
+                        }
+                        if (ssd_profile_dirty_) {
+                            ssd_profile_dirty_ = false;
+                            publish_runtime_profile();
                         }
                     } else {
                         PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
@@ -5034,7 +5186,13 @@ class OpenAIServer : public HttpServerBase {
 
     void on_before_start() override {
         metrics_.set_vision_enabled(model_.has_vision());
-        metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
+        RuntimeProfile rp = collect_runtime_profile(model_);
+        if (ssd_slot_cache_ != nullptr && ssd_slot_cache_->enabled()) {
+            rp.ssd_cache_enabled = true;
+            rp.ssd_cache_dirs = ssd_slot_cache_->num_dirs();
+            rp.prefix_snapshots = (int)ssd_slot_cache_->entry_count();
+        }
+        metrics_.set_runtime_profile(rp);
         metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
     }
@@ -5049,6 +5207,7 @@ class OpenAIServer : public HttpServerBase {
 
     void on_after_stop() override {
         if (worker_.joinable()) worker_.join();
+        if (ssd_slot_cache_ != nullptr) ssd_slot_cache_->flush();
     }
 
     void log_listening() const override {
@@ -5064,6 +5223,7 @@ class OpenAIServer : public HttpServerBase {
 
 public:
     void set_gumbo_tree(bool v) { gumbo_tree_ = v; }
+    void set_ssd_slot_cache(DeepSeekSsdSlotCache* cache) { ssd_slot_cache_ = cache; }
     OpenAIServer(ModelT& m, Tokenizer& t, std::string name, int port,
                  std::string otlp_endpoint = "", std::string api_key = "",
                  float default_temp = kDefaultTemperature, float default_top_p = kDefaultTopP,
@@ -5122,6 +5282,7 @@ public:
 
     ~OpenAIServer() override {
         shutdown_worker_and_clients(stop_worker_, sched_cv_, worker_);
+        if (ssd_slot_cache_ != nullptr) ssd_slot_cache_->flush();
     }
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {

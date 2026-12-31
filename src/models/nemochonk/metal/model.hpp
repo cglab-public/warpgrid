@@ -4,6 +4,9 @@
 #include "model_backend.hpp"
 #include "models/nemochonk/config.hpp"
 #include "ngram_suffix_drafter.hpp"
+#include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
+#include "ssd_prefix_cache.hpp"
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -46,6 +49,10 @@ public:
     int expert_bank_layer_end = -1;
     std::string moe_nvme_dir;
     std::string rank_cache_dir;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    SsdPrefixCacheStore ssd_cache;
+    std::string model_dir_;
     bool fast_fp8 = false;
     bool head_screen = false;
     bool draft_nvfp4 = false;
@@ -97,7 +104,12 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    bool supports_slot_state_spill() const override;
+    uint64_t slot_state_fingerprint() const override;
+    bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
+    bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool ssd_only_snapshots() const { return false; }
     bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
     bool supports_ragged_prefill() const { return false; }
@@ -194,8 +206,10 @@ public:
         }
     }
     template <typename... Args> void prepare_slot_mrope(Args&&...) {}
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
     void rollback_conv_states_batch(const int32_t* h_lens, const int32_t* h_slots, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile() override;

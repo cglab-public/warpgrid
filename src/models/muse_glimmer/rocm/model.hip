@@ -1,4 +1,6 @@
 #include "models/muse_glimmer/rocm/model.hpp"
+#include "models/muse_glimmer/slot_state_format.hpp"
+#include "hicache_policy.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -235,6 +237,7 @@ MuseGlimmerNvfp4Weight MuseGlimmerModel::load_nvfp4_tensor_sharded(
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
+    model_dir_ = model_dir;
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     logit_softcap_ = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -743,6 +746,232 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
     p.vram_total_mib = vram_total_mib_;
     p.unified_memory = unified_memory_;
     p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache_enabled();
+}
+
+bool MuseGlimmerModel::supports_slot_state_spill() const {
+    return tp_size == 1 && !pp_cfg.enabled() && !layers.empty() && !slots.empty() && kv_dtype == GqaKvDtype::BF16;
+}
+
+uint64_t MuseGlimmerModel::slot_state_fingerprint() const {
+    Sha256Hasher sha;
+    const char* tag = "muse_glimmer_rocm_slot_v1";
+    sha.update(tag, std::strlen(tag));
+    if (!model_dir_.empty()) hicache_hash_checkpoint_files(sha, model_dir_);
+    if (kvqsa_loaded_ && !kvqsa_cfg.dir.empty()) {
+        hicache_hash_checkpoint_files(sha, kvqsa_cfg.dir);
+    }
+    const uint64_t meta[] = {
+        (uint64_t)cfg.vocab_size,
+        (uint64_t)cfg.hidden_size,
+        (uint64_t)cfg.num_hidden_layers,
+        (uint64_t)cfg.num_attention_heads,
+        (uint64_t)cfg.num_key_value_heads,
+        (uint64_t)cfg.head_dim,
+        (uint64_t)cfg.sliding_window,
+        (uint64_t)(kv_int2 ? 1u : 0u),
+        (uint64_t)(kvqsa_loaded_ ? 1u : 0u),
+        (uint64_t)kvqsa_cfg.effective_ratio(),
+        (uint64_t)kvqsa_cfg.idx_dim,
+        (uint64_t)kvqsa_cfg.idx_heads,
+        (uint64_t)kvqsa_cfg.top_k,
+        (uint64_t)kvqsa_cfg.pin_recent,
+    };
+    sha.update(meta, sizeof(meta));
+    return sha.finalize_u64();
+}
+
+bool MuseGlimmerModel::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    MuseGlimmerSlotStateLayout lay{};
+    lay.num_layers = (int)layers.size();
+    lay.kv_heads = Hkv;
+    lay.head_dim = cfg.head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.kv_int2 = kv_int2;
+    lay.kvqsa_enabled = kvqsa_loaded_;
+    lay.kvqsa_ratio = kvqsa_cfg.effective_ratio();
+    lay.kvqsa_idx_dim = kvqsa_cfg.idx_dim;
+    lay.kvqsa_max_blocks = kvqsa_max_blocks_;
+    lay.layer_is_sliding.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    lay.layer_has_kvqsa.resize((size_t)lay.num_layers);
+    lay.layer_uses_pinforge.resize((size_t)lay.num_layers);
+    const auto& sl = slots[(size_t)slot_id];
+    for (int l = 0; l < lay.num_layers; ++l) {
+        lay.layer_is_sliding[(size_t)l] = layers[(size_t)l].is_sliding;
+        lay.layer_kv_cap[(size_t)l] = layers[(size_t)l].kv_cap;
+        lay.layer_has_kvqsa[(size_t)l] = layers[(size_t)l].has_kvqsa;
+        lay.layer_uses_pinforge[(size_t)l] = ((size_t)l < sl.k_caches_i2.size() && sl.k_caches_i2[(size_t)l] != nullptr);
+    }
+    const size_t total = mg_slot_state_compute_bytes(lay, valid_len);
+    if (total == 0) return false;
+
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    MuseGlimmerSlotStateHeader hdr{};
+    hdr.valid_len = (uint32_t)valid_len;
+    hdr.num_layers = (uint32_t)lay.num_layers;
+    hdr.kv_heads = (uint32_t)lay.kv_heads;
+    hdr.head_dim = (uint32_t)lay.head_dim;
+    hdr.sliding_window = (uint32_t)lay.sliding_window;
+    hdr.kvqsa_ratio = lay.kvqsa_enabled ? (uint32_t)lay.kvqsa_ratio : 0u;
+    hdr.kvqsa_idx_dim = lay.kvqsa_enabled ? (uint32_t)lay.kvqsa_idx_dim : 0u;
+    hdr.flags = (lay.kv_int2 ? kMgSlotFlagKvInt2 : 0u) | (lay.kvqsa_enabled ? kMgSlotFlagKvqsa : 0u);
+
+    out.resize(total);
+    size_t off = 0;
+    std::memcpy(out.data() + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    auto copy_ring_d2h = [&](const void* dev_base, size_t start_pos, size_t count, size_t cap, size_t row_bytes) {
+        if (count == 0 || row_bytes == 0 || cap == 0) return;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(dev_base);
+        const size_t r0 = start_pos % cap;
+        const size_t first = std::min(count, cap - r0);
+        MG_CHECK_HIP(hipMemcpy(out.data() + off, p + r0 * row_bytes, first * row_bytes, hipMemcpyDeviceToHost));
+        off += first * row_bytes;
+        if (first < count) {
+            const size_t rem = count - first;
+            MG_CHECK_HIP(hipMemcpy(out.data() + off, p, rem * row_bytes, hipMemcpyDeviceToHost));
+            off += rem * row_bytes;
+        }
+    };
+
+    const size_t kv_row_bytes = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+    const size_t i2_row_bytes = (size_t)Hkv * 32u;
+    const size_t sc_row_bytes = (size_t)Hkv * sizeof(uint16_t);
+    const size_t mu_bytes = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const size_t cap = (size_t)lay.layer_kv_cap[(size_t)l];
+        uint32_t start = 0u, rows = (uint32_t)valid_len;
+        if (lay.layer_is_sliding[(size_t)l]) {
+            mg_slot_swa_window(lay.sliding_window, lay.layer_kv_cap[(size_t)l], valid_len, start, rows);
+        }
+        if (lay.layer_uses_pinforge[(size_t)l]) {
+            copy_ring_d2h(sl.k_caches_i2[(size_t)l], start, rows, cap, i2_row_bytes);
+            copy_ring_d2h(sl.v_caches_i2[(size_t)l], start, rows, cap, i2_row_bytes);
+            copy_ring_d2h(sl.k_scales_i2[(size_t)l], start, rows, cap, sc_row_bytes);
+            copy_ring_d2h(sl.v_scales_i2[(size_t)l], start, rows, cap, sc_row_bytes);
+            MG_CHECK_HIP(hipMemcpy(out.data() + off, sl.mu_k_i2[(size_t)l], mu_bytes, hipMemcpyDeviceToHost));
+            off += mu_bytes;
+        } else {
+            if (!sl.k_caches[(size_t)l] || !sl.v_caches[(size_t)l]) return false;
+            copy_ring_d2h(sl.k_caches[(size_t)l], start, rows, cap, kv_row_bytes);
+            copy_ring_d2h(sl.v_caches[(size_t)l], start, rows, cap, kv_row_bytes);
+            if (lay.kvqsa_enabled && lay.layer_has_kvqsa[(size_t)l]) {
+                const size_t tb = (size_t)lay.kvqsa_ratio * (size_t)lay.kvqsa_idx_dim * sizeof(uint16_t);
+                const size_t n_blks = std::min((size_t)lay.kvqsa_max_blocks, (size_t)(valid_len / lay.kvqsa_ratio));
+                const size_t bb = n_blks * (size_t)lay.kvqsa_idx_dim * sizeof(uint16_t);
+                MG_CHECK_HIP(hipMemcpy(out.data() + off, sl.kvqsa_k_tails[(size_t)l], tb, hipMemcpyDeviceToHost));
+                off += tb;
+                if (bb > 0) {
+                    MG_CHECK_HIP(hipMemcpy(out.data() + off, sl.kvqsa_blk_caches[(size_t)l], bb, hipMemcpyDeviceToHost));
+                    off += bb;
+                }
+            }
+        }
+    }
+    return off == total;
+}
+
+bool MuseGlimmerModel::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    MuseGlimmerSlotStateLayout lay{};
+    lay.num_layers = (int)layers.size();
+    lay.kv_heads = Hkv;
+    lay.head_dim = cfg.head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.kv_int2 = kv_int2;
+    lay.kvqsa_enabled = kvqsa_loaded_;
+    lay.kvqsa_ratio = kvqsa_cfg.effective_ratio();
+    lay.kvqsa_idx_dim = kvqsa_cfg.idx_dim;
+    lay.kvqsa_max_blocks = kvqsa_max_blocks_;
+    lay.layer_is_sliding.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    lay.layer_has_kvqsa.resize((size_t)lay.num_layers);
+    lay.layer_uses_pinforge.resize((size_t)lay.num_layers);
+    auto& sl = slots[(size_t)slot_id];
+    for (int l = 0; l < lay.num_layers; ++l) {
+        lay.layer_is_sliding[(size_t)l] = layers[(size_t)l].is_sliding;
+        lay.layer_kv_cap[(size_t)l] = layers[(size_t)l].kv_cap;
+        lay.layer_has_kvqsa[(size_t)l] = layers[(size_t)l].has_kvqsa;
+        lay.layer_uses_pinforge[(size_t)l] = ((size_t)l < sl.k_caches_i2.size() && sl.k_caches_i2[(size_t)l] != nullptr);
+    }
+    if (!mg_validate_slot_state(lay, valid_len, in)) return false;
+
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    size_t off = sizeof(MuseGlimmerSlotStateHeader);
+
+    auto copy_ring_h2d = [&](void* dev_base, size_t start_pos, size_t count, size_t cap, size_t row_bytes) {
+        if (count == 0 || row_bytes == 0 || cap == 0) return;
+        uint8_t* p = reinterpret_cast<uint8_t*>(dev_base);
+        const size_t r0 = start_pos % cap;
+        const size_t first = std::min(count, cap - r0);
+        MG_CHECK_HIP(hipMemcpyAsync(p + r0 * row_bytes, in.data() + off, first * row_bytes, hipMemcpyHostToDevice, stream));
+        off += first * row_bytes;
+        if (first < count) {
+            const size_t rem = count - first;
+            MG_CHECK_HIP(hipMemcpyAsync(p, in.data() + off, rem * row_bytes, hipMemcpyHostToDevice, stream));
+            off += rem * row_bytes;
+        }
+    };
+
+    const size_t kv_row_bytes = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+    const size_t i2_row_bytes = (size_t)Hkv * 32u;
+    const size_t sc_row_bytes = (size_t)Hkv * sizeof(uint16_t);
+    const size_t mu_bytes = (size_t)Hkv * (size_t)cfg.head_dim * sizeof(uint16_t);
+
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const size_t cap = (size_t)lay.layer_kv_cap[(size_t)l];
+        uint32_t start = 0u, rows = (uint32_t)valid_len;
+        if (lay.layer_is_sliding[(size_t)l]) {
+            mg_slot_swa_window(lay.sliding_window, lay.layer_kv_cap[(size_t)l], valid_len, start, rows);
+        }
+        if (lay.layer_uses_pinforge[(size_t)l]) {
+            copy_ring_h2d(sl.k_caches_i2[(size_t)l], start, rows, cap, i2_row_bytes);
+            copy_ring_h2d(sl.v_caches_i2[(size_t)l], start, rows, cap, i2_row_bytes);
+            copy_ring_h2d(sl.k_scales_i2[(size_t)l], start, rows, cap, sc_row_bytes);
+            copy_ring_h2d(sl.v_scales_i2[(size_t)l], start, rows, cap, sc_row_bytes);
+            MG_CHECK_HIP(hipMemcpyAsync(sl.mu_k_i2[(size_t)l], in.data() + off, mu_bytes, hipMemcpyHostToDevice, stream));
+            off += mu_bytes;
+        } else {
+            if (!sl.k_caches[(size_t)l] || !sl.v_caches[(size_t)l]) return false;
+            copy_ring_h2d(sl.k_caches[(size_t)l], start, rows, cap, kv_row_bytes);
+            copy_ring_h2d(sl.v_caches[(size_t)l], start, rows, cap, kv_row_bytes);
+            if (lay.kvqsa_enabled && lay.layer_has_kvqsa[(size_t)l]) {
+                const size_t tb = (size_t)lay.kvqsa_ratio * (size_t)lay.kvqsa_idx_dim * sizeof(uint16_t);
+                const size_t n_blks = std::min((size_t)lay.kvqsa_max_blocks, (size_t)(valid_len / lay.kvqsa_ratio));
+                const size_t bb = n_blks * (size_t)lay.kvqsa_idx_dim * sizeof(uint16_t);
+                MG_CHECK_HIP(hipMemcpyAsync(sl.kvqsa_k_tails[(size_t)l], in.data() + off, tb, hipMemcpyHostToDevice, stream));
+                off += tb;
+                if (bb > 0) {
+                    MG_CHECK_HIP(hipMemcpyAsync(sl.kvqsa_blk_caches[(size_t)l], in.data() + off, bb, hipMemcpyHostToDevice, stream));
+                    off += bb;
+                }
+            }
+        }
+    }
+    MG_CHECK_HIP(hipStreamSynchronize(stream));
+    clear_slot_vision(slot_id);
+    if (slot_id < (int)slot_tok_history.size()) slot_tok_history[(size_t)slot_id].clear();
+    if (slot_id < (int)slot_tok_history_valid.size()) slot_tok_history_valid[(size_t)slot_id] = false;
+    if (slot_id < (int)slot_has_cached_vision.size()) slot_has_cached_vision[(size_t)slot_id] = false;
+    if (slot_id < (int)slot_ngram_hist.size()) slot_ngram_hist[(size_t)slot_id].clear();
+    if (slot_id < (int)slot_ngram_gate.size()) slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
+    if (slot_id < (int)df2_precommitted_len.size()) df2_precommitted_len[(size_t)slot_id] = 0;
+    if (slot_id < (int)kvqsa_snap_valid_.size()) kvqsa_snap_valid_[(size_t)slot_id] = false;
+    return off == in.size();
 }
 
 bool MuseGlimmerModel::load_pp_layer_range(

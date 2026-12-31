@@ -244,6 +244,9 @@ public:
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
     bool disable_vision = false;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    std::string model_dir_;
     KvqsaConfig kvqsa_cfg;
     bool kvqsa_loaded_ = false;
     int kvqsa_max_blocks_ = 0;
@@ -514,7 +517,11 @@ public:
     void clear_slot_vision(int slot_id) override;
     int vision_patch_size() const { return vis.loaded ? vis.cfg.patch_size : 14; }
     int vision_merge_size() const { return vis.loaded ? vis.cfg.merge_size : 2; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return !ssd_cache_dir.empty(); }
+    bool supports_slot_state_spill() const override;
+    uint64_t slot_state_fingerprint() const override;
+    bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
+    bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const override { return (df2.loaded || (spec_ngram && draft_k > 0)) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }

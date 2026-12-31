@@ -3,7 +3,9 @@
 #include <dispatch/dispatch.h>
 #include "dflash2/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/slot_state_format.hpp"
 #include "models/muse_glimmer/vision.hpp"
+#include "hicache_policy.hpp"
 #include "pinforge_kv.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
@@ -2673,6 +2675,7 @@ MuseGlimmerModel::~MuseGlimmerModel() = default;
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
+    model_dir_ = model_dir;
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -3334,6 +3337,159 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
     p.vram_total_mib = impl_->vram_total_mib;
     p.unified_memory = true;
     p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache_enabled();
+}
+
+bool MuseGlimmerModel::supports_slot_state_spill() const {
+    return tp_size == 1 && !pp_cfg.enabled() && impl_ && !impl_->layers.empty() && impl_->kv_dtype == GqaKvDtype::BF16;
+}
+
+uint64_t MuseGlimmerModel::slot_state_fingerprint() const {
+    Sha256Hasher sha;
+    const char* tag = "muse_glimmer_metal_slot_v1";
+    sha.update(tag, std::strlen(tag));
+    if (!model_dir_.empty()) hicache_hash_checkpoint_files(sha, model_dir_);
+    if (impl_ && impl_->kvqsa_loaded && !impl_->kvqsa_cfg_active.dir.empty()) {
+        hicache_hash_checkpoint_files(sha, impl_->kvqsa_cfg_active.dir);
+    }
+    const uint64_t meta[] = {
+        (uint64_t)cfg.vocab_size,
+        (uint64_t)cfg.hidden_size,
+        (uint64_t)cfg.num_hidden_layers,
+        (uint64_t)cfg.num_attention_heads,
+        (uint64_t)cfg.num_key_value_heads,
+        (uint64_t)cfg.head_dim,
+        (uint64_t)cfg.sliding_window,
+        (uint64_t)(impl_ && impl_->kv_int2 ? 1u : 0u),
+        (uint64_t)(impl_ && impl_->kvqsa_loaded ? 1u : 0u),
+        (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.effective_ratio() : 0),
+        (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.idx_dim : 0),
+        (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.idx_heads : 0),
+        (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.top_k : 0),
+        (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.pin_recent : 0),
+    };
+    sha.update(meta, sizeof(meta));
+    return sha.finalize_u64();
+}
+
+bool MuseGlimmerModel::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    MuseGlimmerSlotStateLayout lay{};
+    lay.num_layers = (int)impl_->layers.size();
+    lay.kv_heads = cfg.num_key_value_heads;
+    lay.head_dim = cfg.head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.kv_int2 = impl_->kv_int2;
+    lay.kvqsa_enabled = impl_->kvqsa_loaded;
+    lay.kvqsa_ratio = impl_->kvqsa_cfg_active.effective_ratio();
+    lay.kvqsa_idx_dim = impl_->kvqsa_cfg_active.idx_dim;
+    lay.kvqsa_max_blocks = impl_->kvqsa_max_blocks;
+    lay.layer_is_sliding.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    lay.layer_has_kvqsa.resize((size_t)lay.num_layers);
+    lay.layer_uses_pinforge.resize((size_t)lay.num_layers);
+
+    std::vector<MuseGlimmerSlotLayerHostView> views((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const auto& lw = impl_->layers[(size_t)l];
+        lay.layer_is_sliding[(size_t)l] = lw.is_sliding;
+        lay.layer_kv_cap[(size_t)l] = (int)lw.kv_cap;
+        lay.layer_has_kvqsa[(size_t)l] = lw.has_kvqsa;
+        lay.layer_uses_pinforge[(size_t)l] = lw.uses_pinforge;
+        auto& v = views[(size_t)l];
+        if (lw.uses_pinforge) {
+            if (lw.k_cache_i2 == nil || lw.v_cache_i2 == nil ||
+                lw.k_scale_i2 == nil || lw.v_scale_i2 == nil || lw.mu_k == nil) return false;
+            const size_t pbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgePackedBytesPerTokHead;
+            const size_t sbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgeScaleBytesPerTokHead;
+            const size_t mbytes = (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * sizeof(uint16_t);
+            v.k_i2 = reinterpret_cast<uint8_t*>(lw.k_cache_i2.contents) + (size_t)slot_id * pbytes;
+            v.v_i2 = reinterpret_cast<uint8_t*>(lw.v_cache_i2.contents) + (size_t)slot_id * pbytes;
+            v.k_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.k_scale_i2.contents) + (size_t)slot_id * sbytes);
+            v.v_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.v_scale_i2.contents) + (size_t)slot_id * sbytes);
+            v.mu_k = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.mu_k.contents) + (size_t)slot_id * mbytes);
+        } else {
+            if (lw.k_cache == nil || lw.v_cache == nil) return false;
+            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+            v.k_bf16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.k_cache.contents) + (size_t)slot_id * slot_bytes);
+            v.v_bf16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.v_cache.contents) + (size_t)slot_id * slot_bytes);
+            if (impl_->kvqsa_loaded && lw.has_kvqsa) {
+                if (lw.kvqsa_k_tail == nil || lw.kvqsa_blk_cache == nil) return false;
+                const size_t tb = (size_t)lay.kvqsa_ratio * (size_t)lay.kvqsa_idx_dim * 2u;
+                const size_t bb = (size_t)lay.kvqsa_max_blocks * (size_t)lay.kvqsa_idx_dim * 2u;
+                v.kvqsa_k_tail = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.kvqsa_k_tail.contents) + (size_t)slot_id * tb);
+                v.kvqsa_blk_cache = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.kvqsa_blk_cache.contents) + (size_t)slot_id * bb);
+            }
+        }
+    }
+    return mg_export_slot_state_host(lay, views, valid_len, out);
+}
+
+bool MuseGlimmerModel::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    MuseGlimmerSlotStateLayout lay{};
+    lay.num_layers = (int)impl_->layers.size();
+    lay.kv_heads = cfg.num_key_value_heads;
+    lay.head_dim = cfg.head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.kv_int2 = impl_->kv_int2;
+    lay.kvqsa_enabled = impl_->kvqsa_loaded;
+    lay.kvqsa_ratio = impl_->kvqsa_cfg_active.effective_ratio();
+    lay.kvqsa_idx_dim = impl_->kvqsa_cfg_active.idx_dim;
+    lay.kvqsa_max_blocks = impl_->kvqsa_max_blocks;
+    lay.layer_is_sliding.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    lay.layer_has_kvqsa.resize((size_t)lay.num_layers);
+    lay.layer_uses_pinforge.resize((size_t)lay.num_layers);
+
+    std::vector<MuseGlimmerSlotLayerHostView> views((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const auto& lw = impl_->layers[(size_t)l];
+        lay.layer_is_sliding[(size_t)l] = lw.is_sliding;
+        lay.layer_kv_cap[(size_t)l] = (int)lw.kv_cap;
+        lay.layer_has_kvqsa[(size_t)l] = lw.has_kvqsa;
+        lay.layer_uses_pinforge[(size_t)l] = lw.uses_pinforge;
+        auto& v = views[(size_t)l];
+        if (lw.uses_pinforge) {
+            if (lw.k_cache_i2 == nil || lw.v_cache_i2 == nil ||
+                lw.k_scale_i2 == nil || lw.v_scale_i2 == nil || lw.mu_k == nil) return false;
+            const size_t pbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgePackedBytesPerTokHead;
+            const size_t sbytes = (size_t)lw.pf_slot_tok_stride * (size_t)kPinForgeScaleBytesPerTokHead;
+            const size_t mbytes = (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * sizeof(uint16_t);
+            v.k_i2 = reinterpret_cast<uint8_t*>(lw.k_cache_i2.contents) + (size_t)slot_id * pbytes;
+            v.v_i2 = reinterpret_cast<uint8_t*>(lw.v_cache_i2.contents) + (size_t)slot_id * pbytes;
+            v.k_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.k_scale_i2.contents) + (size_t)slot_id * sbytes);
+            v.v_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.v_scale_i2.contents) + (size_t)slot_id * sbytes);
+            v.mu_k = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.mu_k.contents) + (size_t)slot_id * mbytes);
+        } else {
+            if (lw.k_cache == nil || lw.v_cache == nil) return false;
+            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+            v.k_bf16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.k_cache.contents) + (size_t)slot_id * slot_bytes);
+            v.v_bf16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.v_cache.contents) + (size_t)slot_id * slot_bytes);
+            if (impl_->kvqsa_loaded && lw.has_kvqsa) {
+                if (lw.kvqsa_k_tail == nil || lw.kvqsa_blk_cache == nil) return false;
+                const size_t tb = (size_t)lay.kvqsa_ratio * (size_t)lay.kvqsa_idx_dim * 2u;
+                const size_t bb = (size_t)lay.kvqsa_max_blocks * (size_t)lay.kvqsa_idx_dim * 2u;
+                v.kvqsa_k_tail = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.kvqsa_k_tail.contents) + (size_t)slot_id * tb);
+                v.kvqsa_blk_cache = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(lw.kvqsa_blk_cache.contents) + (size_t)slot_id * bb);
+            }
+        }
+    }
+    if (!mg_import_slot_state_host(lay, views, valid_len, in)) return false;
+    clear_slot_vision(slot_id);
+    if (slot_id < (int)impl_->slot_ngram_hist.size()) impl_->slot_ngram_hist[(size_t)slot_id].clear();
+    if (slot_id < (int)impl_->slot_ngram_gate.size()) impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
+    if (slot_id < (int)impl_->df2_precommitted_len.size()) impl_->df2_precommitted_len[(size_t)slot_id] = 0;
+    if (slot_id < (int)impl_->kvqsa_snap_valid.size()) impl_->kvqsa_snap_valid[(size_t)slot_id] = false;
+    return true;
 }
 
 void MuseGlimmerModel::reset_cache(int slot_id) {

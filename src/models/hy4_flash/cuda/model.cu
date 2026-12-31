@@ -1,4 +1,6 @@
 #include "models/hy4_flash/cuda/kernels.cuh"
+#include "models/hy4_flash/slot_state_format.hpp"
+#include "hicache_policy.hpp"
 #include "models/hy4_flash/cuda/shared_attention.cuh"
 #include "models/hy4_flash/cuda/loader.cuh"
 #include "models/hy4_flash/cuda/dfly.cuh"
@@ -1113,6 +1115,220 @@ void Hy4FlashModel::reset_cache(int slot_id) {
         bcast_tp_cmd(cmd);
     }
     execute_reset_cache_local(slot_id);
+}
+
+void Hy4FlashModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.kv_format = kv_fp8 ? "FP8" : "BF16";
+    p.weight_format = quant_format;
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache_enabled();
+}
+
+bool Hy4FlashModel::supports_slot_state_spill() const {
+    return tp_size == 1 && !layers.empty() && !slots.empty();
+}
+
+uint64_t Hy4FlashModel::slot_state_fingerprint() const {
+    Sha256Hasher sha;
+    const char* tag = "hy4_flash_cuda_slot_v1";
+    sha.update(tag, std::strlen(tag));
+    if (!model_dir.empty()) hicache_hash_checkpoint_files(sha, model_dir);
+    const uint64_t meta[] = {
+        (uint64_t)cfg.vocab_size,
+        (uint64_t)cfg.hidden_size,
+        (uint64_t)cfg.num_hidden_layers,
+        (uint64_t)cfg.kv_lora_rank,
+        (uint64_t)cfg.qk_rope_head_dim,
+        (uint64_t)cfg.sliding_window,
+        (uint64_t)cfg.compressed_indexer_head_dim,
+        (uint64_t)cfg.compressed_indexer_compress_ratio,
+        (uint64_t)(kv_fp8 ? 1u : 0u),
+    };
+    sha.update(meta, sizeof(meta));
+    return sha.finalize_u64();
+}
+
+bool Hy4FlashModel::export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    const int ratio = cfg.compressed_indexer_compress_ratio;
+    const int max_groups = (max_seq_len + ratio - 1) / ratio;
+    Hy4SlotStateLayout lay{};
+    lay.num_layers = cfg.num_hidden_layers;
+    lay.kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.idx_dim = cfg.compressed_indexer_head_dim;
+    lay.idx_compress_ratio = ratio;
+    lay.idx_token_cap = idx_token_k_cap;
+    lay.idx_pool_cap = std::max(1, max_groups);
+    lay.layer_is_swa.resize((size_t)lay.num_layers);
+    lay.layer_is_fp8.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        lay.layer_is_swa[(size_t)l] = cfg.is_swa_layer(l);
+        lay.layer_is_fp8[(size_t)l] = layer_uses_fp8_kv(l);
+        lay.layer_kv_cap[(size_t)l] = layer_kv_cap[(size_t)l];
+    }
+    const size_t total = hy4_slot_state_compute_bytes(lay, valid_len);
+    if (total == 0) return false;
+
+    hy4_cuda_check(cudaStreamSynchronize(stream), "hy4_export_sync");
+    const auto& sl = slots[(size_t)slot_id];
+
+    Hy4SlotStateHeader hdr{};
+    hdr.valid_len = (uint32_t)valid_len;
+    hdr.num_layers = (uint32_t)lay.num_layers;
+    hdr.kv_stride = (uint32_t)lay.kv_stride;
+    hdr.sliding_window = (uint32_t)lay.sliding_window;
+    hdr.idx_dim = (uint32_t)lay.idx_dim;
+    hdr.idx_compress_ratio = (uint32_t)lay.idx_compress_ratio;
+    hdr.idx_token_cap = (uint32_t)lay.idx_token_cap;
+    hdr.fp8_layer_mask = hy4_fp8_layer_mask(lay);
+
+    out.resize(total);
+    size_t off = 0;
+    std::memcpy(out.data() + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    const size_t copy_toks = std::min(sl.token_history.size(), (size_t)valid_len);
+    if (copy_toks > 0) std::memcpy(out.data() + off, sl.token_history.data(), copy_toks * sizeof(int32_t));
+    if (copy_toks < (size_t)valid_len) {
+        std::memset(out.data() + off + copy_toks * sizeof(int32_t), 0, ((size_t)valid_len - copy_toks) * sizeof(int32_t));
+    }
+    off += (size_t)valid_len * sizeof(int32_t);
+
+    auto copy_ring_d2h = [&](const void* dev_base, size_t start_pos, size_t count, size_t cap, size_t row_bytes) {
+        if (count == 0 || row_bytes == 0 || cap == 0) return;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(dev_base);
+        const size_t r0 = start_pos % cap;
+        const size_t first = std::min(count, cap - r0);
+        hy4_cuda_check(cudaMemcpy(out.data() + off, p + r0 * row_bytes, first * row_bytes, cudaMemcpyDeviceToHost), "hy4_exp_d2h_a");
+        off += first * row_bytes;
+        if (first < count) {
+            const size_t rem = count - first;
+            hy4_cuda_check(cudaMemcpy(out.data() + off, p, rem * row_bytes, cudaMemcpyDeviceToHost), "hy4_exp_d2h_b");
+            off += rem * row_bytes;
+        }
+    };
+
+    const size_t bf16_row = (size_t)lay.kv_stride * sizeof(uint16_t);
+    const size_t fp8_row = (size_t)lay.kv_stride * sizeof(uint8_t);
+    const size_t sc_row = 2u * sizeof(float);
+    const size_t idx_row = (size_t)lay.idx_dim * sizeof(uint16_t);
+    const size_t tok_rows = (lay.idx_token_cap > 0) ? (size_t)std::min(valid_len, lay.idx_token_cap) : 0u;
+    const size_t tok_start = (size_t)valid_len - tok_rows;
+    const size_t n_pools = std::min((size_t)lay.idx_pool_cap, (size_t)(valid_len / lay.idx_compress_ratio));
+
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const size_t cap = (size_t)lay.layer_kv_cap[(size_t)l];
+        uint32_t start = 0u, rows = (uint32_t)valid_len;
+        if (lay.layer_is_swa[(size_t)l]) {
+            hy4_slot_window(lay.sliding_window, lay.layer_kv_cap[(size_t)l], valid_len, start, rows);
+        }
+        if (lay.layer_is_fp8[(size_t)l]) {
+            copy_ring_d2h(sl.kv_cache_fp8[(size_t)l], start, rows, cap, fp8_row);
+            copy_ring_d2h(sl.kv_scale[(size_t)l], start, rows, cap, sc_row);
+        } else {
+            copy_ring_d2h(sl.kv_cache[(size_t)l], start, rows, cap, bf16_row);
+        }
+        if (!lay.layer_is_swa[(size_t)l]) {
+            if (tok_rows > 0) {
+                copy_ring_d2h(sl.idx_token_k_cache[(size_t)l], tok_start, tok_rows, (size_t)lay.idx_token_cap, idx_row);
+            }
+            if (n_pools > 0) {
+                hy4_cuda_check(cudaMemcpy(out.data() + off, sl.idx_pool_k_cache[(size_t)l], n_pools * idx_row, cudaMemcpyDeviceToHost), "hy4_exp_pool");
+                off += n_pools * idx_row;
+            }
+        }
+    }
+    return off == total;
+}
+
+bool Hy4FlashModel::import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) {
+    if (!supports_slot_state_spill() || slot_id < 0 || slot_id >= max_slots ||
+        valid_len <= 0 || valid_len > max_seq_len) {
+        return false;
+    }
+    const int ratio = cfg.compressed_indexer_compress_ratio;
+    const int max_groups = (max_seq_len + ratio - 1) / ratio;
+    Hy4SlotStateLayout lay{};
+    lay.num_layers = cfg.num_hidden_layers;
+    lay.kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+    lay.sliding_window = cfg.sliding_window;
+    lay.max_seq_len = max_seq_len;
+    lay.idx_dim = cfg.compressed_indexer_head_dim;
+    lay.idx_compress_ratio = ratio;
+    lay.idx_token_cap = idx_token_k_cap;
+    lay.idx_pool_cap = std::max(1, max_groups);
+    lay.layer_is_swa.resize((size_t)lay.num_layers);
+    lay.layer_is_fp8.resize((size_t)lay.num_layers);
+    lay.layer_kv_cap.resize((size_t)lay.num_layers);
+    for (int l = 0; l < lay.num_layers; ++l) {
+        lay.layer_is_swa[(size_t)l] = cfg.is_swa_layer(l);
+        lay.layer_is_fp8[(size_t)l] = layer_uses_fp8_kv(l);
+        lay.layer_kv_cap[(size_t)l] = layer_kv_cap[(size_t)l];
+    }
+    if (!hy4_validate_slot_state(lay, valid_len, in)) return false;
+
+    hy4_cuda_check(cudaStreamSynchronize(stream), "hy4_import_sync");
+    auto& sl = slots[(size_t)slot_id];
+    size_t off = sizeof(Hy4SlotStateHeader);
+    sl.token_history.resize((size_t)valid_len);
+    std::memcpy(sl.token_history.data(), in.data() + off, (size_t)valid_len * sizeof(int32_t));
+    off += (size_t)valid_len * sizeof(int32_t);
+
+    auto copy_ring_h2d = [&](void* dev_base, size_t start_pos, size_t count, size_t cap, size_t row_bytes) {
+        if (count == 0 || row_bytes == 0 || cap == 0) return;
+        uint8_t* p = reinterpret_cast<uint8_t*>(dev_base);
+        const size_t r0 = start_pos % cap;
+        const size_t first = std::min(count, cap - r0);
+        hy4_cuda_check(cudaMemcpyAsync(p + r0 * row_bytes, in.data() + off, first * row_bytes, cudaMemcpyHostToDevice, stream), "hy4_imp_h2d_a");
+        off += first * row_bytes;
+        if (first < count) {
+            const size_t rem = count - first;
+            hy4_cuda_check(cudaMemcpyAsync(p, in.data() + off, rem * row_bytes, cudaMemcpyHostToDevice, stream), "hy4_imp_h2d_b");
+            off += rem * row_bytes;
+        }
+    };
+
+    const size_t bf16_row = (size_t)lay.kv_stride * sizeof(uint16_t);
+    const size_t fp8_row = (size_t)lay.kv_stride * sizeof(uint8_t);
+    const size_t sc_row = 2u * sizeof(float);
+    const size_t idx_row = (size_t)lay.idx_dim * sizeof(uint16_t);
+    const size_t tok_rows = (lay.idx_token_cap > 0) ? (size_t)std::min(valid_len, lay.idx_token_cap) : 0u;
+    const size_t tok_start = (size_t)valid_len - tok_rows;
+    const size_t n_pools = std::min((size_t)lay.idx_pool_cap, (size_t)(valid_len / lay.idx_compress_ratio));
+
+    for (int l = 0; l < lay.num_layers; ++l) {
+        const size_t cap = (size_t)lay.layer_kv_cap[(size_t)l];
+        uint32_t start = 0u, rows = (uint32_t)valid_len;
+        if (lay.layer_is_swa[(size_t)l]) {
+            hy4_slot_window(lay.sliding_window, lay.layer_kv_cap[(size_t)l], valid_len, start, rows);
+        }
+        if (lay.layer_is_fp8[(size_t)l]) {
+            copy_ring_h2d(sl.kv_cache_fp8[(size_t)l], start, rows, cap, fp8_row);
+            copy_ring_h2d(sl.kv_scale[(size_t)l], start, rows, cap, sc_row);
+        } else {
+            copy_ring_h2d(sl.kv_cache[(size_t)l], start, rows, cap, bf16_row);
+        }
+        if (!lay.layer_is_swa[(size_t)l]) {
+            if (tok_rows > 0) {
+                copy_ring_h2d(sl.idx_token_k_cache[(size_t)l], tok_start, tok_rows, (size_t)lay.idx_token_cap, idx_row);
+            }
+            if (n_pools > 0) {
+                hy4_cuda_check(cudaMemcpyAsync(sl.idx_pool_k_cache[(size_t)l], in.data() + off, n_pools * idx_row, cudaMemcpyHostToDevice, stream), "hy4_imp_pool");
+                off += n_pools * idx_row;
+            }
+        }
+    }
+    hy4_cuda_check(cudaStreamSynchronize(stream), "hy4_import_done");
+    sl.seq_len = valid_len;
+    clear_slot_vision(slot_id);
+    std::fill(sl.dfly_target_topk_len.begin(), sl.dfly_target_topk_len.end(), 0);
+    return off == in.size();
 }
 
 void Hy4FlashModel::run_forward_decode_m1(int32_t tok, int start_pos, int slot_id, bool need_full_logits) {

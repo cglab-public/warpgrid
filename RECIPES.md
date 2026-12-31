@@ -70,6 +70,7 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
   - [`omp` (`~/.omp/agent/models.yml`)](#omp-ompagentmodelsyml)
   - [`pi.dev` (`~/.pi/agent/models.json`)](#pidev-piagentmodelsjson)
   - [Anthropic `/v1/messages` API (`curl` & `pi`)](#anthropic-v1messages-api-curl--pi)
+- [Persistent NVMe Prefix Cache (`--ssd-cache`)](#persistent-nvme-prefix-cache---ssd-cache)
 
 ---
 
@@ -1122,3 +1123,44 @@ curl -s http://127.0.0.1:8888/v1/messages/count_tokens \
   }
 }
 ```
+
+---
+
+## Persistent NVMe Prefix Cache (`--ssd-cache`)
+
+Strictly opt-in (**off by default**, zero overhead when omitted). Passing `--ssd-cache <dir> [--ssd-cache-gb N]` persists GPU-layout KV caches and boundary snapshots to local NVMe so long coding-agent contexts (`pi.dev`, `omp`, OpenAI/Anthropic clients) survive `warpgrid` restarts and model swaps with sub-second NVMe reload instead of full cold prefill.
+
+Every cached entry carries a SHA-256 **model fingerprint** (checkpoint shards + architecture/quant/KV format) and a 64-bit payload checksum: mismatched checkpoints or corrupted files are cleanly ignored and fall back to cold prefill.
+
+| Model Family | Backends | Persisted State | Typical 32K Snapshot Size |
+|---|---|---|---|
+| **`Muse-Glimmer-1.5`** | CUDA, ROCm, Metal | Full-attention KV + SWA ring tail (BF16 / PinForge-INT2 / KVQSA) | ~450 MiB (BF16) / ~65 MiB (PinForge-INT2) |
+| **`NemoChonk`** (`Nano` & `Flash`) | CUDA, ROCm, Metal | DSA paged KV blocks + GDP conv/SSM boundary snapshots + MTP state | ~180–400 MiB |
+| **`Hy4.1-flash`** | CUDA, ROCm, Metal | MLA KV (FP8 / BF16) + SWA ring tail + IndexPool + Engram token history | ~220–450 MiB |
+| **`DeepSeek-V4.1-Flash`** | CUDA, Metal | SWA ring + CSA2 compressed KV + token history | ~300–600 MiB |
+| **`Qwen4-35B-A3B`** | CUDA, ROCm, Metal | Full-attention paged KV + linear conv/SSM + PLE boundary snapshots | ~250–500 MiB |
+
+### Usage
+
+Append `--ssd-cache <dir> --ssd-cache-gb <GiB>` to any recipe script or `warpgrid` command:
+
+```bash
+# Muse-Glimmer-1.5 (works identically with any recipe in recipes/)
+./recipes/muse-glimmer/strix-halo-rocm.sh --ssd-cache ~/.cache/warpgrid-ssd --ssd-cache-gb 32
+
+# NemoChonk / Hy4.1-flash / Qwen4-35B-A3B / DeepSeek-V4.1-Flash
+./recipes/nemochonk/nano-m5max-128gb.sh --ssd-cache ~/.cache/warpgrid-ssd --ssd-cache-gb 32
+./recipes/hy41-flash/fitq2-m5max-128gb.sh --ssd-cache ~/.cache/warpgrid-ssd --ssd-cache-gb 32
+./recipes/qwen4/m5max-128gb.sh --ssd-cache ~/.cache/warpgrid-ssd --ssd-cache-gb 32
+
+# Multi-NVMe striping (parallel pread/pwrite across comma-separated mounts)
+warpgrid /path/to/model --serve --max-slots 4 --max-seq-len 262144 \
+  --ssd-cache /mnt/nvme0/wg-cache,/mnt/nvme1/wg-cache --ssd-cache-gb 64
+```
+
+### NVMe Sizing Guidance
+
+- **Default quota**: `--ssd-cache-gb 8` (LRU eviction keeps total disk usage within budget).
+- **Recommended for active coding-agent sessions (`--max-slots 4`, `32K–262K` contexts)**: `32–64 GiB` on a fast local NVMe SSD (`0700` owner-only permissions are applied automatically to the cache directory).
+- **Model-safe sharing**: Multiple models can safely share the same `--ssd-cache` directory; each model only loads entries matching its own 64-bit model fingerprint.
+

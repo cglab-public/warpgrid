@@ -5,6 +5,7 @@
 #include "models/hy4_flash/config.hpp"
 #include "models/hy4_flash/dfly_config.hpp"
 #include "models/hy4_flash/metal/load_checks.hpp"
+#include "runtime_profile.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -41,6 +42,9 @@ public:
     std::string tp_master;
     int max_chunk = 1024;
     bool kv_fp8 = true;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    std::string model_dir_;
 
     Hy4FlashModel();
     ~Hy4FlashModel() override;
@@ -84,7 +88,12 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool ssd_cache_enabled() const noexcept { return false; }
+    bool ssd_cache_enabled() const noexcept { return !ssd_cache_dir.empty(); }
+    bool supports_slot_state_spill() const override;
+    uint64_t slot_state_fingerprint() const override;
+    bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
+    bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     bool ssd_only_snapshots() const noexcept { return false; }
     bool snapshots_include_dspark() const noexcept { return false; }
     bool supports_ragged_prefill() const noexcept { return false; }

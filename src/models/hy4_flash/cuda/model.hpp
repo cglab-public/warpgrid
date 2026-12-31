@@ -15,6 +15,7 @@
 #include "models/hy4_flash/dfly_reference.hpp"
 #include "models/hy4_flash/reference.hpp"
 #include "models/hy4_flash/vision.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -334,6 +335,8 @@ public:
     int vocab_count_loc = 120832;
     int max_chunk = 512;
     bool kv_fp8 = true;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
     std::vector<int> layer_kv_cap;
     int idx_token_k_cap = 0;
 
@@ -507,7 +510,6 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
 
-    bool ssd_cache_enabled() const noexcept { return false; }
     bool ssd_only_snapshots() const noexcept { return false; }
     bool snapshots_include_dspark() const noexcept { return false; }
     bool supports_ragged_prefill() const noexcept { return false; }
@@ -560,6 +562,12 @@ public:
         }
         return elastic_policy_for(ElasticModelFamily::GenericGguf, false, false);
     }
+    bool ssd_cache_enabled() const noexcept { return !ssd_cache_dir.empty(); }
+    bool supports_slot_state_spill() const override;
+    uint64_t slot_state_fingerprint() const override;
+    bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
+    bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;
+    void fill_runtime_profile(RuntimeProfile& p) const;
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}

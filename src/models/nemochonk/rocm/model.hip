@@ -1,4 +1,6 @@
 #include "models/nemochonk/rocm/model.hpp"
+#include "models/nemochonk/ssd_cache_format.hpp"
+#include "hicache_policy.hpp"
 #include "models/nemochonk/mtp_shortlist.hpp"
 #include "dflash2/rocm/kernels.hpp"
 #include "exl3_format.hpp"
@@ -723,6 +725,7 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
         throw std::runtime_error("NemoChonk ROCm backend supports TP=1 only");
     }
     auto t0 = std::chrono::steady_clock::now();
+    model_dir_ = model_path;
     cfg = NemoChonkConfig::load_from_dir(model_path);
     tp_plan = NemoChonkTpPlan::make(cfg, 1, 0);
 
@@ -2379,6 +2382,20 @@ void NemoChonkModel::load(const std::string& model_path, int max_seq, int chunk,
                     num_kv_blocks, (double)num_kv_blocks * (double)pc_plan.bytes_per_kv_block / kGiB,
                     num_snapshots, (double)num_snapshots * (double)pc_plan.one_snap_bytes / kGiB,
                     pc_plan.include_dspark ? 1 : 0, mtp.loaded ? 1 : 0);
+            if (!ssd_cache_dir.empty()) {
+                Sha256Hasher sha;
+                const char* tag = "nemochonk_rocm_ssd_v1";
+                sha.update(tag, std::strlen(tag));
+                hicache_hash_checkpoint_files(sha, model_dir_);
+                const uint64_t meta[] = {
+                    (uint64_t)cfg.vocab_size, (uint64_t)cfg.dim, (uint64_t)cfg.n_layers,
+                    (uint64_t)cfg.num_dsa_indexers, (uint64_t)cfg.num_dsa_blocks,
+                    (uint64_t)cfg.num_gdp_blocks, (uint64_t)(mtp.loaded ? 1u : 0u),
+                    (uint64_t)kKvBlockSize, (uint64_t)kNemoChonkIndexerRowBytes, (uint64_t)kNemoChonkKvRowBytes,
+                };
+                sha.update(meta, sizeof(meta));
+                ssd_cache.init(ssd_cache_dir, sha.finalize_u64(), ssd_cache_gb);
+            }
         }
     }
 
@@ -2537,6 +2554,206 @@ void NemoChonkModel::save_boundary_snapshot(int slot_id, int snap_id) {
         sn.df2_valid = false;
     }
     nc_hip_check(hipStreamSynchronize(stream), "pc_save_sync");
+}
+
+void NemoChonkModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled();
+    p.ssd_cache_dirs = ssd_cache.num_stripes();
+    p.model_load_s = model_load_s;
+}
+
+bool NemoChonkModel::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id) {
+    (void)slot_id;
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || kv_pool_dsa_kv.empty()) return false;
+    if (num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
+    const auto& sn = snapshots[(size_t)snap_id];
+    if (sn.pos != num_blocks * kKvBlockSize) return false;
+
+    const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
+    NemoChonkSsdLayout lay{};
+    lay.num_dsa_indexers = cfg.num_dsa_indexers;
+    lay.num_dsa_blocks = cfg.num_dsa_blocks;
+    lay.num_gdp_blocks = cfg.num_gdp_blocks;
+    lay.has_mtp = mtp.loaded && kv_pool_mtp_idx_k != nullptr && kv_pool_mtp_kv != nullptr && sn.mtp_last_hidden != nullptr;
+    lay.max_seq_len = max_seq_len;
+    lay.dim = cfg.dim;
+    lay.blk_idx_bytes = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    lay.blk_kv_bytes = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    lay.gdp_q_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_k_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_v_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_ssm_bytes = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float);
+
+    const size_t g_bytes = lay.expected_global_bytes(num_blocks);
+    const size_t l_bytes = lay.expected_local_bytes();
+    if (g_bytes == 0 || l_bytes == 0) return false;
+
+    nc_hip_check(hipStreamSynchronize(stream), "nc_rocm_ssd_exp_sync");
+    SsdKvPayload payload{};
+    payload.hdr.num_blocks = (uint32_t)num_blocks;
+    payload.hdr.num_global_visits = (uint32_t)lay.num_dsa_blocks;
+    payload.hdr.num_local_visits = (uint32_t)lay.num_gdp_blocks;
+    payload.hdr.kv_dim = (uint32_t)lay.num_dsa_indexers;
+    payload.hdr.hidden_size = (uint32_t)lay.dim;
+    payload.hdr.flags = lay.expected_flags();
+    payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)num_blocks * (size_t)kKvBlockSize);
+
+    payload.global_kv_raw.resize(g_bytes);
+    size_t g_off = 0;
+    for (int b = 0; b < num_blocks; ++b) {
+        const int32_t pb = phys_blocks[(size_t)b];
+        if (pb < 0 || pb >= num_kv_blocks) return false;
+        const size_t phys = (size_t)pb;
+        for (int ix = 0; ix < lay.num_dsa_indexers; ++ix) {
+            nc_hip_check(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                kv_pool_dsa_idx_k[(size_t)ix] + phys * lay.blk_idx_bytes, lay.blk_idx_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_idx");
+            g_off += lay.blk_idx_bytes;
+        }
+        for (int d = 0; d < lay.num_dsa_blocks; ++d) {
+            nc_hip_check(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                kv_pool_dsa_kv[(size_t)d] + phys * lay.blk_kv_bytes, lay.blk_kv_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_kv");
+            g_off += lay.blk_kv_bytes;
+        }
+        if (lay.has_mtp) {
+            nc_hip_check(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                kv_pool_mtp_idx_k + phys * lay.blk_idx_bytes, lay.blk_idx_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_mtp_idx");
+            g_off += lay.blk_idx_bytes;
+            nc_hip_check(hipMemcpy(payload.global_kv_raw.data() + g_off,
+                kv_pool_mtp_kv + phys * lay.blk_kv_bytes, lay.blk_kv_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_mtp_kv");
+            g_off += lay.blk_kv_bytes;
+        }
+    }
+
+    payload.local_snap_raw.resize(l_bytes);
+    size_t l_off = 0;
+    const int32_t sn_pos = sn.pos;
+    std::memcpy(payload.local_snap_raw.data() + l_off, &sn_pos, sizeof(int32_t));
+    l_off += sizeof(int32_t);
+    payload.local_snap_raw[l_off++] = sn.mtp_valid ? 1u : 0u;
+    for (int g = 0; g < lay.num_gdp_blocks; ++g) {
+        nc_hip_check(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.gdp_q_conv[(size_t)g], lay.gdp_q_conv_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_q");
+        l_off += lay.gdp_q_conv_bytes;
+        nc_hip_check(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.gdp_k_conv[(size_t)g], lay.gdp_k_conv_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_k");
+        l_off += lay.gdp_k_conv_bytes;
+        nc_hip_check(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.gdp_v_conv[(size_t)g], lay.gdp_v_conv_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_v");
+        l_off += lay.gdp_v_conv_bytes;
+        nc_hip_check(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.gdp_ssm[(size_t)g], lay.gdp_ssm_bytes, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_ssm");
+        l_off += lay.gdp_ssm_bytes;
+    }
+    if (lay.has_mtp) {
+        nc_hip_check(hipMemcpy(payload.local_snap_raw.data() + l_off, sn.mtp_last_hidden, (size_t)lay.dim * 2u, hipMemcpyDeviceToHost), "nc_rocm_ssd_exp_mtph");
+        l_off += (size_t)lay.dim * 2u;
+    }
+    if (g_off != g_bytes || l_off != l_bytes) return false;
+    return ssd_cache.save(std::move(payload));
+}
+
+bool NemoChonkModel::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match) {
+    if (!ssd_cache.enabled() || num_snapshots <= 0 || kv_pool_dsa_kv.empty()) return false;
+    SsdKvPayload payload{};
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    const int conv_state_len = cfg.gdp.conv_kernel_size - 1;
+    NemoChonkSsdLayout lay{};
+    lay.num_dsa_indexers = cfg.num_dsa_indexers;
+    lay.num_dsa_blocks = cfg.num_dsa_blocks;
+    lay.num_gdp_blocks = cfg.num_gdp_blocks;
+    lay.has_mtp = mtp.loaded && kv_pool_mtp_idx_k != nullptr && kv_pool_mtp_kv != nullptr && snapshots[0].mtp_last_hidden != nullptr;
+    lay.max_seq_len = max_seq_len;
+    lay.dim = cfg.dim;
+    lay.blk_idx_bytes = (size_t)kKvBlockSize * kNemoChonkIndexerRowBytes;
+    lay.blk_kv_bytes = (size_t)kKvBlockSize * kNemoChonkKvRowBytes;
+    lay.gdp_q_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.qk_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_k_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.qk_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_v_conv_bytes = (size_t)(tp_plan.gdp_h_local * cfg.gdp.num_householder * cfg.gdp.v_head_dim) * (size_t)conv_state_len * sizeof(__hip_bfloat16);
+    lay.gdp_ssm_bytes = (size_t)tp_plan.gdp_h_local * (size_t)cfg.gdp.v_head_dim * (size_t)cfg.gdp.qk_head_dim * sizeof(float);
+
+    int num_blocks = 0;
+    if (!nemochonk_validate_ssd_payload(lay, payload, num_blocks)) return false;
+
+    std::vector<int32_t> phys_blocks;
+    phys_blocks.reserve((size_t)num_blocks);
+    struct BlocksGuard {
+        RadixPrefixCache& pc;
+        std::vector<int32_t>& blks;
+        ~BlocksGuard() { if (!blks.empty()) pc.release_slot_blocks(blks); }
+    } blocks_guard{pcache, phys_blocks};
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) return false;
+        phys_blocks.push_back(blk);
+    }
+    int32_t snap_id = pcache.alloc_snapshot();
+    if (snap_id < 0 || snap_id >= num_snapshots) {
+        if (snap_id >= 0) pcache.recycle_unused_snapshot(snap_id);
+        return false;
+    }
+    struct SnapGuard {
+        RadixPrefixCache& pc;
+        int32_t snap = -1;
+        ~SnapGuard() { if (snap >= 0) pc.recycle_unused_snapshot(snap); }
+    } snap_guard{pcache, snap_id};
+
+    nc_hip_check(hipStreamSynchronize(stream), "nc_rocm_ssd_imp_sync");
+    auto& sn = snapshots[(size_t)snap_id];
+    size_t g_off = 0;
+    for (int b = 0; b < num_blocks; ++b) {
+        const size_t phys = (size_t)phys_blocks[(size_t)b];
+        for (int ix = 0; ix < lay.num_dsa_indexers; ++ix) {
+            nc_hip_check(hipMemcpyAsync(kv_pool_dsa_idx_k[(size_t)ix] + phys * lay.blk_idx_bytes,
+                payload.global_kv_raw.data() + g_off, lay.blk_idx_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_idx");
+            g_off += lay.blk_idx_bytes;
+        }
+        for (int d = 0; d < lay.num_dsa_blocks; ++d) {
+            nc_hip_check(hipMemcpyAsync(kv_pool_dsa_kv[(size_t)d] + phys * lay.blk_kv_bytes,
+                payload.global_kv_raw.data() + g_off, lay.blk_kv_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_kv");
+            g_off += lay.blk_kv_bytes;
+        }
+        if (lay.has_mtp) {
+            nc_hip_check(hipMemcpyAsync(kv_pool_mtp_idx_k + phys * lay.blk_idx_bytes,
+                payload.global_kv_raw.data() + g_off, lay.blk_idx_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_mtp_idx");
+            g_off += lay.blk_idx_bytes;
+            nc_hip_check(hipMemcpyAsync(kv_pool_mtp_kv + phys * lay.blk_kv_bytes,
+                payload.global_kv_raw.data() + g_off, lay.blk_kv_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_mtp_kv");
+            g_off += lay.blk_kv_bytes;
+        }
+    }
+
+    size_t l_off = 0;
+    int32_t sn_pos = 0;
+    std::memcpy(&sn_pos, payload.local_snap_raw.data() + l_off, sizeof(int32_t));
+    l_off += sizeof(int32_t);
+    sn.pos = sn_pos;
+    sn.df2_valid = false;
+    sn.mtp_valid = (payload.local_snap_raw[l_off++] != 0u);
+    for (int g = 0; g < lay.num_gdp_blocks; ++g) {
+        nc_hip_check(hipMemcpyAsync(sn.gdp_q_conv[(size_t)g], payload.local_snap_raw.data() + l_off, lay.gdp_q_conv_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_q");
+        l_off += lay.gdp_q_conv_bytes;
+        nc_hip_check(hipMemcpyAsync(sn.gdp_k_conv[(size_t)g], payload.local_snap_raw.data() + l_off, lay.gdp_k_conv_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_k");
+        l_off += lay.gdp_k_conv_bytes;
+        nc_hip_check(hipMemcpyAsync(sn.gdp_v_conv[(size_t)g], payload.local_snap_raw.data() + l_off, lay.gdp_v_conv_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_v");
+        l_off += lay.gdp_v_conv_bytes;
+        nc_hip_check(hipMemcpyAsync(sn.gdp_ssm[(size_t)g], payload.local_snap_raw.data() + l_off, lay.gdp_ssm_bytes, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_ssm");
+        l_off += lay.gdp_ssm_bytes;
+    }
+    if (lay.has_mtp) {
+        nc_hip_check(hipMemcpyAsync(sn.mtp_last_hidden, payload.local_snap_raw.data() + l_off, (size_t)lay.dim * 2u, hipMemcpyHostToDevice, stream), "nc_rocm_ssd_imp_mtph");
+        l_off += (size_t)lay.dim * 2u;
+    }
+    nc_hip_check(hipStreamSynchronize(stream), "nc_rocm_ssd_imp_done");
+
+    pcache.publish_prefix(payload.tokens, num_blocks, phys_blocks, snap_id);
+    snap_guard.snap = -1;
+    pcache.release_slot_blocks(phys_blocks);
+    phys_blocks.clear();
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    return out_match.hit_tokens > 0;
 }
 
 void NemoChonkModel::restore_boundary_snapshot(int slot_id, int snap_id) {
