@@ -635,6 +635,26 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             batch_cached_L = 0;
         };
 
+        auto has_cancelled_active = [&]() -> bool {
+            for (const auto& r : active) {
+                if (r->check_cancelled()) return true;
+            }
+            return false;
+        };
+
+        auto reclaim_cancelled_active = [&]() {
+            bool reclaimed = false;
+            for (size_t idx = 0; idx < active.size(); ) {
+                if (active[idx]->check_cancelled()) {
+                    finish_active_at(idx);
+                    reclaimed = true;
+                    continue;
+                }
+                ++idx;
+            }
+            if (reclaimed) invalidate_batch_draft_cache();
+        };
+
         double decode_burst_budget_ms = 0.0;
         if (const char* env_burst = std::getenv("WARPGRID_DECODE_BURST_MS")) {
             char* endp = nullptr;
@@ -648,6 +668,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
         while (!stop_worker_) {
             maybe_refresh_ssd_profile();
+            reclaim_cancelled_active();
             // Decode-priority bounded burst: when at least one request is already decoding,
             // let active decoders run uninterrupted for up to `decode_burst_budget_ms` before
             // admitting/prefilling incoming requests. Short turns finish at full decode tok/s
@@ -712,7 +733,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                 }
                 prune_cancelled_pending_locked(pending_);
-                while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
+                if (!pending_.empty() && has_cancelled_active()) {
+                    lk.unlock();
+                    reclaim_cancelled_active();
+                    lk.lock();
+                    prune_cancelled_pending_locked(pending_);
+                }
+                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
                         if (!slot_used[s]) { first_free = s; break; }

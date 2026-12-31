@@ -755,6 +755,27 @@ class OpenAIServer : public HttpServerBase {
             active.erase(active.begin() + (ptrdiff_t)idx);
         };
 
+        auto has_cancelled_active = [&]() -> bool {
+            for (const auto& r : active) {
+                if (r->check_cancelled()) return true;
+            }
+            return false;
+        };
+
+        auto reclaim_cancelled_active = [&]() {
+            for (size_t idx = 0; idx < active.size(); ) {
+                auto& r = active[idx];
+                if (r->check_cancelled()) {
+                    if (!r->prefill_done && r->prefill_initialized) {
+                        rescue_prefill_checkpoint(r);
+                    }
+                    finish_active_at(idx);
+                    continue;
+                }
+                ++idx;
+            }
+        };
+
         auto drain_all_requests = [&](const std::string& reason, int status,
                                       const char* type, const char* code) {
             if (admitting_req) {
@@ -984,6 +1005,7 @@ class OpenAIServer : public HttpServerBase {
                     rr->cv.notify_all();
                 }
             }
+            reclaim_cancelled_active();
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
@@ -1050,10 +1072,16 @@ class OpenAIServer : public HttpServerBase {
                     if (stop_worker_) break;
                 }
                 prune_cancelled_pending_locked(pending_);
+                if (!pending_.empty() && has_cancelled_active()) {
+                    lk.unlock();
+                    reclaim_cancelled_active();
+                    lk.lock();
+                    prune_cancelled_pending_locked(pending_);
+                }
                 const bool pc_enabled = (model_.num_snapshots > 0 && model_.num_kv_blocks > 0);
                 const bool is_draining = draining_.load(std::memory_order_acquire);
                 const auto admit_now = std::chrono::steady_clock::now();
-                while (!pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
+                while (!stop_worker_ && !pending_.empty() && (int)active.size() < max_slots && !has_active_leader()) {
                     int first_free = -1;
                     for (int s = 0; s < max_slots; ++s) {
                         if (!slot_used[s]) { first_free = s; break; }

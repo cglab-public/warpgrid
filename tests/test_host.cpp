@@ -50497,6 +50497,340 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::muse_glimmer_fused_gate_up_load_eligible(lp.fused_gate_up, true, 24960, 6656));
         EXPECT_TRUE(ink::muse_glimmer_fused_qkvg_load_eligible(lp.fused_qkvg, true, true, 4096, 256, 6656));
     });
+    run_test("test_request_channel_check_cancelled_socket_rst_and_half_close", []() {
+        ink::RequestChannel flag_only;
+        EXPECT_TRUE(!flag_only.check_cancelled());
+        flag_only.cancelled.store(true, std::memory_order_relaxed);
+        EXPECT_TRUE(flag_only.check_cancelled());
+
+        ink::socket_t lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(lfd != ink::kInvalidSocket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_EQ(::bind(lfd, (sockaddr*)&addr, sizeof(addr)), 0);
+        EXPECT_EQ(::listen(lfd, 2), 0);
+        socklen_t alen = sizeof(addr);
+        EXPECT_EQ(::getsockname(lfd, (sockaddr*)&addr, &alen), 0);
+
+        ink::socket_t cfd_half = ::socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(cfd_half != ink::kInvalidSocket);
+        EXPECT_EQ(::connect(cfd_half, (sockaddr*)&addr, sizeof(addr)), 0);
+        ink::socket_t sfd_half = ::accept(lfd, nullptr, nullptr);
+        EXPECT_TRUE(sfd_half != ink::kInvalidSocket);
+
+        ink::RequestChannel ch_half;
+        ch_half.client_fd.store(sfd_half, std::memory_order_relaxed);
+        EXPECT_TRUE(!ch_half.check_cancelled());
+
+#ifdef _WIN32
+        EXPECT_EQ(::shutdown(cfd_half, SD_SEND), 0);
+        WSAPOLLFD half_pfd{};
+        half_pfd.fd = sfd_half;
+        half_pfd.events = POLLRDNORM;
+        ::WSAPoll(&half_pfd, 1, 200);
+#else
+        EXPECT_EQ(::shutdown(cfd_half, SHUT_WR), 0);
+        struct pollfd half_pfd{};
+        half_pfd.fd = sfd_half;
+        half_pfd.events = POLLIN;
+        ::poll(&half_pfd, 1, 200);
+#endif
+        EXPECT_TRUE(!ch_half.check_cancelled());
+        ink::win32::close_socket(cfd_half);
+        ink::win32::close_socket(sfd_half);
+
+        ink::socket_t cfd_rst = ::socket(AF_INET, SOCK_STREAM, 0);
+        EXPECT_TRUE(cfd_rst != ink::kInvalidSocket);
+        EXPECT_EQ(::connect(cfd_rst, (sockaddr*)&addr, sizeof(addr)), 0);
+        ink::socket_t sfd_rst = ::accept(lfd, nullptr, nullptr);
+        EXPECT_TRUE(sfd_rst != ink::kInvalidSocket);
+
+        ink::RequestChannel ch_rst;
+        ch_rst.client_fd.store(sfd_rst, std::memory_order_relaxed);
+        EXPECT_TRUE(!ch_rst.check_cancelled());
+
+        EXPECT_EQ(::send(sfd_rst, "x", 1, 0), 1);
+        struct linger lg{};
+        lg.l_onoff = 1;
+        lg.l_linger = 0;
+        ::setsockopt(cfd_rst, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+        ink::win32::close_socket(cfd_rst);
+
+        bool detected = false;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            if (ch_rst.check_cancelled()) {
+                detected = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(detected);
+        EXPECT_TRUE(ch_rst.cancelled.load(std::memory_order_relaxed));
+        EXPECT_TRUE(ch_rst.client_disconnected.load(std::memory_order_relaxed));
+
+        ink::win32::close_socket(sfd_rst);
+        ink::win32::close_socket(lfd);
+    });
+    run_test("test_openai_server_reclaims_cancelled_hot_slot_before_admitting_followup", []() {
+        struct CancelReclaimOpenAIModel : cov::ScriptedModel {
+            struct PrefillCall {
+                int slot_id;
+                int start_pos;
+                int len;
+            };
+            std::mutex mu;
+            std::condition_variable cv;
+            std::vector<PrefillCall> calls;
+            bool hold_chunk2 = true;
+            bool chunk2_entered = false;
+            bool release_chunk2 = false;
+            int32_t eos_tok = 0;
+
+            void set_slot_block_table(int, const int32_t*, int) {}
+
+            int32_t forward_and_greedy(const int32_t*, int T, int start_pos, int slot_id = 0) {
+                bool should_wait = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    calls.push_back({slot_id, start_pos, T});
+                    if (hold_chunk2 && start_pos == 64 && slot_id == 0) {
+                        hold_chunk2 = false;
+                        chunk2_entered = true;
+                        should_wait = true;
+                    }
+                }
+                if (should_wait) {
+                    cv.notify_all();
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::seconds(10), [&]() { return release_chunk2; });
+                }
+                return eos_tok;
+            }
+        };
+
+        auto& fx = cov::server_fixture();
+        auto* mdl = new CancelReclaimOpenAIModel();
+        mdl->cfg = fx.model->cfg;
+        mdl->max_slots = 2;
+        mdl->num_snapshots = 0;
+        mdl->num_kv_blocks = 32;
+        mdl->max_seq_len = 512;
+        mdl->max_batch_tokens = 64;
+        mdl->eos_tok = fx.tok->eos_id;
+
+        const int port = cov::start_server<CancelReclaimOpenAIModel>([&](int p) {
+            return new ink::OpenAIServer<CancelReclaimOpenAIModel>(*mdl, *fx.tok, "oai-cancel-reclaim", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string prefix(220, 'x');
+        std::string body1 = R"({"model":"oai-cancel-reclaim","stream":true,"temperature":0,"max_tokens":4,"messages":[{"role":"user","content":")" + prefix + R"("}]})";
+        std::string req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                           std::to_string(body1.size()) + "\r\nConnection: close\r\n\r\n" + body1;
+
+        ink::socket_t cfd1 = cov::connect_port(port);
+        EXPECT_TRUE(cfd1 != ink::kInvalidSocket);
+        EXPECT_TRUE(ink::HttpServerBase::send_all(cfd1, req1));
+
+        {
+            std::unique_lock<std::mutex> lk(mdl->mu);
+            EXPECT_TRUE(mdl->cv.wait_for(lk, std::chrono::seconds(10), [&]() { return mdl->chunk2_entered; }));
+        }
+
+        struct linger lg{};
+        lg.l_onoff = 1;
+        lg.l_linger = 0;
+        ::setsockopt(cfd1, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+        ink::win32::close_socket(cfd1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        std::string body2 = R"({"model":"oai-cancel-reclaim","temperature":0,"max_tokens":4,"messages":[{"role":"user","content":")" + prefix + R"( followup"}]})";
+        cov::HttpResp r2;
+        std::thread t2([&]() {
+            r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        });
+
+        bool queued = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto st = cov::http_req(port, "GET", "/status");
+            if (st.status == 200) {
+                auto sj = json::parse(st.body);
+                if (sj["requests"]["pending"].as_int(0) >= 1) {
+                    queued = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            std::lock_guard<std::mutex> lk(mdl->mu);
+            mdl->release_chunk2 = true;
+        }
+        mdl->cv.notify_all();
+        t2.join();
+        EXPECT_TRUE(queued);
+
+        EXPECT_EQ(r2.status, 200);
+        auto j2 = json::parse(r2.body);
+        int cached_tokens = j2["usage"]["prompt_tokens_details"]["cached_tokens"].as_int(0);
+        EXPECT_TRUE(cached_tokens >= 128);
+
+        std::lock_guard<std::mutex> lk(mdl->mu);
+        EXPECT_TRUE(mdl->calls.size() >= 3u);
+        EXPECT_EQ(mdl->calls[2].slot_id, 0);
+        EXPECT_TRUE(mdl->calls[2].start_pos >= 128);
+    });
+    run_test("test_deepseek_server_reclaims_cancelled_hot_slot_before_admitting_followup", []() {
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct CancelReclaimDeepSeekBackend : public ink::ModelBackend {
+            struct PrefillCall {
+                int slot_id;
+                int start_pos;
+                int len;
+            };
+            int32_t tok_eos = 129;
+            std::mutex mu;
+            std::condition_variable cv;
+            std::vector<PrefillCall> calls;
+            bool hold_chunk2 = true;
+            bool chunk2_entered = false;
+            bool release_chunk2 = false;
+
+            CancelReclaimDeepSeekBackend() {
+                max_slots = 2;
+                max_seq_len = 1024;
+                max_batch_tokens = 64;
+                num_kv_blocks = 32;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_cancel_reclaim_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = true;
+                info.kv_ring_cap = 1024;
+                info.sliding_window = 64;
+                info.comp_ratio_align = 4;
+                info.dspark_swa = 64;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int T, int start_pos, int slot_id) override {
+                bool should_wait = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    calls.push_back({slot_id, start_pos, T});
+                    if (hold_chunk2 && start_pos == 64 && slot_id == 0) {
+                        hold_chunk2 = false;
+                        chunk2_entered = true;
+                        should_wait = true;
+                    }
+                }
+                if (should_wait) {
+                    cv.notify_all();
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::seconds(10), [&]() { return release_chunk2; });
+                }
+                return tok_eos;
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* m = new CancelReclaimDeepSeekBackend();
+        m->tok_eos = tok_eos;
+        const int port = cov::start_server<CancelReclaimDeepSeekBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-cancel-reclaim", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string prefix(220, 'y');
+        std::string body1 = cov::chat_body(prefix, "\"stream\":true,\"temperature\":0.0,\"max_tokens\":4");
+        std::string req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                           std::to_string(body1.size()) + "\r\nConnection: close\r\n\r\n" + body1;
+
+        ink::socket_t cfd1 = cov::connect_port(port);
+        EXPECT_TRUE(cfd1 != ink::kInvalidSocket);
+        EXPECT_TRUE(ink::HttpServerBase::send_all(cfd1, req1));
+
+        {
+            std::unique_lock<std::mutex> lk(m->mu);
+            EXPECT_TRUE(m->cv.wait_for(lk, std::chrono::seconds(10), [&]() { return m->chunk2_entered; }));
+        }
+
+        struct linger lg{};
+        lg.l_onoff = 1;
+        lg.l_linger = 0;
+        ::setsockopt(cfd1, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+        ink::win32::close_socket(cfd1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        std::string body2 = cov::chat_body(prefix + " followup", "\"temperature\":0.0,\"max_tokens\":4");
+        cov::HttpResp r2;
+        std::thread t2([&]() {
+            r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        });
+
+        bool queued = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto st = cov::http_req(port, "GET", "/status");
+            if (st.status == 200) {
+                auto sj = json::parse(st.body);
+                if (sj["requests"]["pending"].as_int(0) >= 1) {
+                    queued = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            std::lock_guard<std::mutex> lk(m->mu);
+            m->release_chunk2 = true;
+        }
+        m->cv.notify_all();
+        t2.join();
+        EXPECT_TRUE(queued);
+
+        EXPECT_EQ(r2.status, 200);
+        auto j2 = json::parse(r2.body);
+        int cached_tokens = j2["usage"]["prompt_tokens_details"]["cached_tokens"].as_int(0);
+        EXPECT_TRUE(cached_tokens >= 128);
+
+        std::lock_guard<std::mutex> lk(m->mu);
+        EXPECT_TRUE(m->calls.size() >= 3u);
+        EXPECT_EQ(m->calls[2].slot_id, 0);
+        EXPECT_TRUE(m->calls[2].start_pos >= 128);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
