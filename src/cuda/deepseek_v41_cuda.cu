@@ -1327,6 +1327,12 @@ struct DeepSeekV41Model::Impl {
     CacheReclaimer cache_reclaimer;
     std::string resolved_moe_nvme_dir;
     CacheStorageMetrics cached_cache_storage_metrics;
+    TpTelemetryAggregator tp_telemetry;
+    uint64_t tp_telemetry_sync_calls = 0;
+    int64_t tp_telemetry_last_sync_ms = 0;
+    static constexpr uint64_t kTpTelemetrySyncIntervalCalls = 64ull;
+    static constexpr int64_t kTpTelemetrySyncIntervalMs = 2000;
+    static constexpr int64_t kTpTelemetryStaleAfterMs = 30000;
     std::unique_ptr<AsyncBlockReader> cold_io_reader;
     DsColdVramCache cold_vram_cache;
     std::string cold_moe_export_path;
@@ -6897,6 +6903,30 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     impl_->cached_cache_storage_metrics =
         impl_->cache_reclaimer.collect_metrics(rank_cache_dir, impl_->resolved_moe_nvme_dir);
+    if (tp_size > 1) {
+        const std::string host = local_telemetry_hostname();
+        if (tp_rank == 0) {
+            impl_->tp_telemetry.configure(tp_size, host);
+        }
+        auto local_entry = make_cache_storage_rank_entry(tp_rank, host, impl_->cached_cache_storage_metrics);
+        auto local_wire = serialize_tp_cache_storage_telemetry(local_entry);
+        std::vector<std::vector<uint8_t>> worker_payloads;
+        try {
+            impl_->comm.ctrl.gather_startup_telemetry(tp_size, tp_rank, local_wire, worker_payloads);
+            if (tp_rank == 0) {
+                const int64_t now_ms = telemetry_steady_ms();
+                for (size_t i = 0; i < worker_payloads.size(); ++i) {
+                    CacheStorageRankEntry we;
+                    if (deserialize_tp_cache_storage_telemetry(worker_payloads[i].data(), worker_payloads[i].size(), we)) {
+                        impl_->tp_telemetry.record_worker_cache_storage(we, now_ms);
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[warpgrid-tp-telemetry] WARN: startup cache_storage sync failed on rank %d: %s\n",
+                    tp_rank, e.what());
+        }
+    }
     impl_->log_mem_stage("weights", tp_rank, tp_size);
 
     {
@@ -8045,6 +8075,11 @@ void DeepSeekV41Model::run_tp_worker() {
         if (cmd.op == DsTpOp::ResetCache) {
             impl_->reset_cache_local(cmd.slot_id, max_slots, max_seq_len, cfg.head_dim);
             impl_->clear_slot_vision_local(cmd.slot_id);
+        } else if (cmd.op == DsTpOp::CollectTelemetry) {
+            ColdMoeMetrics local_cm;
+            fill_cold_moe_metrics(local_cm);
+            auto entry = make_cold_moe_rank_entry(tp_rank, local_telemetry_hostname(), local_cm);
+            impl_->comm.ctrl.send_telemetry_frame_to_master(serialize_tp_cold_moe_telemetry(entry));
         } else if (cmd.op == DsTpOp::ClearSlotVision) {
             impl_->clear_slot_vision_local(cmd.slot_id);
         } else if (cmd.op == DsTpOp::PrepareSlotVision) {
@@ -8447,25 +8482,70 @@ uint64_t DeepSeekV41Model::slot_state_fingerprint() const {
 }
 
 void DeepSeekV41Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
-    cm.available = true;
-    cm.active = impl_ && impl_->cold_moe_plan.active();
-    if (cm.active) {
-        cm.vram_hits = impl_->cold_moe_dyn_vram_hits;
-        cm.pcie_streams = impl_->cold_moe_expert_fetches;
-        cm.total_expert_calls = impl_->cold_moe_dyn_vram_hits + impl_->cold_moe_expert_fetches;
-        cm.vram_promotions = impl_->cold_moe_vram_promotions;
-        cm.lfu_decays = impl_->cold_vram_cache.stats().decays;
-        cm.nvme_bytes_read = impl_->cold_moe_read_bytes;
-        cm.graph_replays = impl_->cold_moe_graph_replays;
-        cm.graph_replays_suppressed = impl_->cold_moe_replays_suppressed;
-        cm.graph_segments_resumed = impl_->cold_moe_graph_segments_resumed;
-        cm.graph_replay_layers = impl_->cold_moe_graph_replay_layers;
+    ColdMoeMetrics local_cm;
+    local_cm.available = true;
+    local_cm.active = impl_ && impl_->cold_moe_plan.active();
+    if (local_cm.active) {
+        local_cm.vram_hits = impl_->cold_moe_dyn_vram_hits;
+        local_cm.pcie_streams = impl_->cold_moe_expert_fetches;
+        local_cm.total_expert_calls = impl_->cold_moe_dyn_vram_hits + impl_->cold_moe_expert_fetches;
+        local_cm.vram_promotions = impl_->cold_moe_vram_promotions;
+        local_cm.lfu_decays = impl_->cold_vram_cache.stats().decays;
+        local_cm.nvme_bytes_read = impl_->cold_moe_read_bytes;
+        local_cm.graph_replays = impl_->cold_moe_graph_replays;
+        local_cm.graph_replays_suppressed = impl_->cold_moe_replays_suppressed;
+        local_cm.graph_segments_resumed = impl_->cold_moe_graph_segments_resumed;
+        local_cm.graph_replay_layers = impl_->cold_moe_graph_replay_layers;
+    }
+    if (impl_ && local_cm.active && tp_size > 1 && tp_rank == 0) {
+        cm = impl_->tp_telemetry.build_cold_moe(local_cm, telemetry_steady_ms(), Impl::kTpTelemetryStaleAfterMs);
+    } else {
+        cm = std::move(local_cm);
     }
 }
 
 void DeepSeekV41Model::fill_cache_storage_metrics(CacheStorageMetrics& cs) const {
     if (!impl_) return;
-    cs = impl_->cached_cache_storage_metrics;
+    if (tp_size > 1 && tp_rank == 0) {
+        cs = impl_->tp_telemetry.build_cache_storage(impl_->cached_cache_storage_metrics);
+    } else {
+        cs = impl_->cached_cache_storage_metrics;
+    }
+}
+
+void DeepSeekV41Model::sync_tp_telemetry(bool force) {
+    if (tp_size <= 1 || tp_rank != 0 || !impl_ || !impl_->cold_moe_plan.active() || impl_->peer_disconnected) {
+        return;
+    }
+    const int64_t now_ms = telemetry_steady_ms();
+    ++impl_->tp_telemetry_sync_calls;
+    const bool due = force ||
+        impl_->tp_telemetry_last_sync_ms == 0 ||
+        (impl_->tp_telemetry_sync_calls >= Impl::kTpTelemetrySyncIntervalCalls) ||
+        ((now_ms - impl_->tp_telemetry_last_sync_ms) >= Impl::kTpTelemetrySyncIntervalMs);
+    if (!due) return;
+    impl_->tp_telemetry_sync_calls = 0;
+    impl_->tp_telemetry_last_sync_ms = now_ms;
+    try {
+        DsTpStepCmd cmd{};
+        cmd.op = DsTpOp::CollectTelemetry;
+        impl_->comm.ctrl.broadcast_cmd(cmd);
+        const size_t n_peers = impl_->comm.ctrl.peer_count();
+        for (size_t i = 0; i < n_peers; ++i) {
+            std::vector<uint8_t> frame;
+            ColdMoeRankEntry entry;
+            if (impl_->comm.ctrl.recv_telemetry_frame_from_peer(i, frame) &&
+                deserialize_tp_cold_moe_telemetry(frame.data(), frame.size(), entry)) {
+                impl_->tp_telemetry.record_worker_cold_moe(entry, now_ms);
+            } else {
+                impl_->tp_telemetry.mark_worker_stale(static_cast<int32_t>(i + 1));
+            }
+        }
+    } catch (const std::exception&) {
+        for (int r = 1; r < tp_size; ++r) {
+            impl_->tp_telemetry.mark_worker_stale(r);
+        }
+    }
 }
 
 RuntimeProfile DeepSeekV41Model::runtime_profile() const {

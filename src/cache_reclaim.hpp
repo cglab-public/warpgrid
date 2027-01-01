@@ -160,10 +160,15 @@ struct CacheDirUsage {
     uint64_t wgcm_bytes = 0;
     uint64_t total_bytes = 0;
     uint64_t disk_free_bytes = 0;
+    bool disk_free_known = false;
 };
 
-struct CacheStorageMetrics {
+struct CacheStorageRankEntry {
+    int32_t rank = 0;
+    std::string hostname;
     bool available = false;
+    bool stale = false;
+    bool disk_free_known = false;
     std::string rank_cache_dir;
     std::string moe_nvme_dir;
     uint64_t wgrc_files = 0;
@@ -179,6 +184,28 @@ struct CacheStorageMetrics {
     int64_t last_reclaim_ts_sec = 0;
     uint64_t total_reclaimed_files = 0;
     uint64_t total_reclaimed_bytes = 0;
+};
+
+struct CacheStorageMetrics {
+    bool available = false;
+    bool disk_free_known = false;
+    std::string rank_cache_dir;
+    std::string moe_nvme_dir;
+    uint64_t wgrc_files = 0;
+    uint64_t wgrc_bytes = 0;
+    uint64_t wgcm_files = 0;
+    uint64_t wgcm_bytes = 0;
+    uint64_t total_bytes = 0;
+    uint64_t disk_free_bytes = 0;
+    uint64_t disk_free_total_bytes = 0;
+    uint64_t last_reclaim_files = 0;
+    uint64_t last_reclaim_bytes = 0;
+    uint64_t last_reclaim_tmps = 0;
+    std::string last_reclaim_reason;
+    int64_t last_reclaim_ts_sec = 0;
+    uint64_t total_reclaimed_files = 0;
+    uint64_t total_reclaimed_bytes = 0;
+    std::vector<CacheStorageRankEntry> ranks;
 };
 
 using DiskFreeFn = std::function<bool(const std::string& dir, uint64_t& out_free_bytes)>;
@@ -1065,7 +1092,7 @@ public:
             }
             u.total_bytes += e.size_bytes;
         }
-        get_free_bytes(dir, u.disk_free_bytes);
+        u.disk_free_known = get_free_bytes(dir, u.disk_free_bytes);
         return u;
     }
 
@@ -1089,11 +1116,12 @@ public:
             m.wgcm_files += u.wgcm_files;
             m.wgcm_bytes += u.wgcm_bytes;
             m.total_bytes += u.total_bytes;
-            if (!have_free) {
-                m.disk_free_bytes = u.disk_free_bytes;
-                have_free = true;
-            } else if (u.disk_free_bytes > 0 && u.disk_free_bytes < m.disk_free_bytes) {
-                m.disk_free_bytes = u.disk_free_bytes;
+            if (u.disk_free_known) {
+                if (!have_free || u.disk_free_bytes < m.disk_free_bytes) {
+                    m.disk_free_bytes = u.disk_free_bytes;
+                    have_free = true;
+                }
+                m.disk_free_known = true;
             }
         };
 

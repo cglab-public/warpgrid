@@ -92,6 +92,7 @@ enum class TpOp : int32_t {
     ForwardBatchVerifySampled = 15,
     ExportPrefixSsd = 16,
     ImportPrefixSsd = 17,
+    CollectTelemetry = 18,
 };
 
 struct TpStepCmd {
@@ -595,6 +596,67 @@ public:
 
     void recv_from_worker(int worker_idx, void* buf, size_t n) {
         recv_all(peer_fds_[static_cast<size_t>(worker_idx)], buf, n);
+    }
+
+    size_t worker_count() const {
+        return peer_fds_.size();
+    }
+
+    void send_telemetry_frame_to_master(const std::vector<uint8_t>& payload) {
+        uint32_t len = static_cast<uint32_t>(payload.size());
+        send_all(master_fd_, &len, sizeof(len));
+        if (len > 0) send_all(master_fd_, payload.data(), len);
+    }
+
+    bool recv_telemetry_frame_from_worker(int worker_idx, std::vector<uint8_t>& out, uint32_t max_bytes = 65536u) {
+        if (worker_idx < 0 || static_cast<size_t>(worker_idx) >= peer_fds_.size()) return false;
+        socket_t fd = peer_fds_[static_cast<size_t>(worker_idx)];
+        if (fd == kInvalidSocket) return false;
+        uint32_t len = 0;
+        recv_all(fd, &len, sizeof(len));
+        if (len > max_bytes) {
+            constexpr uint32_t kMaxDrainBytes = 1048576u;
+            if (len > kMaxDrainBytes) {
+                close_all();
+                throw std::runtime_error("TpControlLink telemetry frame exceeds drain limit");
+            }
+            uint8_t sink[4096];
+            uint32_t rem = len;
+            while (rem > 0) {
+                uint32_t chunk = std::min<uint32_t>(rem, static_cast<uint32_t>(sizeof(sink)));
+                recv_all(fd, sink, chunk);
+                rem -= chunk;
+            }
+            out.clear();
+            return false;
+        }
+        out.resize(len);
+        if (len > 0) recv_all(fd, out.data(), len);
+        return true;
+    }
+
+    bool gather_startup_telemetry(int tp_size, int tp_rank,
+                                  const std::vector<uint8_t>& local_payload,
+                                  std::vector<std::vector<uint8_t>>& out_worker_payloads,
+                                  uint32_t max_bytes = 65536u) {
+        out_worker_payloads.clear();
+        if (tp_size <= 1) return true;
+        if (tp_rank == 0) {
+            out_worker_payloads.resize(peer_fds_.size());
+            bool ok = true;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                if (!recv_telemetry_frame_from_worker(static_cast<int>(i), out_worker_payloads[i], max_bytes)) {
+                    ok = false;
+                }
+            }
+            uint8_t ack = ok ? 1u : 0u;
+            broadcast_bytes(&ack, 1);
+            return ok;
+        }
+        send_telemetry_frame_to_master(local_payload);
+        uint8_t ack = 0u;
+        recv_bytes(&ack, 1);
+        return ack != 0u;
     }
 
     socket_t primary_peer_fd() const {

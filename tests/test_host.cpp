@@ -52117,6 +52117,462 @@ int main(int argc, char** argv) {
     run_test("ai_taste_diag_rocm_uma_gtt", ai_taste_cli_tests::test_diag_rocm_uma_gtt);
     run_test("ai_taste_diag_driver_graph_and_oom", ai_taste_cli_tests::test_diag_driver_graph_and_oom);
     run_test("ai_taste_recipes_and_ledger_loading", ai_taste_cli_tests::test_recipes_and_ledger_loading);
+
+    run_test("tp_telemetry_wire_roundtrip_and_corrupt_rejection", []() {
+        ink::CacheStorageRankEntry cs_in;
+        cs_in.rank = 1;
+        cs_in.hostname = "dgx-spark-02";
+        cs_in.available = true;
+        cs_in.stale = false;
+        cs_in.rank_cache_dir = "/nvme/rank_cache";
+        cs_in.moe_nvme_dir = "/nvme/cold_moe";
+        cs_in.wgrc_files = 2;
+        cs_in.wgrc_bytes = 123456789ull;
+        cs_in.wgcm_files = 3;
+        cs_in.wgcm_bytes = 987654321ull;
+        cs_in.total_bytes = cs_in.wgrc_bytes + cs_in.wgcm_bytes;
+        cs_in.disk_free_bytes = 42ull * 1024ull * 1024ull * 1024ull;
+        cs_in.last_reclaim_files = 1;
+        cs_in.last_reclaim_bytes = 4096;
+        cs_in.last_reclaim_tmps = 2;
+        cs_in.last_reclaim_reason = "startup-gc";
+        cs_in.last_reclaim_ts_sec = 1770000123;
+        cs_in.total_reclaimed_files = 4;
+        cs_in.total_reclaimed_bytes = 16384;
+
+        auto cs_wire = ink::serialize_tp_cache_storage_telemetry(cs_in);
+        EXPECT_TRUE(cs_wire.size() > 16u);
+        ink::CacheStorageRankEntry cs_out;
+        EXPECT_TRUE(ink::deserialize_tp_cache_storage_telemetry(cs_wire.data(), cs_wire.size(), cs_out));
+        EXPECT_EQ(cs_out.rank, 1);
+        EXPECT_EQ(cs_out.hostname, std::string("dgx-spark-02"));
+        EXPECT_TRUE(cs_out.available);
+        EXPECT_EQ(cs_out.rank_cache_dir, std::string("/nvme/rank_cache"));
+        EXPECT_EQ(cs_out.moe_nvme_dir, std::string("/nvme/cold_moe"));
+        EXPECT_EQ(cs_out.wgrc_files, (uint64_t)2);
+        EXPECT_EQ(cs_out.wgrc_bytes, 123456789ull);
+        EXPECT_EQ(cs_out.wgcm_files, (uint64_t)3);
+        EXPECT_EQ(cs_out.wgcm_bytes, 987654321ull);
+        EXPECT_EQ(cs_out.total_bytes, cs_in.total_bytes);
+        EXPECT_EQ(cs_out.disk_free_bytes, cs_in.disk_free_bytes);
+        EXPECT_EQ(cs_out.last_reclaim_files, (uint64_t)1);
+        EXPECT_EQ(cs_out.last_reclaim_bytes, (uint64_t)4096);
+        EXPECT_EQ(cs_out.last_reclaim_tmps, (uint64_t)2);
+        EXPECT_EQ(cs_out.last_reclaim_reason, std::string("startup-gc"));
+        EXPECT_EQ(cs_out.last_reclaim_ts_sec, (int64_t)1770000123);
+        EXPECT_EQ(cs_out.total_reclaimed_files, (uint64_t)4);
+        EXPECT_EQ(cs_out.total_reclaimed_bytes, (uint64_t)16384);
+
+        EXPECT_TRUE(!ink::deserialize_tp_cache_storage_telemetry(nullptr, 0, cs_out));
+        EXPECT_TRUE(!ink::deserialize_tp_cache_storage_telemetry(cs_wire.data(), cs_wire.size() - 1, cs_out));
+        auto bad_magic = cs_wire;
+        bad_magic[0] ^= 0xFFu;
+        EXPECT_TRUE(!ink::deserialize_tp_cache_storage_telemetry(bad_magic.data(), bad_magic.size(), cs_out));
+
+        ink::ColdMoeRankEntry cm_in;
+        cm_in.rank = 2;
+        cm_in.hostname = "dgx-spark-03";
+        cm_in.available = true;
+        cm_in.active = true;
+        cm_in.total_expert_calls = 500;
+        cm_in.vram_hits = 420;
+        cm_in.cpu_executions = 10;
+        cm_in.pcie_streams = 70;
+        cm_in.vram_promotions = 15;
+        cm_in.ram_lru_misses = 8;
+        cm_in.lfu_decays = 3;
+        cm_in.ghost_hits = 4;
+        cm_in.scan_rejections = 2;
+        cm_in.metal_hits = 11;
+        cm_in.metal_misses = 12;
+        cm_in.metal_evictions = 13;
+        cm_in.nvme_bytes_read = 65536ull * 1024ull;
+        cm_in.graph_replays = 6;
+        cm_in.graph_replays_suppressed = 94;
+        cm_in.graph_segments_resumed = 5;
+        cm_in.graph_replay_layers = 18;
+
+        auto cm_wire = ink::serialize_tp_cold_moe_telemetry(cm_in);
+        EXPECT_TRUE(cm_wire.size() > 16u);
+        ink::ColdMoeRankEntry cm_out;
+        EXPECT_TRUE(ink::deserialize_tp_cold_moe_telemetry(cm_wire.data(), cm_wire.size(), cm_out));
+        EXPECT_EQ(cm_out.rank, 2);
+        EXPECT_EQ(cm_out.hostname, std::string("dgx-spark-03"));
+        EXPECT_TRUE(cm_out.available);
+        EXPECT_TRUE(cm_out.active);
+        EXPECT_EQ(cm_out.total_expert_calls, (uint64_t)500);
+        EXPECT_EQ(cm_out.vram_hits, (uint64_t)420);
+        EXPECT_EQ(cm_out.cpu_executions, (uint64_t)10);
+        EXPECT_EQ(cm_out.pcie_streams, (uint64_t)70);
+        EXPECT_EQ(cm_out.vram_promotions, (uint64_t)15);
+        EXPECT_EQ(cm_out.ram_lru_misses, (uint64_t)8);
+        EXPECT_EQ(cm_out.lfu_decays, (uint64_t)3);
+        EXPECT_EQ(cm_out.ghost_hits, (uint64_t)4);
+        EXPECT_EQ(cm_out.scan_rejections, (uint64_t)2);
+        EXPECT_EQ(cm_out.metal_hits, (uint64_t)11);
+        EXPECT_EQ(cm_out.metal_misses, (uint64_t)12);
+        EXPECT_EQ(cm_out.metal_evictions, (uint64_t)13);
+        EXPECT_EQ(cm_out.nvme_bytes_read, 65536ull * 1024ull);
+        EXPECT_EQ(cm_out.graph_replays, (uint64_t)6);
+        EXPECT_EQ(cm_out.graph_replays_suppressed, (uint64_t)94);
+        EXPECT_EQ(cm_out.graph_segments_resumed, (uint64_t)5);
+        EXPECT_EQ(cm_out.graph_replay_layers, (uint64_t)18);
+
+        EXPECT_TRUE(!ink::deserialize_tp_cold_moe_telemetry(nullptr, 0, cm_out));
+        EXPECT_TRUE(!ink::deserialize_tp_cold_moe_telemetry(cm_wire.data(), cm_wire.size() - 1, cm_out));
+        auto bad_cm = cm_wire;
+        bad_cm[1] ^= 0x55u;
+        EXPECT_TRUE(!ink::deserialize_tp_cold_moe_telemetry(bad_cm.data(), bad_cm.size(), cm_out));
+    });
+
+    run_test("tp_telemetry_multi_rank_aggregation_and_disk_free_min", []() {
+        ink::CacheStorageMetrics r0_cs;
+        r0_cs.available = true;
+        r0_cs.rank_cache_dir = "/nvme/rc";
+        r0_cs.moe_nvme_dir = "/nvme/cm";
+        r0_cs.wgrc_files = 1;
+        r0_cs.wgrc_bytes = 1000;
+        r0_cs.wgcm_files = 2;
+        r0_cs.wgcm_bytes = 2000;
+        r0_cs.total_bytes = 3000;
+        r0_cs.disk_free_bytes = 80ull * 1024ull * 1024ull * 1024ull;
+        r0_cs.last_reclaim_files = 1;
+        r0_cs.last_reclaim_bytes = 500;
+        r0_cs.last_reclaim_reason = "r0-gc";
+        r0_cs.last_reclaim_ts_sec = 1000;
+        r0_cs.total_reclaimed_files = 1;
+        r0_cs.total_reclaimed_bytes = 500;
+
+        ink::TpTelemetryAggregator agg1;
+        agg1.configure(1, "solo-host");
+        auto cs1 = agg1.build_cache_storage(r0_cs);
+        EXPECT_TRUE(cs1.available);
+        EXPECT_TRUE(cs1.ranks.empty());
+        EXPECT_EQ(cs1.disk_free_bytes, r0_cs.disk_free_bytes);
+
+        ink::TpTelemetryAggregator agg;
+        agg.configure(2, "spark-0");
+
+        ink::CacheStorageRankEntry r1_cs;
+        r1_cs.rank = 1;
+        r1_cs.hostname = "spark-1";
+        r1_cs.available = true;
+        r1_cs.rank_cache_dir = "/nvme/rc";
+        r1_cs.moe_nvme_dir = "/nvme/cm";
+        r1_cs.wgrc_files = 2;
+        r1_cs.wgrc_bytes = 3000;
+        r1_cs.wgcm_files = 1;
+        r1_cs.wgcm_bytes = 4000;
+        r1_cs.total_bytes = 7000;
+        r1_cs.disk_free_bytes = 12ull * 1024ull * 1024ull * 1024ull;
+        r1_cs.last_reclaim_files = 2;
+        r1_cs.last_reclaim_bytes = 900;
+        r1_cs.last_reclaim_reason = "r1-gc";
+        r1_cs.last_reclaim_ts_sec = 2000;
+        r1_cs.total_reclaimed_files = 3;
+        r1_cs.total_reclaimed_bytes = 1500;
+        agg.record_worker_cache_storage(r1_cs, 10000);
+
+        auto cs_agg = agg.build_cache_storage(r0_cs, 10500, 60000);
+        EXPECT_TRUE(cs_agg.available);
+        EXPECT_EQ(cs_agg.wgrc_files, (uint64_t)3);
+        EXPECT_EQ(cs_agg.wgrc_bytes, (uint64_t)4000);
+        EXPECT_EQ(cs_agg.wgcm_files, (uint64_t)3);
+        EXPECT_EQ(cs_agg.wgcm_bytes, (uint64_t)6000);
+        EXPECT_EQ(cs_agg.total_bytes, (uint64_t)10000);
+        EXPECT_EQ(cs_agg.disk_free_bytes, 12ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_EQ(cs_agg.disk_free_total_bytes, 92ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_EQ(cs_agg.last_reclaim_reason, std::string("r1-gc"));
+        EXPECT_EQ(cs_agg.last_reclaim_ts_sec, (int64_t)2000);
+        EXPECT_EQ(cs_agg.total_reclaimed_files, (uint64_t)4);
+        EXPECT_EQ(cs_agg.total_reclaimed_bytes, (uint64_t)2000);
+        EXPECT_EQ(cs_agg.ranks.size(), (size_t)2);
+        EXPECT_EQ(cs_agg.ranks[0].rank, 0);
+        EXPECT_EQ(cs_agg.ranks[0].hostname, std::string("spark-0"));
+        EXPECT_TRUE(!cs_agg.ranks[0].stale);
+        EXPECT_EQ(cs_agg.ranks[1].rank, 1);
+        EXPECT_EQ(cs_agg.ranks[1].hostname, std::string("spark-1"));
+        EXPECT_TRUE(!cs_agg.ranks[1].stale);
+
+        ink::ColdMoeMetrics r0_cm;
+        r0_cm.available = true;
+        r0_cm.active = true;
+        r0_cm.total_expert_calls = 100;
+        r0_cm.vram_hits = 80;
+        r0_cm.pcie_streams = 20;
+        r0_cm.nvme_bytes_read = 1048576;
+        r0_cm.graph_replays = 2;
+
+        ink::ColdMoeRankEntry r1_cm;
+        r1_cm.rank = 1;
+        r1_cm.hostname = "spark-1";
+        r1_cm.available = true;
+        r1_cm.active = true;
+        r1_cm.total_expert_calls = 120;
+        r1_cm.vram_hits = 90;
+        r1_cm.pcie_streams = 30;
+        r1_cm.nvme_bytes_read = 2097152;
+        r1_cm.graph_replays = 5;
+        agg.record_worker_cold_moe(r1_cm, 10000);
+
+        auto cm_agg = agg.build_cold_moe(r0_cm, 10500, 60000);
+        EXPECT_TRUE(cm_agg.available);
+        EXPECT_TRUE(cm_agg.active);
+        EXPECT_EQ(cm_agg.total_expert_calls, (uint64_t)220);
+        EXPECT_EQ(cm_agg.vram_hits, (uint64_t)170);
+        EXPECT_EQ(cm_agg.pcie_streams, (uint64_t)50);
+        EXPECT_EQ(cm_agg.nvme_bytes_read, (uint64_t)3145728);
+        EXPECT_EQ(cm_agg.graph_replays, (uint64_t)7);
+        EXPECT_EQ(cm_agg.ranks.size(), (size_t)2);
+        EXPECT_EQ(cm_agg.ranks[0].vram_hits, (uint64_t)80);
+        EXPECT_EQ(cm_agg.ranks[1].vram_hits, (uint64_t)90);
+
+        ink::TpTelemetryAggregator agg_shared;
+        agg_shared.configure(2, "single-host");
+        ink::CacheStorageRankEntry shared_r1 = ink::make_cache_storage_rank_entry(1, "single-host", r0_cs);
+        agg_shared.record_worker_cache_storage(shared_r1, 10000);
+        auto cs_shared = agg_shared.build_cache_storage(r0_cs, 10500, 60000);
+        EXPECT_EQ(cs_shared.wgrc_files, r0_cs.wgrc_files);
+        EXPECT_EQ(cs_shared.wgrc_bytes, r0_cs.wgrc_bytes);
+        EXPECT_EQ(cs_shared.total_bytes, r0_cs.total_bytes);
+        EXPECT_EQ(cs_shared.disk_free_total_bytes, r0_cs.disk_free_bytes);
+        EXPECT_EQ(cs_shared.ranks.size(), (size_t)2);
+
+        ink::TpTelemetryAggregator agg_full;
+        agg_full.configure(2, "spark-0");
+        ink::CacheStorageRankEntry full_r1;
+        full_r1.rank = 1;
+        full_r1.hostname = "spark-1";
+        full_r1.available = true;
+        full_r1.disk_free_known = true;
+        full_r1.disk_free_bytes = 0;
+        full_r1.total_bytes = 4096;
+        agg_full.record_worker_cache_storage(full_r1, 10000);
+        auto cs_full = agg_full.build_cache_storage(r0_cs, 10500, 60000);
+        EXPECT_TRUE(cs_full.disk_free_known);
+        EXPECT_EQ(cs_full.disk_free_bytes, (uint64_t)0);
+    });
+
+    run_test("tp_telemetry_missing_and_stale_rank_fallback", []() {
+        ink::TpTelemetryAggregator agg;
+        agg.configure(3, "spark-0");
+
+        ink::CacheStorageMetrics r0_cs;
+        r0_cs.available = true;
+        r0_cs.wgrc_files = 1;
+        r0_cs.wgrc_bytes = 5000;
+        r0_cs.total_bytes = 5000;
+        r0_cs.disk_free_bytes = 40ull * 1024ull * 1024ull * 1024ull;
+
+        ink::CacheStorageRankEntry r1_cs;
+        r1_cs.rank = 1;
+        r1_cs.hostname = "spark-1";
+        r1_cs.available = true;
+        r1_cs.wgrc_files = 1;
+        r1_cs.wgrc_bytes = 6000;
+        r1_cs.total_bytes = 6000;
+        r1_cs.disk_free_bytes = 25ull * 1024ull * 1024ull * 1024ull;
+        agg.record_worker_cache_storage(r1_cs, 1000);
+
+        auto cs_missing = agg.build_cache_storage(r0_cs, 2000, 10000);
+        EXPECT_EQ(cs_missing.ranks.size(), (size_t)3);
+        EXPECT_TRUE(!cs_missing.ranks[0].stale);
+        EXPECT_TRUE(!cs_missing.ranks[1].stale);
+        EXPECT_TRUE(!cs_missing.ranks[2].available);
+        EXPECT_TRUE(cs_missing.ranks[2].stale);
+        EXPECT_EQ(cs_missing.disk_free_bytes, 25ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_EQ(cs_missing.total_bytes, (uint64_t)11000);
+
+        auto cs_stale = agg.build_cache_storage(r0_cs, 25000, 10000);
+        EXPECT_TRUE(cs_stale.ranks[1].stale);
+        EXPECT_TRUE(cs_stale.ranks[1].available);
+        EXPECT_EQ(cs_stale.ranks[1].total_bytes, (uint64_t)6000);
+
+        ink::ColdMoeMetrics r0_cm;
+        r0_cm.available = true;
+        r0_cm.active = true;
+        r0_cm.total_expert_calls = 50;
+        r0_cm.vram_hits = 45;
+
+        ink::ColdMoeRankEntry r1_cm;
+        r1_cm.rank = 1;
+        r1_cm.hostname = "spark-1";
+        r1_cm.available = true;
+        r1_cm.active = true;
+        r1_cm.total_expert_calls = 60;
+        r1_cm.vram_hits = 50;
+        agg.record_worker_cold_moe(r1_cm, 1000);
+
+        agg.mark_worker_stale(1);
+        auto cm_stale = agg.build_cold_moe(r0_cm, 2000, 10000);
+        EXPECT_EQ(cm_stale.ranks.size(), (size_t)3);
+        EXPECT_TRUE(!cm_stale.ranks[0].stale);
+        EXPECT_TRUE(cm_stale.ranks[1].stale);
+        EXPECT_TRUE(cm_stale.ranks[2].stale);
+        EXPECT_TRUE(!cm_stale.ranks[2].available);
+        EXPECT_EQ(cm_stale.total_expert_calls, (uint64_t)110);
+    });
+
+    run_test("tp_telemetry_status_json_schema_and_dashboard_markers", []() {
+        ink::ServerMetrics sm_solo("DeepSeek-V4.1", "cuda", 4, 262144, false, false, "1.0.0");
+        ink::CacheStorageMetrics solo_cs;
+        solo_cs.available = true;
+        solo_cs.total_bytes = 4096;
+        solo_cs.disk_free_bytes = 100ull * 1024ull * 1024ull * 1024ull;
+        ink::ColdMoeMetrics solo_cm;
+        solo_cm.available = true;
+        solo_cm.active = true;
+        solo_cm.total_expert_calls = 42;
+        sm_solo.update_cache_storage_metrics(solo_cs);
+        sm_solo.update_cold_moe_metrics(solo_cm);
+        auto j_solo = json::parse(sm_solo.format_status_json());
+        EXPECT_TRUE(!j_solo["cache_storage"].contains("ranks"));
+        EXPECT_TRUE(!j_solo["cold_moe"].contains("ranks"));
+
+        ink::TpTelemetryAggregator agg;
+        agg.configure(2, "spark-a");
+        ink::CacheStorageRankEntry w_cs;
+        w_cs.rank = 1;
+        w_cs.hostname = "spark-b";
+        w_cs.available = true;
+        w_cs.wgrc_files = 1;
+        w_cs.wgrc_bytes = 8192;
+        w_cs.wgcm_files = 1;
+        w_cs.wgcm_bytes = 16384;
+        w_cs.total_bytes = 24576;
+        w_cs.disk_free_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+        agg.record_worker_cache_storage(w_cs, 1000);
+
+        ink::ColdMoeRankEntry w_cm;
+        w_cm.rank = 1;
+        w_cm.hostname = "spark-b";
+        w_cm.available = true;
+        w_cm.active = true;
+        w_cm.total_expert_calls = 80;
+        w_cm.vram_hits = 60;
+        w_cm.pcie_streams = 20;
+        w_cm.nvme_bytes_read = 4194304;
+        agg.record_worker_cold_moe(w_cm, 1000);
+
+        ink::ServerMetrics sm_tp("DeepSeek-V4.1", "cuda", 4, 262144, false, false, "1.0.0");
+        sm_tp.update_cache_storage_metrics(agg.build_cache_storage(solo_cs, 1500, 60000));
+        sm_tp.update_cold_moe_metrics(agg.build_cold_moe(solo_cm, 1500, 60000));
+        auto j_tp = json::parse(sm_tp.format_status_json());
+
+        const auto& jcs = j_tp["cache_storage"];
+        EXPECT_TRUE(jcs["available"].b);
+        EXPECT_EQ((uint64_t)jcs["total_bytes"].num, (uint64_t)(4096 + 24576));
+        EXPECT_EQ((uint64_t)jcs["disk_free_bytes"].num, 4ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_EQ((uint64_t)jcs["disk_free_total_bytes"].num, 104ull * 1024ull * 1024ull * 1024ull);
+        EXPECT_TRUE(jcs.contains("ranks"));
+        EXPECT_EQ(jcs["ranks"].arr.size(), (size_t)2);
+        EXPECT_EQ((int)jcs["ranks"].arr[0]["rank"].num, 0);
+        EXPECT_EQ(jcs["ranks"].arr[0]["hostname"].str, std::string("spark-a"));
+        EXPECT_EQ((int)jcs["ranks"].arr[1]["rank"].num, 1);
+        EXPECT_EQ(jcs["ranks"].arr[1]["hostname"].str, std::string("spark-b"));
+        EXPECT_EQ((uint64_t)jcs["ranks"].arr[1]["disk_free_bytes"].num, 4ull * 1024ull * 1024ull * 1024ull);
+
+        const auto& jcm = j_tp["cold_moe"];
+        EXPECT_TRUE(jcm["available"].b);
+        EXPECT_TRUE(jcm["active"].b);
+        EXPECT_EQ((uint64_t)jcm["total_expert_calls"].num, (uint64_t)122);
+        EXPECT_EQ((uint64_t)jcm["nvme_bytes_read"].num, (uint64_t)4194304);
+        EXPECT_TRUE(jcm.contains("ranks"));
+        EXPECT_EQ(jcm["ranks"].arr.size(), (size_t)2);
+        EXPECT_EQ((int)jcm["ranks"].arr[1]["rank"].num, 1);
+        EXPECT_EQ(jcm["ranks"].arr[1]["hostname"].str, std::string("spark-b"));
+        EXPECT_EQ((uint64_t)jcm["ranks"].arr[1]["vram_hits"].num, (uint64_t)60);
+
+        const std::string html(ink::kDashboardHtml);
+        EXPECT_TRUE(html.find("cold-moe-ranks-wrap") != std::string::npos);
+        EXPECT_TRUE(html.find("cold-moe-ranks-tbody") != std::string::npos);
+        EXPECT_TRUE(html.find("cache-storage-ranks-wrap") != std::string::npos);
+        EXPECT_TRUE(html.find("cache-storage-ranks-tbody") != std::string::npos);
+        EXPECT_TRUE(html.find("LOW_DISK_WARN_BYTES") != std::string::npos);
+        EXPECT_TRUE(html.find("LOW_DISK_CRIT_BYTES") != std::string::npos);
+    });
+
+    run_test("tp_control_link_startup_telemetry_sync_loopback", []() {
+        ink::DsTpControlLink master_ds;
+        int port_ds = master_ds.listen_ephemeral("127.0.0.1");
+        ink::CacheStorageRankEntry worker_cs;
+        worker_cs.rank = 1;
+        worker_cs.hostname = "worker-ds-1";
+        worker_cs.available = true;
+        worker_cs.wgrc_files = 2;
+        worker_cs.wgrc_bytes = 2048;
+        worker_cs.total_bytes = 2048;
+        worker_cs.disk_free_bytes = 9ull * 1024ull * 1024ull * 1024ull;
+
+        std::thread t_ds([&]() {
+            ink::DsTpControlLink worker;
+            worker.connect_to("127.0.0.1", port_ds, 1, 5);
+            std::vector<std::vector<uint8_t>> unused;
+            auto payload = ink::serialize_tp_cache_storage_telemetry(worker_cs);
+            worker.gather_startup_telemetry(2, 1, payload, unused);
+        });
+        master_ds.accept_workers(2);
+        std::vector<std::vector<uint8_t>> ds_payloads;
+        EXPECT_TRUE(master_ds.gather_startup_telemetry(2, 0, {}, ds_payloads));
+        t_ds.join();
+        EXPECT_EQ(ds_payloads.size(), (size_t)1);
+        ink::CacheStorageRankEntry got_ds;
+        EXPECT_TRUE(ink::deserialize_tp_cache_storage_telemetry(ds_payloads[0].data(), ds_payloads[0].size(), got_ds));
+        EXPECT_EQ(got_ds.rank, 1);
+        EXPECT_EQ(got_ds.hostname, std::string("worker-ds-1"));
+        EXPECT_EQ(got_ds.disk_free_bytes, 9ull * 1024ull * 1024ull * 1024ull);
+
+        ink::TpControlLink master_tp;
+        int port_tp = master_tp.listen_ephemeral("127.0.0.1");
+        ink::ColdMoeRankEntry worker_cm;
+        worker_cm.rank = 1;
+        worker_cm.hostname = "worker-tp-1";
+        worker_cm.available = true;
+        worker_cm.active = true;
+        worker_cm.total_expert_calls = 77;
+        worker_cm.vram_hits = 70;
+        worker_cm.nvme_bytes_read = 8192;
+
+        std::thread t_tp([&]() {
+            ink::TpControlLink worker;
+            worker.connect_to("127.0.0.1", port_tp, 1, 50, 2, 5000);
+            std::vector<std::vector<uint8_t>> unused;
+            auto payload = ink::serialize_tp_cold_moe_telemetry(worker_cm);
+            worker.gather_startup_telemetry(2, 1, payload, unused);
+        });
+        master_tp.accept_workers(2, 5000);
+        std::vector<std::vector<uint8_t>> tp_payloads;
+        EXPECT_TRUE(master_tp.gather_startup_telemetry(2, 0, {}, tp_payloads));
+        t_tp.join();
+        EXPECT_EQ(tp_payloads.size(), (size_t)1);
+        ink::ColdMoeRankEntry got_tp;
+        EXPECT_TRUE(ink::deserialize_tp_cold_moe_telemetry(tp_payloads[0].data(), tp_payloads[0].size(), got_tp));
+        EXPECT_EQ(got_tp.rank, 1);
+        EXPECT_EQ(got_tp.hostname, std::string("worker-tp-1"));
+        EXPECT_EQ(got_tp.total_expert_calls, (uint64_t)77);
+        EXPECT_EQ(got_tp.vram_hits, (uint64_t)70);
+        EXPECT_EQ(got_tp.nvme_bytes_read, (uint64_t)8192);
+
+        ink::DsTpControlLink master_drain;
+        int port_drain = master_drain.listen_ephemeral("127.0.0.1");
+        std::thread t_drain([&]() {
+            ink::DsTpControlLink worker;
+            worker.connect_to("127.0.0.1", port_drain, 1, 5);
+            std::vector<uint8_t> big(128u, 0xABu);
+            worker.send_telemetry_frame_to_master(big);
+            auto small = ink::serialize_tp_cache_storage_telemetry(worker_cs);
+            worker.send_telemetry_frame_to_master(small);
+        });
+        master_drain.accept_workers(2);
+        std::vector<uint8_t> rejected_frame;
+        EXPECT_TRUE(!master_drain.recv_telemetry_frame_from_peer(0, rejected_frame, 64u));
+        std::vector<uint8_t> next_frame;
+        EXPECT_TRUE(master_drain.recv_telemetry_frame_from_peer(0, next_frame, 4096u));
+        t_drain.join();
+        ink::CacheStorageRankEntry after_drain;
+        EXPECT_TRUE(ink::deserialize_tp_cache_storage_telemetry(next_frame.data(), next_frame.size(), after_drain));
+        EXPECT_EQ(after_drain.hostname, std::string("worker-ds-1"));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

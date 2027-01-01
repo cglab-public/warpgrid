@@ -273,6 +273,21 @@ tbody tr:hover{background:#f8fbfa}
             <span class="pill neutral" id="cold-moe-badge">—</span>
           </div>
           <div class="stat-list" id="cold-moe-stats"></div>
+          <div id="cold-moe-ranks-wrap" class="table-wrapper" style="display:none;margin-top:12px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Host</th>
+                  <th>Calls</th>
+                  <th>VRAM Hits</th>
+                  <th>PCIe / Misses</th>
+                  <th>NVMe Read</th>
+                </tr>
+              </thead>
+              <tbody id="cold-moe-ranks-tbody"></tbody>
+            </table>
+          </div>
         </div>
         <div class="card" id="cache-storage-card" style="display:none">
           <div class="section-head">
@@ -280,6 +295,21 @@ tbody tr:hover{background:#f8fbfa}
             <span class="pill neutral" id="cache-storage-badge">—</span>
           </div>
           <div class="stat-list" id="cache-storage-stats"></div>
+          <div id="cache-storage-ranks-wrap" class="table-wrapper" style="display:none;margin-top:12px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Host</th>
+                  <th>.wgrc</th>
+                  <th>.wgcm</th>
+                  <th>Total</th>
+                  <th>Disk Free</th>
+                </tr>
+              </thead>
+              <tbody id="cache-storage-ranks-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -994,11 +1024,15 @@ tbody tr:hover{background:#f8fbfa}
     ]);
   }
 
+  const LOW_DISK_WARN_BYTES = 20 * 1024 * 1024 * 1024;
+  const LOW_DISK_CRIT_BYTES = 5 * 1024 * 1024 * 1024;
+
   function renderColdMoe(okSnaps){
     let anyAvail = false, anyActive = false, anyMetal = false;
     let totalCalls = 0, vramHits = 0, cpuExec = 0, pcieStreams = 0;
     let vramPromos = 0, ramMisses = 0, lfuDecays = 0, ghostHits = 0, scanRej = 0;
     let metalHits = 0, metalMisses = 0, metalEvict = 0, nvmeBytes = 0;
+    const rankRows = [];
     for (const { snap } of okSnaps) {
       const sd = snap.data || {};
       const cm = sd.cold_moe;
@@ -1021,6 +1055,9 @@ tbody tr:hover{background:#f8fbfa}
       if (sd.backend === "metal" || num(cm.metal_hits) > 0 || num(cm.metal_misses) > 0 || num(cm.metal_evictions) > 0) {
         anyMetal = true;
       }
+      if (Array.isArray(cm.ranks) && cm.ranks.length > 1) {
+        for (const rk of cm.ranks) rankRows.push(rk);
+      }
     }
     const card = document.getElementById("cold-moe-card");
     const visible = anyAvail || anyActive;
@@ -1029,7 +1066,8 @@ tbody tr:hover{background:#f8fbfa}
 
     const badge = document.getElementById("cold-moe-badge");
     badge.className = anyActive ? "pill" : "pill neutral";
-    badge.textContent = anyActive ? "Active" : "Standby";
+    const tpSuffix = rankRows.length > 1 ? (" · TP=" + rankRows.length) : "";
+    badge.textContent = (anyActive ? "Active" : "Standby") + tpSuffix;
 
     const vramPct = totalCalls > 0 ? (100 * vramHits / totalCalls) : 0;
     const items = [
@@ -1047,16 +1085,65 @@ tbody tr:hover{background:#f8fbfa}
       items.push(["Metal Evictions", fmtNum(metalEvict, 0)]);
     }
     renderStatList("cold-moe-stats", items);
+
+    const ranksWrap = document.getElementById("cold-moe-ranks-wrap");
+    const ranksTbody = document.getElementById("cold-moe-ranks-tbody");
+    if (rankRows.length > 1) {
+      ranksWrap.style.display = "";
+      const trs = rankRows.map(rk => {
+        const tr = document.createElement("tr");
+        const th = document.createElement("th");
+        th.textContent = "Rank " + fmtNum(rk.rank, 0);
+        if (rk.stale === true) {
+          const sp = document.createElement("span");
+          sp.className = "pill warn";
+          sp.style.marginLeft = "6px";
+          sp.textContent = "STALE";
+          th.appendChild(sp);
+        }
+        tr.appendChild(th);
+
+        const tdHost = document.createElement("td");
+        tdHost.className = "mono";
+        tdHost.textContent = rk.hostname || "—";
+        tr.appendChild(tdHost);
+
+        const calls = num(rk.total_expert_calls);
+        const hits = num(rk.vram_hits);
+        const tdCalls = document.createElement("td");
+        tdCalls.textContent = rk.available === false ? "—" : fmtNum(calls, 0);
+        tr.appendChild(tdCalls);
+
+        const tdHits = document.createElement("td");
+        tdHits.textContent = rk.available === false ? "—" : (calls > 0 ? (fmtNum(hits, 0) + " (" + fmtNum(100 * hits / calls, 1) + "%)") : fmtNum(hits, 0));
+        tr.appendChild(tdHits);
+
+        const tdMiss = document.createElement("td");
+        tdMiss.textContent = rk.available === false ? "—" : (fmtNum(rk.pcie_streams, 0) + " / " + fmtNum(rk.ram_lru_misses, 0));
+        tr.appendChild(tdMiss);
+
+        const tdNvme = document.createElement("td");
+        tdNvme.textContent = rk.available === false ? "—" : fmtBytes(rk.nvme_bytes_read);
+        tr.appendChild(tdNvme);
+        return tr;
+      });
+      ranksTbody.replaceChildren(...trs);
+    } else {
+      ranksWrap.style.display = "none";
+      ranksTbody.replaceChildren();
+    }
     return true;
   }
 
   function renderCacheStorage(okSnaps){
     let anyAvail = false;
     let wgrcFiles = 0, wgrcBytes = 0, wgcmFiles = 0, wgcmBytes = 0;
-    let totalBytes = 0, diskFree = 0;
+    let totalBytes = 0, diskFree = 0, minDiskFree = 0;
+    let haveDiskFree = false;
     let totRecFiles = 0, totRecBytes = 0;
     let lastRecTs = 0, lastRecFiles = 0, lastRecBytes = 0, lastRecTmps = 0, lastRecReason = "";
     const dirs = [];
+    const rankRows = [];
     for (const { snap } of okSnaps) {
       const cs = (snap.data || {}).cache_storage;
       if (!cs || cs.available !== true) continue;
@@ -1066,7 +1153,13 @@ tbody tr:hover{background:#f8fbfa}
       wgcmFiles += num(cs.wgcm_files);
       wgcmBytes += num(cs.wgcm_bytes);
       totalBytes += num(cs.total_bytes);
-      diskFree += num(cs.disk_free_bytes);
+      const df = num(cs.disk_free_bytes);
+      const dfKnown = cs.disk_free_known === true || df > 0;
+      diskFree += df;
+      if (dfKnown && (!haveDiskFree || df < minDiskFree)) {
+        minDiskFree = df;
+        haveDiskFree = true;
+      }
       totRecFiles += num(cs.total_reclaimed_files);
       totRecBytes += num(cs.total_reclaimed_bytes);
       const ts = num(cs.last_reclaim_ts_sec);
@@ -1083,14 +1176,21 @@ tbody tr:hover{background:#f8fbfa}
       if (typeof cs.moe_nvme_dir === "string" && cs.moe_nvme_dir && !dirs.includes(cs.moe_nvme_dir)) {
         dirs.push(cs.moe_nvme_dir);
       }
+      if (Array.isArray(cs.ranks) && cs.ranks.length > 1) {
+        for (const rk of cs.ranks) rankRows.push(rk);
+      }
     }
     const card = document.getElementById("cache-storage-card");
     card.style.display = anyAvail ? "" : "none";
     if (!anyAvail) return false;
 
+    const multiRank = rankRows.length > 1;
+    const effectiveFree = multiRank ? minDiskFree : diskFree;
     const badge = document.getElementById("cache-storage-badge");
-    badge.className = "pill";
-    badge.textContent = fmtBytes(totalBytes);
+    const isCritDisk = haveDiskFree && minDiskFree < LOW_DISK_CRIT_BYTES;
+    const isWarnDisk = !isCritDisk && haveDiskFree && minDiskFree < LOW_DISK_WARN_BYTES;
+    badge.className = isCritDisk ? "pill err" : (isWarnDisk ? "pill warn" : "pill");
+    badge.textContent = fmtBytes(totalBytes) + (multiRank ? (" · TP=" + rankRows.length) : "");
 
     let lastRecText = "—";
     if (lastRecTs > 0 || lastRecReason) {
@@ -1103,13 +1203,74 @@ tbody tr:hover{background:#f8fbfa}
     }
 
     renderStatList("cache-storage-stats", [
-      ["Total Cache / Disk Free", fmtBytes(totalBytes) + " / " + (diskFree > 0 ? fmtBytes(diskFree) : "—"), true],
+      [multiRank ? "Total Cache / Min Disk Free" : "Total Cache / Disk Free", fmtBytes(totalBytes) + " / " + (haveDiskFree ? fmtBytes(effectiveFree) : "—"), true],
       ["Rank Cache (.wgrc)", fmtNum(wgrcFiles, 0) + " files · " + fmtBytes(wgrcBytes), true],
       ["Cold-MoE (.wgcm)", fmtNum(wgcmFiles, 0) + " files · " + fmtBytes(wgcmBytes), true],
       ["Total Reclaimed", fmtNum(totRecFiles, 0) + " files · " + fmtBytes(totRecBytes), true],
       ["Last Reclaim", lastRecText, true],
       ["Cache Dirs", dirs.length > 0 ? dirs.join(" · ") : "—", true]
     ]);
+
+    const ranksWrap = document.getElementById("cache-storage-ranks-wrap");
+    const ranksTbody = document.getElementById("cache-storage-ranks-tbody");
+    if (multiRank) {
+      ranksWrap.style.display = "";
+      const trs = rankRows.map(rk => {
+        const tr = document.createElement("tr");
+        const th = document.createElement("th");
+        th.textContent = "Rank " + fmtNum(rk.rank, 0);
+        if (rk.stale === true) {
+          const sp = document.createElement("span");
+          sp.className = "pill warn";
+          sp.style.marginLeft = "6px";
+          sp.textContent = "STALE";
+          th.appendChild(sp);
+        }
+        tr.appendChild(th);
+
+        const tdHost = document.createElement("td");
+        tdHost.className = "mono";
+        tdHost.textContent = rk.hostname || "—";
+        tr.appendChild(tdHost);
+
+        const tdWgrc = document.createElement("td");
+        tdWgrc.textContent = rk.available === false ? "—" : (fmtNum(rk.wgrc_files, 0) + " · " + fmtBytes(rk.wgrc_bytes));
+        tr.appendChild(tdWgrc);
+
+        const tdWgcm = document.createElement("td");
+        tdWgcm.textContent = rk.available === false ? "—" : (fmtNum(rk.wgcm_files, 0) + " · " + fmtBytes(rk.wgcm_bytes));
+        tr.appendChild(tdWgcm);
+
+        const tdTot = document.createElement("td");
+        tdTot.textContent = rk.available === false ? "—" : fmtBytes(rk.total_bytes);
+        tr.appendChild(tdTot);
+
+        const tdFree = document.createElement("td");
+        const rdf = num(rk.disk_free_bytes);
+        const rdfKnown = rk.disk_free_known === true || rdf > 0;
+        if (rk.available === false || !rdfKnown) {
+          tdFree.textContent = "—";
+        } else if (rdf < LOW_DISK_CRIT_BYTES) {
+          const sp = document.createElement("span");
+          sp.className = "pill err";
+          sp.textContent = fmtBytes(rdf);
+          tdFree.appendChild(sp);
+        } else if (rdf < LOW_DISK_WARN_BYTES) {
+          const sp = document.createElement("span");
+          sp.className = "pill warn";
+          sp.textContent = fmtBytes(rdf);
+          tdFree.appendChild(sp);
+        } else {
+          tdFree.textContent = fmtBytes(rdf);
+        }
+        tr.appendChild(tdFree);
+        return tr;
+      });
+      ranksTbody.replaceChildren(...trs);
+    } else {
+      ranksWrap.style.display = "none";
+      ranksTbody.replaceChildren();
+    }
     return true;
   }
 

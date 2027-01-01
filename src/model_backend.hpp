@@ -42,6 +42,7 @@ public:
     virtual ~ModelBackend() = default;
     virtual void fill_cold_moe_metrics(ColdMoeMetrics&) const {}
     virtual void fill_cache_storage_metrics(CacheStorageMetrics&) const {}
+    virtual void sync_tp_telemetry(bool force = false) { (void)force; }
 
     virtual std::string arch_name() const = 0;
 

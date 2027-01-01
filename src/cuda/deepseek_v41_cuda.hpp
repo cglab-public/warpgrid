@@ -62,6 +62,7 @@ struct DeepSeekV41Model : public ModelBackend {
     uint64_t slot_state_fingerprint() const override;
     void fill_cold_moe_metrics(ColdMoeMetrics& cm) const override;
     void fill_cache_storage_metrics(CacheStorageMetrics& cs) const override;
+    void sync_tp_telemetry(bool force = false) override;
     RuntimeProfile runtime_profile() const override;
     bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
     bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;

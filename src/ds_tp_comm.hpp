@@ -95,6 +95,7 @@ enum class DsTpOp : int32_t {
     ForwardVerifyTree = 27,
     CommitTreePath = 28,
     DumpReapProfile = 29,
+    CollectTelemetry = 30,
 };
 
 struct DsTpStepCmd {
@@ -313,6 +314,62 @@ public:
 
     size_t peer_count() const {
         return peer_fds_.size();
+    }
+
+    void send_telemetry_frame_to_master(const std::vector<uint8_t>& payload) {
+        uint32_t len = static_cast<uint32_t>(payload.size());
+        send_all(master_fd_, &len, sizeof(len));
+        if (len > 0) send_all(master_fd_, payload.data(), len);
+    }
+
+    bool recv_telemetry_frame_from_peer(size_t peer_idx, std::vector<uint8_t>& out, uint32_t max_bytes = 65536u) {
+        if (peer_idx >= peer_fds_.size() || peer_fds_[peer_idx] == kInvalidSocket) return false;
+        socket_t fd = peer_fds_[peer_idx];
+        uint32_t len = 0;
+        recv_all(fd, &len, sizeof(len));
+        if (len > max_bytes) {
+            constexpr uint32_t kMaxDrainBytes = 1048576u;
+            if (len > kMaxDrainBytes) {
+                close_all();
+                throw std::runtime_error("DsTpControlLink telemetry frame exceeds drain limit");
+            }
+            uint8_t sink[4096];
+            uint32_t rem = len;
+            while (rem > 0) {
+                uint32_t chunk = std::min<uint32_t>(rem, static_cast<uint32_t>(sizeof(sink)));
+                recv_all(fd, sink, chunk);
+                rem -= chunk;
+            }
+            out.clear();
+            return false;
+        }
+        out.resize(len);
+        if (len > 0) recv_all(fd, out.data(), len);
+        return true;
+    }
+
+    bool gather_startup_telemetry(int tp_size, int tp_rank,
+                                  const std::vector<uint8_t>& local_payload,
+                                  std::vector<std::vector<uint8_t>>& out_worker_payloads,
+                                  uint32_t max_bytes = 65536u) {
+        out_worker_payloads.clear();
+        if (tp_size <= 1) return true;
+        if (tp_rank == 0) {
+            out_worker_payloads.resize(peer_fds_.size());
+            bool ok = true;
+            for (size_t i = 0; i < peer_fds_.size(); ++i) {
+                if (!recv_telemetry_frame_from_peer(i, out_worker_payloads[i], max_bytes)) {
+                    ok = false;
+                }
+            }
+            uint8_t ack = ok ? 1u : 0u;
+            broadcast_bytes(&ack, 1);
+            return ok;
+        }
+        send_telemetry_frame_to_master(local_payload);
+        uint8_t ack = 0u;
+        recv_bytes(&ack, 1);
+        return ack != 0u;
     }
 
     void exchange_peer(const void* send_buf, void* recv_buf, size_t n, int tp_rank) {

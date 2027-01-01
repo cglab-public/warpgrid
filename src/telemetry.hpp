@@ -618,6 +618,31 @@ RuntimeProfile collect_runtime_profile(const ModelT& model) {
     return p;
 }
 
+struct ColdMoeRankEntry {
+    int32_t rank = 0;
+    std::string hostname;
+    bool available = false;
+    bool active = false;
+    bool stale = false;
+    uint64_t total_expert_calls = 0;
+    uint64_t vram_hits = 0;
+    uint64_t cpu_executions = 0;
+    uint64_t pcie_streams = 0;
+    uint64_t vram_promotions = 0;
+    uint64_t ram_lru_misses = 0;
+    uint64_t lfu_decays = 0;
+    uint64_t ghost_hits = 0;
+    uint64_t scan_rejections = 0;
+    uint64_t metal_hits = 0;
+    uint64_t metal_misses = 0;
+    uint64_t metal_evictions = 0;
+    uint64_t nvme_bytes_read = 0;
+    uint64_t graph_replays = 0;
+    uint64_t graph_replays_suppressed = 0;
+    uint64_t graph_segments_resumed = 0;
+    uint64_t graph_replay_layers = 0;
+};
+
 struct ColdMoeMetrics {
     bool available = false;
     bool active = false;
@@ -638,6 +663,7 @@ struct ColdMoeMetrics {
     uint64_t graph_replays_suppressed = 0;
     uint64_t graph_segments_resumed = 0;
     uint64_t graph_replay_layers = 0;
+    std::vector<ColdMoeRankEntry> ranks;
 
     template<class Stats>
     void set_tier_stats(const Stats& stats) {
@@ -650,6 +676,487 @@ struct ColdMoeMetrics {
         ram_lru_misses = stats.ram_lru_misses;
         lfu_decays = stats.lfu_decays;
         nvme_bytes_read = stats.nvme_bytes_read;
+    }
+};
+
+inline std::string local_telemetry_hostname() {
+    char buf[129] = {0};
+#ifdef _WIN32
+    ink::win32::ensure_winsock();
+#endif
+    if (::gethostname(buf, 128) == 0 && buf[0] != '\0') {
+        buf[128] = '\0';
+        return std::string(buf);
+    }
+    return "unknown";
+}
+
+inline int64_t telemetry_steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline CacheStorageRankEntry make_cache_storage_rank_entry(
+    int32_t rank, const std::string& hostname, const CacheStorageMetrics& cs) {
+    CacheStorageRankEntry e;
+    e.rank = rank;
+    e.hostname = hostname;
+    e.available = cs.available;
+    e.stale = false;
+    e.disk_free_known = cs.disk_free_known || cs.disk_free_bytes > 0;
+    e.rank_cache_dir = cs.rank_cache_dir;
+    e.moe_nvme_dir = cs.moe_nvme_dir;
+    e.wgrc_files = cs.wgrc_files;
+    e.wgrc_bytes = cs.wgrc_bytes;
+    e.wgcm_files = cs.wgcm_files;
+    e.wgcm_bytes = cs.wgcm_bytes;
+    e.total_bytes = cs.total_bytes;
+    e.disk_free_bytes = cs.disk_free_bytes;
+    e.last_reclaim_files = cs.last_reclaim_files;
+    e.last_reclaim_bytes = cs.last_reclaim_bytes;
+    e.last_reclaim_tmps = cs.last_reclaim_tmps;
+    e.last_reclaim_reason = cs.last_reclaim_reason;
+    e.last_reclaim_ts_sec = cs.last_reclaim_ts_sec;
+    e.total_reclaimed_files = cs.total_reclaimed_files;
+    e.total_reclaimed_bytes = cs.total_reclaimed_bytes;
+    return e;
+}
+
+inline ColdMoeRankEntry make_cold_moe_rank_entry(
+    int32_t rank, const std::string& hostname, const ColdMoeMetrics& cm) {
+    ColdMoeRankEntry e;
+    e.rank = rank;
+    e.hostname = hostname;
+    e.available = cm.available;
+    e.active = cm.active;
+    e.stale = false;
+    e.total_expert_calls = cm.total_expert_calls;
+    e.vram_hits = cm.vram_hits;
+    e.cpu_executions = cm.cpu_executions;
+    e.pcie_streams = cm.pcie_streams;
+    e.vram_promotions = cm.vram_promotions;
+    e.ram_lru_misses = cm.ram_lru_misses;
+    e.lfu_decays = cm.lfu_decays;
+    e.ghost_hits = cm.ghost_hits;
+    e.scan_rejections = cm.scan_rejections;
+    e.metal_hits = cm.metal_hits;
+    e.metal_misses = cm.metal_misses;
+    e.metal_evictions = cm.metal_evictions;
+    e.nvme_bytes_read = cm.nvme_bytes_read;
+    e.graph_replays = cm.graph_replays;
+    e.graph_replays_suppressed = cm.graph_replays_suppressed;
+    e.graph_segments_resumed = cm.graph_segments_resumed;
+    e.graph_replay_layers = cm.graph_replay_layers;
+    return e;
+}
+
+namespace tp_telemetry_wire {
+
+constexpr uint32_t kCacheStorageMagic = 0x53434757u;
+constexpr uint32_t kColdMoeMagic = 0x4D434757u;
+constexpr uint32_t kWireVersion = 1u;
+constexpr size_t kMaxWireStringBytes = 4096u;
+
+inline void append_u8(std::vector<uint8_t>& out, uint8_t v) {
+    out.push_back(v);
+}
+
+inline void append_u16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+inline void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+inline void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+inline void append_str(std::vector<uint8_t>& out, const std::string& s) {
+    size_t n = std::min(s.size(), kMaxWireStringBytes);
+    append_u16(out, static_cast<uint16_t>(n));
+    out.insert(out.end(), s.data(), s.data() + n);
+}
+
+inline bool read_u8(const uint8_t* data, size_t len, size_t& off, uint8_t& out) {
+    if (off + 1u > len) return false;
+    out = data[off++];
+    return true;
+}
+
+inline bool read_u16(const uint8_t* data, size_t len, size_t& off, uint16_t& out) {
+    if (off + 2u > len) return false;
+    out = static_cast<uint16_t>(data[off]) | (static_cast<uint16_t>(data[off + 1u]) << 8);
+    off += 2u;
+    return true;
+}
+
+inline bool read_u32(const uint8_t* data, size_t len, size_t& off, uint32_t& out) {
+    if (off + 4u > len) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(data[off + (size_t)i]) << (8 * i);
+    off += 4u;
+    out = v;
+    return true;
+}
+
+inline bool read_u64(const uint8_t* data, size_t len, size_t& off, uint64_t& out) {
+    if (off + 8u > len) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(data[off + (size_t)i]) << (8 * i);
+    off += 8u;
+    out = v;
+    return true;
+}
+
+inline bool read_str(const uint8_t* data, size_t len, size_t& off, std::string& out) {
+    uint16_t n = 0;
+    if (!read_u16(data, len, off, n)) return false;
+    if (n > kMaxWireStringBytes || off + n > len) return false;
+    out.assign(reinterpret_cast<const char*>(data + off), n);
+    off += n;
+    return true;
+}
+
+}
+
+inline std::vector<uint8_t> serialize_tp_cache_storage_telemetry(const CacheStorageRankEntry& e) {
+    using namespace tp_telemetry_wire;
+    std::vector<uint8_t> buf;
+    buf.reserve(160u + e.hostname.size() + e.rank_cache_dir.size() + e.moe_nvme_dir.size() + e.last_reclaim_reason.size());
+    append_u32(buf, kCacheStorageMagic);
+    append_u32(buf, kWireVersion);
+    append_u32(buf, static_cast<uint32_t>(e.rank));
+    const uint8_t flags = (e.available ? 1u : 0u) |
+                          ((e.disk_free_known || e.disk_free_bytes > 0) ? 2u : 0u);
+    append_u8(buf, flags);
+    append_u64(buf, e.wgrc_files);
+    append_u64(buf, e.wgrc_bytes);
+    append_u64(buf, e.wgcm_files);
+    append_u64(buf, e.wgcm_bytes);
+    append_u64(buf, e.total_bytes);
+    append_u64(buf, e.disk_free_bytes);
+    append_u64(buf, e.last_reclaim_files);
+    append_u64(buf, e.last_reclaim_bytes);
+    append_u64(buf, e.last_reclaim_tmps);
+    append_u64(buf, static_cast<uint64_t>(e.last_reclaim_ts_sec));
+    append_u64(buf, e.total_reclaimed_files);
+    append_u64(buf, e.total_reclaimed_bytes);
+    append_str(buf, e.hostname);
+    append_str(buf, e.rank_cache_dir);
+    append_str(buf, e.moe_nvme_dir);
+    append_str(buf, e.last_reclaim_reason);
+    return buf;
+}
+
+inline bool deserialize_tp_cache_storage_telemetry(const uint8_t* data, size_t len, CacheStorageRankEntry& out) {
+    using namespace tp_telemetry_wire;
+    if (!data || len < 13u) return false;
+    size_t off = 0;
+    uint32_t magic = 0, ver = 0, rank_u = 0;
+    uint8_t avail = 0;
+    if (!read_u32(data, len, off, magic) || magic != kCacheStorageMagic) return false;
+    if (!read_u32(data, len, off, ver) || ver != kWireVersion) return false;
+    if (!read_u32(data, len, off, rank_u) || !read_u8(data, len, off, avail)) return false;
+    CacheStorageRankEntry e;
+    e.rank = static_cast<int32_t>(rank_u);
+    e.available = (avail & 1u) != 0u;
+    e.disk_free_known = (avail & 2u) != 0u;
+    e.stale = false;
+    uint64_t ts_u = 0;
+    if (!read_u64(data, len, off, e.wgrc_files) ||
+        !read_u64(data, len, off, e.wgrc_bytes) ||
+        !read_u64(data, len, off, e.wgcm_files) ||
+        !read_u64(data, len, off, e.wgcm_bytes) ||
+        !read_u64(data, len, off, e.total_bytes) ||
+        !read_u64(data, len, off, e.disk_free_bytes) ||
+        !read_u64(data, len, off, e.last_reclaim_files) ||
+        !read_u64(data, len, off, e.last_reclaim_bytes) ||
+        !read_u64(data, len, off, e.last_reclaim_tmps) ||
+        !read_u64(data, len, off, ts_u) ||
+        !read_u64(data, len, off, e.total_reclaimed_files) ||
+        !read_u64(data, len, off, e.total_reclaimed_bytes) ||
+        !read_str(data, len, off, e.hostname) ||
+        !read_str(data, len, off, e.rank_cache_dir) ||
+        !read_str(data, len, off, e.moe_nvme_dir) ||
+        !read_str(data, len, off, e.last_reclaim_reason)) {
+        return false;
+    }
+    if (off != len) return false;
+    e.last_reclaim_ts_sec = static_cast<int64_t>(ts_u);
+    out = std::move(e);
+    return true;
+}
+
+inline std::vector<uint8_t> serialize_tp_cold_moe_telemetry(const ColdMoeRankEntry& e) {
+    using namespace tp_telemetry_wire;
+    std::vector<uint8_t> buf;
+    buf.reserve(160u + e.hostname.size());
+    append_u32(buf, kColdMoeMagic);
+    append_u32(buf, kWireVersion);
+    append_u32(buf, static_cast<uint32_t>(e.rank));
+    append_u8(buf, e.available ? 1u : 0u);
+    append_u8(buf, e.active ? 1u : 0u);
+    append_u64(buf, e.total_expert_calls);
+    append_u64(buf, e.vram_hits);
+    append_u64(buf, e.cpu_executions);
+    append_u64(buf, e.pcie_streams);
+    append_u64(buf, e.vram_promotions);
+    append_u64(buf, e.ram_lru_misses);
+    append_u64(buf, e.lfu_decays);
+    append_u64(buf, e.ghost_hits);
+    append_u64(buf, e.scan_rejections);
+    append_u64(buf, e.metal_hits);
+    append_u64(buf, e.metal_misses);
+    append_u64(buf, e.metal_evictions);
+    append_u64(buf, e.nvme_bytes_read);
+    append_u64(buf, e.graph_replays);
+    append_u64(buf, e.graph_replays_suppressed);
+    append_u64(buf, e.graph_segments_resumed);
+    append_u64(buf, e.graph_replay_layers);
+    append_str(buf, e.hostname);
+    return buf;
+}
+
+inline bool deserialize_tp_cold_moe_telemetry(const uint8_t* data, size_t len, ColdMoeRankEntry& out) {
+    using namespace tp_telemetry_wire;
+    if (!data || len < 14u) return false;
+    size_t off = 0;
+    uint32_t magic = 0, ver = 0, rank_u = 0;
+    uint8_t avail = 0, active = 0;
+    if (!read_u32(data, len, off, magic) || magic != kColdMoeMagic) return false;
+    if (!read_u32(data, len, off, ver) || ver != kWireVersion) return false;
+    if (!read_u32(data, len, off, rank_u) || !read_u8(data, len, off, avail) || !read_u8(data, len, off, active)) return false;
+    ColdMoeRankEntry e;
+    e.rank = static_cast<int32_t>(rank_u);
+    e.available = (avail != 0u);
+    e.active = (active != 0u);
+    e.stale = false;
+    if (!read_u64(data, len, off, e.total_expert_calls) ||
+        !read_u64(data, len, off, e.vram_hits) ||
+        !read_u64(data, len, off, e.cpu_executions) ||
+        !read_u64(data, len, off, e.pcie_streams) ||
+        !read_u64(data, len, off, e.vram_promotions) ||
+        !read_u64(data, len, off, e.ram_lru_misses) ||
+        !read_u64(data, len, off, e.lfu_decays) ||
+        !read_u64(data, len, off, e.ghost_hits) ||
+        !read_u64(data, len, off, e.scan_rejections) ||
+        !read_u64(data, len, off, e.metal_hits) ||
+        !read_u64(data, len, off, e.metal_misses) ||
+        !read_u64(data, len, off, e.metal_evictions) ||
+        !read_u64(data, len, off, e.nvme_bytes_read) ||
+        !read_u64(data, len, off, e.graph_replays) ||
+        !read_u64(data, len, off, e.graph_replays_suppressed) ||
+        !read_u64(data, len, off, e.graph_segments_resumed) ||
+        !read_u64(data, len, off, e.graph_replay_layers) ||
+        !read_str(data, len, off, e.hostname)) {
+        return false;
+    }
+    if (off != len) return false;
+    out = std::move(e);
+    return true;
+}
+
+class TpTelemetryAggregator {
+    struct WorkerCacheSlot {
+        bool reported = false;
+        bool forced_stale = false;
+        int64_t updated_ms = 0;
+        CacheStorageRankEntry entry;
+    };
+    struct WorkerColdSlot {
+        bool reported = false;
+        bool forced_stale = false;
+        int64_t updated_ms = 0;
+        ColdMoeRankEntry entry;
+    };
+
+    mutable std::mutex mu_;
+    int tp_size_ = 1;
+    std::string rank0_hostname_;
+    std::vector<WorkerCacheSlot> worker_cache_;
+    std::vector<WorkerColdSlot> worker_cold_;
+
+public:
+    void configure(int tp_size, std::string rank0_hostname = local_telemetry_hostname()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tp_size_ = std::max(1, tp_size);
+        rank0_hostname_ = std::move(rank0_hostname);
+        worker_cache_.assign(static_cast<size_t>(tp_size_), WorkerCacheSlot{});
+        worker_cold_.assign(static_cast<size_t>(tp_size_), WorkerColdSlot{});
+    }
+
+    int tp_size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tp_size_;
+    }
+
+    void record_worker_cache_storage(const CacheStorageRankEntry& entry, int64_t now_ms = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (entry.rank < 1 || entry.rank >= tp_size_) return;
+        auto& slot = worker_cache_[static_cast<size_t>(entry.rank)];
+        slot.reported = true;
+        slot.forced_stale = false;
+        slot.updated_ms = (now_ms > 0) ? now_ms : telemetry_steady_ms();
+        slot.entry = entry;
+        slot.entry.stale = false;
+    }
+
+    void record_worker_cold_moe(const ColdMoeRankEntry& entry, int64_t now_ms = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (entry.rank < 1 || entry.rank >= tp_size_) return;
+        auto& slot = worker_cold_[static_cast<size_t>(entry.rank)];
+        slot.reported = true;
+        slot.forced_stale = false;
+        slot.updated_ms = (now_ms > 0) ? now_ms : telemetry_steady_ms();
+        slot.entry = entry;
+        slot.entry.stale = false;
+    }
+
+    void mark_worker_stale(int32_t rank) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (rank < 1 || rank >= tp_size_) return;
+        worker_cache_[static_cast<size_t>(rank)].forced_stale = true;
+        worker_cold_[static_cast<size_t>(rank)].forced_stale = true;
+    }
+
+    CacheStorageMetrics build_cache_storage(const CacheStorageMetrics& rank0_local,
+                                            int64_t now_ms = 0,
+                                            int64_t stale_after_ms = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (tp_size_ <= 1) {
+            return rank0_local;
+        }
+        const int64_t ts_now = (now_ms > 0) ? now_ms : telemetry_steady_ms();
+        CacheStorageMetrics agg;
+        agg.ranks.reserve(static_cast<size_t>(tp_size_));
+        agg.ranks.push_back(make_cache_storage_rank_entry(0, rank0_hostname_, rank0_local));
+
+        for (int r = 1; r < tp_size_; ++r) {
+            const auto& slot = worker_cache_[static_cast<size_t>(r)];
+            if (!slot.reported) {
+                CacheStorageRankEntry missing;
+                missing.rank = r;
+                missing.available = false;
+                missing.stale = true;
+                agg.ranks.push_back(std::move(missing));
+            } else {
+                CacheStorageRankEntry e = slot.entry;
+                const bool expired = (stale_after_ms > 0 && slot.updated_ms > 0 && (ts_now - slot.updated_ms) > stale_after_ms);
+                e.stale = slot.forced_stale || expired;
+                agg.ranks.push_back(std::move(e));
+            }
+        }
+
+        bool have_min_free = false;
+        uint64_t min_free = 0;
+        uint64_t total_free = 0;
+        int64_t best_reclaim_ts = 0;
+        bool have_reclaim = false;
+        std::vector<std::string> seen_shared_dirs;
+        for (const auto& e : agg.ranks) {
+            if (!e.available) continue;
+            agg.available = true;
+            if (agg.rank_cache_dir.empty() && !e.rank_cache_dir.empty()) agg.rank_cache_dir = e.rank_cache_dir;
+            if (agg.moe_nvme_dir.empty() && !e.moe_nvme_dir.empty()) agg.moe_nvme_dir = e.moe_nvme_dir;
+            bool duplicate_shared_dir = false;
+            if (!e.hostname.empty() && (!e.rank_cache_dir.empty() || !e.moe_nvme_dir.empty())) {
+                std::string dir_key = e.hostname + '\0' + e.rank_cache_dir + '\0' + e.moe_nvme_dir;
+                if (std::find(seen_shared_dirs.begin(), seen_shared_dirs.end(), dir_key) != seen_shared_dirs.end()) {
+                    duplicate_shared_dir = true;
+                } else {
+                    seen_shared_dirs.push_back(std::move(dir_key));
+                }
+            }
+            if (!duplicate_shared_dir) {
+                agg.wgrc_files += e.wgrc_files;
+                agg.wgrc_bytes += e.wgrc_bytes;
+                agg.wgcm_files += e.wgcm_files;
+                agg.wgcm_bytes += e.wgcm_bytes;
+                agg.total_bytes += e.total_bytes;
+                agg.total_reclaimed_files += e.total_reclaimed_files;
+                agg.total_reclaimed_bytes += e.total_reclaimed_bytes;
+            }
+            const bool free_known = e.disk_free_known || e.disk_free_bytes > 0;
+            if (free_known) {
+                if (!have_min_free || e.disk_free_bytes < min_free) {
+                    min_free = e.disk_free_bytes;
+                    have_min_free = true;
+                }
+                if (!duplicate_shared_dir) {
+                    total_free += e.disk_free_bytes;
+                }
+            }
+            if ((e.last_reclaim_ts_sec > best_reclaim_ts) ||
+                (!have_reclaim && !e.last_reclaim_reason.empty())) {
+                best_reclaim_ts = e.last_reclaim_ts_sec;
+                have_reclaim = true;
+                agg.last_reclaim_files = e.last_reclaim_files;
+                agg.last_reclaim_bytes = e.last_reclaim_bytes;
+                agg.last_reclaim_tmps = e.last_reclaim_tmps;
+                agg.last_reclaim_reason = e.last_reclaim_reason;
+                agg.last_reclaim_ts_sec = e.last_reclaim_ts_sec;
+            }
+        }
+        agg.disk_free_known = have_min_free;
+        agg.disk_free_bytes = have_min_free ? min_free : 0;
+        agg.disk_free_total_bytes = total_free;
+        return agg;
+    }
+
+    ColdMoeMetrics build_cold_moe(const ColdMoeMetrics& rank0_local,
+                                  int64_t now_ms = 0,
+                                  int64_t stale_after_ms = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (tp_size_ <= 1) {
+            return rank0_local;
+        }
+        const int64_t ts_now = (now_ms > 0) ? now_ms : telemetry_steady_ms();
+        ColdMoeMetrics agg;
+        agg.ranks.reserve(static_cast<size_t>(tp_size_));
+        agg.ranks.push_back(make_cold_moe_rank_entry(0, rank0_hostname_, rank0_local));
+
+        for (int r = 1; r < tp_size_; ++r) {
+            const auto& slot = worker_cold_[static_cast<size_t>(r)];
+            if (!slot.reported) {
+                ColdMoeRankEntry missing;
+                missing.rank = r;
+                missing.available = false;
+                missing.active = false;
+                missing.stale = true;
+                agg.ranks.push_back(std::move(missing));
+            } else {
+                ColdMoeRankEntry e = slot.entry;
+                const bool expired = (stale_after_ms > 0 && slot.updated_ms > 0 && (ts_now - slot.updated_ms) > stale_after_ms);
+                e.stale = slot.forced_stale || expired;
+                agg.ranks.push_back(std::move(e));
+            }
+        }
+
+        for (const auto& e : agg.ranks) {
+            if (e.available) agg.available = true;
+            if (e.active) agg.active = true;
+            agg.total_expert_calls += e.total_expert_calls;
+            agg.vram_hits += e.vram_hits;
+            agg.cpu_executions += e.cpu_executions;
+            agg.pcie_streams += e.pcie_streams;
+            agg.vram_promotions += e.vram_promotions;
+            agg.ram_lru_misses += e.ram_lru_misses;
+            agg.lfu_decays += e.lfu_decays;
+            agg.ghost_hits += e.ghost_hits;
+            agg.scan_rejections += e.scan_rejections;
+            agg.metal_hits += e.metal_hits;
+            agg.metal_misses += e.metal_misses;
+            agg.metal_evictions += e.metal_evictions;
+            agg.nvme_bytes_read += e.nvme_bytes_read;
+            agg.graph_replays += e.graph_replays;
+            agg.graph_replays_suppressed += e.graph_replays_suppressed;
+            agg.graph_segments_resumed += e.graph_segments_resumed;
+            agg.graph_replay_layers += e.graph_replay_layers;
+        }
+        return agg;
     }
 };
 
@@ -1263,6 +1770,35 @@ public:
             jc["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)cm.graph_replays_suppressed};
             jc["graph_segments_resumed"] = json::Value{json::Value::Number, false, (double)cm.graph_segments_resumed};
             jc["graph_replay_layers"] = json::Value{json::Value::Number, false, (double)cm.graph_replay_layers};
+            if (!cm.ranks.empty()) {
+                jc["ranks"].type = json::Value::Array;
+                for (const auto& rk : cm.ranks) {
+                    json::Value jr;
+                    jr["rank"] = json::Value{json::Value::Number, false, (double)rk.rank};
+                    jr["hostname"] = json::Value{json::Value::String, false, 0, rk.hostname};
+                    jr["available"] = json::Value{json::Value::Bool, rk.available, 0};
+                    jr["active"] = json::Value{json::Value::Bool, rk.active, 0};
+                    jr["stale"] = json::Value{json::Value::Bool, rk.stale, 0};
+                    jr["total_expert_calls"] = json::Value{json::Value::Number, false, (double)rk.total_expert_calls};
+                    jr["vram_hits"] = json::Value{json::Value::Number, false, (double)rk.vram_hits};
+                    jr["cpu_executions"] = json::Value{json::Value::Number, false, (double)rk.cpu_executions};
+                    jr["pcie_streams"] = json::Value{json::Value::Number, false, (double)rk.pcie_streams};
+                    jr["vram_promotions"] = json::Value{json::Value::Number, false, (double)rk.vram_promotions};
+                    jr["ram_lru_misses"] = json::Value{json::Value::Number, false, (double)rk.ram_lru_misses};
+                    jr["lfu_decays"] = json::Value{json::Value::Number, false, (double)rk.lfu_decays};
+                    jr["ghost_hits"] = json::Value{json::Value::Number, false, (double)rk.ghost_hits};
+                    jr["scan_rejections"] = json::Value{json::Value::Number, false, (double)rk.scan_rejections};
+                    jr["metal_hits"] = json::Value{json::Value::Number, false, (double)rk.metal_hits};
+                    jr["metal_misses"] = json::Value{json::Value::Number, false, (double)rk.metal_misses};
+                    jr["metal_evictions"] = json::Value{json::Value::Number, false, (double)rk.metal_evictions};
+                    jr["nvme_bytes_read"] = json::Value{json::Value::Number, false, (double)rk.nvme_bytes_read};
+                    jr["graph_replays"] = json::Value{json::Value::Number, false, (double)rk.graph_replays};
+                    jr["graph_replays_suppressed"] = json::Value{json::Value::Number, false, (double)rk.graph_replays_suppressed};
+                    jr["graph_segments_resumed"] = json::Value{json::Value::Number, false, (double)rk.graph_segments_resumed};
+                    jr["graph_replay_layers"] = json::Value{json::Value::Number, false, (double)rk.graph_replay_layers};
+                    jc["ranks"].arr.push_back(std::move(jr));
+                }
+            }
         }
 
         {
@@ -1277,6 +1813,10 @@ public:
             jcs["wgcm_bytes"] = json::Value{json::Value::Number, false, (double)cs.wgcm_bytes};
             jcs["total_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_bytes};
             jcs["disk_free_bytes"] = json::Value{json::Value::Number, false, (double)cs.disk_free_bytes};
+            jcs["disk_free_known"] = json::Value{json::Value::Bool, cs.disk_free_known || cs.disk_free_bytes > 0, 0};
+            if (cs.disk_free_total_bytes > 0 || !cs.ranks.empty()) {
+                jcs["disk_free_total_bytes"] = json::Value{json::Value::Number, false, (double)cs.disk_free_total_bytes};
+            }
             jcs["last_reclaim_files"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_files};
             jcs["last_reclaim_bytes"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_bytes};
             jcs["last_reclaim_tmps"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_tmps};
@@ -1284,6 +1824,33 @@ public:
             jcs["last_reclaim_ts_sec"] = json::Value{json::Value::Number, false, (double)cs.last_reclaim_ts_sec};
             jcs["total_reclaimed_files"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_files};
             jcs["total_reclaimed_bytes"] = json::Value{json::Value::Number, false, (double)cs.total_reclaimed_bytes};
+            if (!cs.ranks.empty()) {
+                jcs["ranks"].type = json::Value::Array;
+                for (const auto& rk : cs.ranks) {
+                    json::Value jr;
+                    jr["rank"] = json::Value{json::Value::Number, false, (double)rk.rank};
+                    jr["hostname"] = json::Value{json::Value::String, false, 0, rk.hostname};
+                    jr["available"] = json::Value{json::Value::Bool, rk.available, 0};
+                    jr["stale"] = json::Value{json::Value::Bool, rk.stale, 0};
+                    jr["rank_cache_dir"] = json::Value{json::Value::String, false, 0, rk.rank_cache_dir};
+                    jr["moe_nvme_dir"] = json::Value{json::Value::String, false, 0, rk.moe_nvme_dir};
+                    jr["wgrc_files"] = json::Value{json::Value::Number, false, (double)rk.wgrc_files};
+                    jr["wgrc_bytes"] = json::Value{json::Value::Number, false, (double)rk.wgrc_bytes};
+                    jr["wgcm_files"] = json::Value{json::Value::Number, false, (double)rk.wgcm_files};
+                    jr["wgcm_bytes"] = json::Value{json::Value::Number, false, (double)rk.wgcm_bytes};
+                    jr["total_bytes"] = json::Value{json::Value::Number, false, (double)rk.total_bytes};
+                    jr["disk_free_bytes"] = json::Value{json::Value::Number, false, (double)rk.disk_free_bytes};
+                    jr["disk_free_known"] = json::Value{json::Value::Bool, rk.disk_free_known || rk.disk_free_bytes > 0, 0};
+                    jr["last_reclaim_files"] = json::Value{json::Value::Number, false, (double)rk.last_reclaim_files};
+                    jr["last_reclaim_bytes"] = json::Value{json::Value::Number, false, (double)rk.last_reclaim_bytes};
+                    jr["last_reclaim_tmps"] = json::Value{json::Value::Number, false, (double)rk.last_reclaim_tmps};
+                    jr["last_reclaim_reason"] = json::Value{json::Value::String, false, 0, rk.last_reclaim_reason};
+                    jr["last_reclaim_ts_sec"] = json::Value{json::Value::Number, false, (double)rk.last_reclaim_ts_sec};
+                    jr["total_reclaimed_files"] = json::Value{json::Value::Number, false, (double)rk.total_reclaimed_files};
+                    jr["total_reclaimed_bytes"] = json::Value{json::Value::Number, false, (double)rk.total_reclaimed_bytes};
+                    jcs["ranks"].arr.push_back(std::move(jr));
+                }
+            }
         }
 
         root["speculative"]["steps"] = json::Value{json::Value::Number, false, (double)s.spec_steps_total};

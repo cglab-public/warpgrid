@@ -286,9 +286,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         };
 
         auto publish_kv_usage = [&]() {
+            model_.sync_tp_telemetry();
             ColdMoeMetrics cold;
             model_.fill_cold_moe_metrics(cold);
             if (cold.available) metrics_.update_cold_moe_metrics(cold);
+            CacheStorageMetrics cache_storage;
+            model_.fill_cache_storage_metrics(cache_storage);
+            if (cache_storage.available) metrics_.update_cache_storage_metrics(cache_storage);
             if (slot_pc_info.enabled) {
                 int blocks_per_slot = (model_.max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
                 int total_blocks = max_slots * blocks_per_slot;
@@ -326,6 +330,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             }
         };
         publish_runtime_profile();
+        model_.sync_tp_telemetry(true);
         {
             CacheStorageMetrics cache_storage;
             model_.fill_cache_storage_metrics(cache_storage);

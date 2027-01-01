@@ -581,7 +581,15 @@ class OpenAIServer : public HttpServerBase {
             st.elastic_k = r->elastic_ctrl.last_planned_k();
             st.temperature = r->temperature;
             metrics_.update_slot(st);
+            if constexpr (requires { model_.sync_tp_telemetry(); }) {
+                model_.sync_tp_telemetry();
+            }
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
+            if constexpr (requires(CacheStorageMetrics& cs) { model_.fill_cache_storage_metrics(cs); }) {
+                CacheStorageMetrics cache_storage;
+                model_.fill_cache_storage_metrics(cache_storage);
+                if (cache_storage.available) metrics_.update_cache_storage_metrics(cache_storage);
+            }
         };
 
         // Publish a radix checkpoint at block-aligned `p` (KV blocks + boundary
@@ -5270,7 +5278,15 @@ class OpenAIServer : public HttpServerBase {
             rp.prefix_snapshots = (int)ssd_slot_cache_->entry_count();
         }
         metrics_.set_runtime_profile(rp);
+        if constexpr (requires { model_.sync_tp_telemetry(true); }) {
+            model_.sync_tp_telemetry(true);
+        }
         metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
+        if constexpr (requires(CacheStorageMetrics& cs) { model_.fill_cache_storage_metrics(cs); }) {
+            CacheStorageMetrics cache_storage;
+            model_.fill_cache_storage_metrics(cache_storage);
+            if (cache_storage.available) metrics_.update_cache_storage_metrics(cache_storage);
+        }
         stress_guard_.start();
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
     }
