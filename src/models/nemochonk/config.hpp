@@ -1451,10 +1451,8 @@ inline NemoChonkCudaPrefixCachePlan nemochonk_plan_cuda_prefix_cache(
     {
         const size_t need = desired_blocks_pre * out.bytes_per_kv_block + out.one_snap_bytes;
         const size_t usable_if_kept = (free_vram_bytes > reserve_target) ? (free_vram_bytes - reserve_target) : 0u;
-        if ((usable_if_kept * 3u) / 4u < need) {
-            reserve_target = unified_memory
-                ? kUmaMinReserve
-                : std::min<size_t>((size_t)(2ull * kGiB), free_vram_bytes / 3u);
+        if (!unified_memory && (usable_if_kept * 3u) / 4u < need) {
+            reserve_target = std::min<size_t>((size_t)(2ull * kGiB), free_vram_bytes / 3u);
         }
     }
     out.reserve_bytes = reserve_target;

@@ -242,12 +242,13 @@ inline int dflash2_tp_hot_vocab_size(int target_vocab_size, int vocab_local, int
     return requested_hot_vocab;
 }
 
-inline int dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len) {
+inline int dflash2_kv_cap(bool is_sliding, int sliding_window, int max_seq_len,
+                           bool allow_full_context = false) {
     const int seq_cap = std::max(1, max_seq_len);
     if (is_sliding && sliding_window > 0) {
         return std::min(seq_cap, sliding_window + 8192);
     }
-    return std::min(seq_cap, 65536);
+    return allow_full_context ? seq_cap : std::min(seq_cap, 65536);
 }
 
 inline int dflash2_server_swa_window(const DFlash2Config& cfg) {

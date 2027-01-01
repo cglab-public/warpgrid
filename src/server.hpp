@@ -610,6 +610,9 @@ class OpenAIServer : public HttpServerBase {
                 const auto snap_caps = speculative_capabilities(model_);
                 bool df2_ok = snap_caps.snapshots_include_dspark && snap_caps.has_external_dflash2 && r->can_commit_ds &&
                               slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
+                if constexpr (requires(const ModelT& m) { m.boundary_snapshot_df2_valid(sid); }) {
+                    df2_ok = model_.boundary_snapshot_df2_valid(sid);
+                }
                 if (sid < (int)snap_dspark_valid.size()) {
                     snap_dspark_valid[sid] = df2_ok;
                     snap_dspark_pos[sid] = df2_ok ? p : 0;

@@ -269,6 +269,8 @@ struct NemoChonkCudaBoundarySnapshot {
     std::vector<__nv_bfloat16*> gdp_k_conv;
     std::vector<__nv_bfloat16*> gdp_v_conv;
     std::vector<float*> gdp_ssm;
+    std::vector<__nv_bfloat16*> df2_k_cache;
+    std::vector<__nv_bfloat16*> df2_v_cache;
     __nv_bfloat16* mtp_last_hidden = nullptr;
 };
 
@@ -356,10 +358,10 @@ public:
     bool disable_vision = false;
     std::vector<uint8_t*> kv_pool_dsa_idx_k;
     std::vector<uint8_t*> kv_pool_dsa_kv;
-    uint8_t* kv_pool_mtp_idx_k = nullptr;
-    uint8_t* kv_pool_mtp_kv = nullptr;
     std::vector<__nv_bfloat16*> kv_pool_df2_k;
     std::vector<__nv_bfloat16*> kv_pool_df2_v;
+    uint8_t* kv_pool_mtp_idx_k = nullptr;
+    uint8_t* kv_pool_mtp_kv = nullptr;
     bool paged_kv = false;
     int32_t* d_block_tables = nullptr;
     int d_block_tables_stride = 0;
@@ -567,6 +569,9 @@ public:
     void fill_runtime_profile(RuntimeProfile& p) const;
     bool ssd_only_snapshots() const { return false; }
     bool snapshots_include_dspark() const { return df2.loaded && num_snapshots > 0; }
+    bool boundary_snapshot_df2_valid(int snap_id) const {
+        return snap_id >= 0 && snap_id < (int)snapshots.size() && snapshots[(size_t)snap_id].df2_valid;
+    }
     bool supports_ragged_prefill() const { return false; }
     int inplace_prefix_max_truncate() const { return 0; }
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) override;
@@ -587,7 +592,8 @@ public:
     int effective_batch_draft_k(int B, int requested_k, bool = false) const {
         if (requested_k <= 0 || B <= 0) return 0;
         if (df2.loaded) {
-            return (B == 1) ? std::min(requested_k, draft_k) : 0;
+            if (B > 1 && tp_size != 1) return 0;
+            return std::min(requested_k, draft_k);
         }
         if (mtp.loaded && tp_size == 1 && B <= max_slots) {
             if (B > 1 && !supports_heterogeneous_batch_verify()) return 0;
@@ -701,8 +707,10 @@ public:
             forward_batch_verify_ragged_greedy(h_tokens, h_slots, h_positions, h_lens.data(), B, h_out_tokens);
             return;
         }
-        for (int b = 0; b < B; ++b) {
-            forward_verify_greedy_slot(h_tokens + b * L, L, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+        const int Tv = std::min(L, verify_cp_width > 0 ? verify_cp_width : 1);
+        for (int b = B - 1; b >= 0; --b) {
+            forward_verify_greedy_slot(h_tokens + b * L, Tv, h_positions[b], h_out_tokens + b * L, h_slots[b]);
+            preserve_verify_aux_rows(b, L, Tv);
         }
     }
     void forward_batch_verify_ragged_greedy(
@@ -725,7 +733,8 @@ public:
         const std::vector<std::vector<std::pair<double, int32_t>>>* const* q_dists = nullptr,
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr) {
-        for (int b = 0; b < B; ++b) {
+        const int Tv = std::min(L, verify_cp_width > 0 ? verify_cp_width : 1);
+        for (int b = B - 1; b >= 0; --b) {
             h_out_results[b] = forward_verify_sampled(
                 h_tokens + b * L, L, h_positions[b],
                 temps ? temps[b] : 0.0f, top_ps ? top_ps[b] : 1.0f, *rngs[b],
@@ -735,8 +744,10 @@ public:
                 min_ps ? min_ps[b] : 0.0f,
                 dry_trackers ? dry_trackers[b] : nullptr,
                 h_slots[b]);
+            preserve_verify_aux_rows(b, L, Tv);
         }
     }
+    void preserve_verify_aux_rows(int b, int stride_L, int copy_rows);
     template <typename... Args> void prepare_slot_mrope(Args&&...) {}
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);

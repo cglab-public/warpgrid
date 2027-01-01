@@ -206,6 +206,7 @@ void NemoChonkDFlash2Cuda::load(
     opts.max_graph_block = 16;
     opts.tp_size = tp_size;
     opts.tp_rank = tp_rank;
+    opts.defer_full_attention_caches = true;
 
     DFlash2CudaTargetHooks hooks;
     if (tp_size > 1) {
@@ -381,6 +382,14 @@ void NemoChonkDFlash2Cuda::load(
     engine.use_cuda_graph = use_cuda_graph;
     engine.load(opts, std::move(hooks));
     cfg = engine.cfg;
+    for (int l = 0; l < engine.cfg.num_layers; ++l) {
+        const int cap = engine.layer_kv_cap[(size_t)l];
+        if (engine.cfg.layer_window(l) <= 0 && cap < max_seq_len) {
+            throw std::runtime_error("NemoChonk DFlash2: full-attention drafter layer " + std::to_string(l) +
+                                     " has KV cap " + std::to_string(cap) + " below max_seq_len " +
+                                     std::to_string(max_seq_len) + "; refusing truncated context");
+        }
+    }
     swa_window = engine.swa_window;
     max_kv_cap = engine.max_kv_cap;
     use_cuda_graph = engine.use_cuda_graph;
@@ -445,6 +454,27 @@ void NemoChonkDFlash2Cuda::load(
 
 void NemoChonkDFlash2Cuda::reset_slot(int slot_id) {
     engine.reset_slot(slot_id);
+}
+
+void NemoChonkDFlash2Cuda::allocate_full_attention_caches() {
+    engine.allocate_deferred_full_attention_caches();
+}
+
+void NemoChonkDFlash2Cuda::bind_paged_full_attention(
+    const std::vector<__nv_bfloat16*>& k_pool,
+    const std::vector<__nv_bfloat16*>& v_pool,
+    const int32_t* block_tables,
+    int block_table_stride,
+    int kv_block_size,
+    int num_kv_blocks) {
+    engine.bind_paged_full_attention(k_pool, v_pool, block_tables, block_table_stride, kv_block_size, num_kv_blocks);
+}
+
+bool NemoChonkDFlash2Cuda::has_paged_full_attention() const {
+    for (int l = 0; l < engine.cfg.num_layers; ++l) {
+        if (engine.is_paged_layer(l)) return true;
+    }
+    return false;
 }
 
 void NemoChonkDFlash2Cuda::store_context_kv(

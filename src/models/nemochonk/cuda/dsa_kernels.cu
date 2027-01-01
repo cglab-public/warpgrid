@@ -1343,10 +1343,12 @@ void launch_nemochonk_indexer_score_topk(
     int num_kv_blocks,
     int common_prefix_pages) {
     nc_check_block_table_args(block_tables, num_kv_blocks);
-    if (d_pos && score_rows > 0 && T > score_rows) {
-        throw std::runtime_error("nemochonk DSA: per-position verify needs score_rows >= T");
+    // d_pos is per-row only when d_slots is also per-row (batched decode/packed verify);
+    // otherwise it is a single broadcast position (verify/tree) and cannot be tiled.
+    if (d_pos && !d_slots && score_rows > 0 && T > score_rows) {
+        throw std::runtime_error("nemochonk DSA: broadcast-position calls need score_rows >= T");
     }
-    const int rows = d_pos ? T : ((score_rows > 0) ? score_rows : T);
+    const int rows = (score_rows > 0 && (!d_pos || d_slots)) ? score_rows : T;
     const int kMaxIndexerScoreBlocks = 1024;
     for (int t0 = 0; t0 < T; t0 += rows) {
         const int Tt = (T - t0 < rows) ? (T - t0) : rows;

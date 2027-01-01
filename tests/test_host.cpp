@@ -31774,6 +31774,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ(oom_guard.num_snapshots, 0);
         EXPECT_EQ(oom_guard.num_kv_blocks, 0);
 
+        // Unified memory must keep the safety reserve instead of dropping to 2 GiB to fit a pool.
+        const auto unified_keep = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 1048576, 2, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            16ull * kGiB, false, -1, -1.0, 0u, true);
+        EXPECT_TRUE(unified_keep.reserve_bytes > 2ull * kGiB);
+        EXPECT_TRUE(unified_keep.num_kv_blocks > 0);
+        EXPECT_TRUE(unified_keep.total_alloc_bytes + unified_keep.reserve_bytes <= 16ull * kGiB);
+
+        const auto unified_refuse = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 1048576, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            12ull * kGiB, false, -1, -1.0, 0u, true);
+        EXPECT_EQ(unified_refuse.num_snapshots, 0);
+        EXPECT_EQ(unified_refuse.num_kv_blocks, 0);
+
+        const auto legacy_fallback = ink::nemochonk_plan_cuda_prefix_cache(
+            nano, tp1, 1048576, 4, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
+            12ull * kGiB, false, -1, -1.0, 0u, false);
+        EXPECT_TRUE(legacy_fallback.reserve_bytes <= 2ull * kGiB);
+        EXPECT_TRUE(legacy_fallback.num_kv_blocks > 0);
+
         const auto env_off = ink::nemochonk_plan_cuda_prefix_cache(
             nano, tp1, 32768, 2, ink::kKvBlockSize, 132u, 528u, false, df2_snap_tp1,
             spark_free, false, 0, -1.0);
@@ -32769,6 +32789,7 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::dflash2_tp_hot_vocab_size(262144, 131072, 200000), 131072);
         EXPECT_EQ(ink::dflash2_kv_cap(true, 4096, 32768), 12288);
         EXPECT_EQ(ink::dflash2_kv_cap(false, 4096, 131072), 65536);
+        EXPECT_EQ(ink::dflash2_kv_cap(false, 4096, 131072, true), 131072);
         EXPECT_EQ(ink::dflash2_default_draft_k(16, 0, false), 3);
         EXPECT_EQ(ink::dflash2_default_draft_k(8, 10, false), 7);
 
