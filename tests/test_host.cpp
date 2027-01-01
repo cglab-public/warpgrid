@@ -32961,6 +32961,8 @@ int main(int argc, char** argv) {
     });
     run_test("server_batch_over_serial_spec_and_dflash2_transitions", []() {
         struct BatchOverSerialSpecModel : cov::SpecScriptedModel {
+            enum class StatusGatePoint { None, Draft, BatchDecode };
+
             std::atomic<int> spec_calls{0};
             std::atomic<int> batch_calls{0};
             std::atomic<int> serial_spec_calls{0};
@@ -32968,6 +32970,36 @@ int main(int argc, char** argv) {
             std::atomic<int> stale_df2_errors{0};
             std::mutex df2_mu;
             std::vector<int> df2_written = std::vector<int>(16, 0);
+            std::mutex status_gate_mu;
+            std::condition_variable status_gate_cv;
+            StatusGatePoint status_gate_point = StatusGatePoint::None;
+            bool status_gate_released = false;
+            int status_gate_hits = 0;
+            int status_gate_target_hit = 0;
+
+            void arm_status_gate(StatusGatePoint point, int target_hit) {
+                std::lock_guard<std::mutex> lk(status_gate_mu);
+                status_gate_point = point;
+                status_gate_released = false;
+                status_gate_hits = 0;
+                status_gate_target_hit = target_hit;
+            }
+            void release_status_gate() {
+                {
+                    std::lock_guard<std::mutex> lk(status_gate_mu);
+                    status_gate_point = StatusGatePoint::None;
+                    status_gate_released = true;
+                }
+                status_gate_cv.notify_all();
+            }
+            void maybe_hold_status_gate(StatusGatePoint point) {
+                std::unique_lock<std::mutex> lk(status_gate_mu);
+                if (status_gate_point != point || status_gate_released) return;
+                if (++status_gate_hits != status_gate_target_hit) return;
+                status_gate_cv.wait_for(lk, std::chrono::seconds(10), [&] {
+                    return status_gate_released || status_gate_point != point;
+                });
+            }
 
             int max_dspark_slots() const { return 4; }
             int effective_batch_draft_k(int B, int requested_k, bool = false) const {
@@ -33006,6 +33038,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 ++spec_calls;
+                maybe_hold_status_gate(StatusGatePoint::Draft);
                 cov::SpecScriptedModel::draft_tokens(anchor, anchor_pos, k, drafts, slot, sel, q);
             }
             void draft_tokens_batch(const int32_t* anchors, const int32_t* pos, const int32_t* slots, int B, int k,
@@ -33038,6 +33071,7 @@ int main(int argc, char** argv) {
                     ++batch_calls;
                     int prev = max_batch_seen.load();
                     while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                    maybe_hold_status_gate(StatusGatePoint::BatchDecode);
                 }
                 cov::SpecScriptedModel::forward_batch_decode_greedy(toks, slots, h_pos, B, out);
             }
@@ -33047,6 +33081,7 @@ int main(int argc, char** argv) {
                     ++batch_calls;
                     int prev = max_batch_seen.load();
                     while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                    maybe_hold_status_gate(StatusGatePoint::BatchDecode);
                 }
                 cov::SpecScriptedModel::forward_batch_decode_logits(toks, slots, h_pos, B, out);
             }
@@ -33079,8 +33114,9 @@ int main(int argc, char** argv) {
         {
             const std::string p1 = cov::unique_prompt();
             const std::string t1 = "single slot speculative decoding verifies quickly without batching";
-            mdl->set_script(with_eos(t1), 0, 12);
+            mdl->set_script(with_eos(t1), 0, 0);
             mdl->set_keyed_scripts({{cov::byte_ids(tok, p1), with_eos(t1)}});
+            mdl->arm_status_gate(BatchOverSerialSpecModel::StatusGatePoint::Draft, 2);
             std::atomic<bool> saw_df2_true{false};
             std::atomic<bool> done{false};
             std::thread poller([&] {
@@ -33090,15 +33126,18 @@ int main(int argc, char** argv) {
                         for (const auto& sl : st["slots"].arr) {
                             if (sl["active"].as_bool(false) && sl["dflash2_active"].as_bool(false)) {
                                 saw_df2_true.store(true);
+                                mdl->release_status_gate();
+                                return;
                             }
                         }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
             });
             auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
                                     cov::chat_body(p1, "\"stream\":true,\"temperature\":0"));
             done.store(true);
+            mdl->release_status_gate();
             poller.join();
             EXPECT_EQ(r1.status, 200);
             EXPECT_EQ(cov::stream_text(r1), t1);
@@ -33122,13 +33161,15 @@ int main(int argc, char** argv) {
                 texts[i] = "concurrent slot " + std::to_string(i) + " batched decode avoids serial spec bottleneck";
                 keyed.push_back({cov::byte_ids(tok, prompts[i]), with_eos(texts[i])});
             }
-            mdl->set_script(with_eos(texts[0]), 0, 8);
+            mdl->set_script(with_eos(texts[0]), 0, 0);
             mdl->set_keyed_scripts(keyed);
             mdl->hold_next_prefill = true;
+            mdl->arm_status_gate(BatchOverSerialSpecModel::StatusGatePoint::BatchDecode, 2);
             std::atomic<bool> saw_batched_df2_false{false};
             std::atomic<bool> saw_batched_df2_true{false};
             std::atomic<bool> done{false};
             std::thread poller([&] {
+                bool released = false;
                 while (!done.load()) {
                     if (mdl->batch_calls.load() >= 2) {
                         auto st = cov::status_json(port);
@@ -33146,10 +33187,14 @@ int main(int argc, char** argv) {
                             if (active_cnt >= 2) {
                                 if (df2_false_cnt == active_cnt) saw_batched_df2_false.store(true);
                                 if (df2_true_cnt > 0) saw_batched_df2_true.store(true);
+                                if (!released) {
+                                    released = true;
+                                    mdl->release_status_gate();
+                                }
                             }
                         }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
             });
             std::vector<cov::HttpResp> resps(4);
@@ -33170,6 +33215,7 @@ int main(int argc, char** argv) {
             t0.join();
             for (auto& th : others) th.join();
             done.store(true);
+            mdl->release_status_gate();
             poller.join();
             EXPECT_TRUE(gated && queued);
             for (int i = 0; i < 4; ++i) {
