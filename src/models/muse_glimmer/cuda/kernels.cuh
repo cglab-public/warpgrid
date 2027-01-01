@@ -448,11 +448,22 @@ void launch_mg_nvfp4_bf16_tc_gemm(
     bool coal256_v3 = false,
     int* out_unreduced_sk = nullptr);
 
+struct PendVerifyScalar;
+
 void launch_mg_argmax_f32(
     const float* logits,
     int B,
     int V,
     int32_t* d_out_ids,
+    cudaStream_t stream);
+
+void launch_mg_pend_verify_scalars_f32(
+    const float* logits,
+    const int32_t* d_tokens,
+    int B,
+    int V,
+    int32_t* d_out_ids,
+    PendVerifyScalar* d_out_scalars,
     cudaStream_t stream);
 
 void launch_mg_argmax_f32_t1_par(

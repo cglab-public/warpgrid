@@ -19,6 +19,7 @@
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "speculative_driver.hpp"
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -245,6 +246,22 @@ public:
     int tp_inter_local_ = 0;
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
+    bool spec_pend = false;
+    float spec_pend_margin = 1.0f;
+    PendVerifyScalar* d_pend_scalars = nullptr;
+    PendVerifyScalar* h_pend_scalars_pinned = nullptr;
+    int last_pend_scalars_len = 0;
+    bool pend_verify_enabled() const { return spec_pend; }
+    PendVerifyConfig pend_verify_config() const {
+        PendVerifyConfig c{};
+        c.enabled = spec_pend;
+        c.max_mismatch_margin = spec_pend_margin;
+        return c;
+    }
+    const PendVerifyScalar* last_pend_verify_scalars(int* out_len = nullptr) const {
+        if (out_len) *out_len = last_pend_scalars_len;
+        return (spec_pend && last_pend_scalars_len > 0) ? h_pend_scalars_pinned : nullptr;
+    }
     bool disable_vision = false;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;

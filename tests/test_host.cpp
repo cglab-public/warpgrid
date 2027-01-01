@@ -53238,6 +53238,289 @@ int main(int argc, char** argv) {
         std::filesystem::remove(mm_clip_a);
         std::filesystem::remove(mm_clip_b);
     });
+
+    run_test("spec_pend_cli_and_toml_option_parity", [] {
+        const auto* d_pend = ink::find_cli_option("spec-pend");
+        EXPECT_TRUE(d_pend != nullptr);
+        EXPECT_EQ(ink::find_cli_option("--spec-pend"), d_pend);
+        EXPECT_EQ(d_pend->kind, ink::CliOptionKind::Bool);
+        EXPECT_TRUE(d_pend->allow_in_toml);
+        EXPECT_EQ(ink::find_toml_option("spec-pend"), d_pend);
+
+        const auto* d_margin = ink::find_cli_option("spec-pend-margin");
+        EXPECT_TRUE(d_margin != nullptr);
+        EXPECT_EQ(ink::find_cli_option("--spec-pend-margin"), d_margin);
+        EXPECT_EQ(d_margin->kind, ink::CliOptionKind::Value);
+        EXPECT_TRUE(d_margin->allow_in_toml);
+        EXPECT_EQ(ink::find_toml_option("spec-pend-margin"), d_margin);
+
+        std::vector<std::string> out_argv;
+        std::string err;
+        const std::string toml = "spec_pend = true\nspec_pend_margin = 1.25\n";
+        EXPECT_TRUE(ink::parse_toml_config_to_argv(toml, out_argv, err));
+        EXPECT_TRUE(err.empty());
+        bool saw_pend = false;
+        bool saw_margin = false;
+        for (size_t i = 0; i < out_argv.size(); ++i) {
+            if (out_argv[i] == "--spec-pend") saw_pend = true;
+            if (out_argv[i] == "--spec-pend-margin" && i + 1 < out_argv.size() && out_argv[i + 1] == "1.25") {
+                saw_margin = true;
+            }
+        }
+        EXPECT_TRUE(saw_pend);
+        EXPECT_TRUE(saw_margin);
+
+        const char* bad_argv[] = {"warpgrid", "--spec-pend-margin"};
+        std::string arity_err;
+        EXPECT_TRUE(!ink::validate_cli_option_arity(2, bad_argv, 1, arity_err));
+        EXPECT_TRUE(!arity_err.empty());
+    });
+
+    run_test("spec_pend_disabled_matches_lossless_greedy", [] {
+        static_assert(sizeof(ink::PendVerifyScalar) == 16);
+        static_assert(ink::kPendMaxVerifyPositions == 16);
+        static_assert(ink::kPendPinnedBufferBytes == 256);
+
+        ink::PendVerifyConfig cfg{};
+        EXPECT_TRUE(!cfg.enabled);
+        ink::PendConcurrentVerifier verifier(cfg);
+
+        const int32_t drafts[4] = {10, 21, 30, 40};
+        const ink::PendVerifyScalar scalars[5] = {
+            {10, 8.0f, 4.0f, 8.0f},
+            {20, 6.0f, 5.95f, 5.95f},
+            {30, 12.0f, 2.0f, 12.0f},
+            {40, 11.0f, 1.0f, 11.0f},
+            {50, 9.0f, 3.0f, 9.0f},
+        };
+        const int32_t verify_out[5] = {10, 20, 30, 40, 50};
+        const auto greedy = ink::evaluate_greedy_spec_accept(drafts, verify_out, 4, 16);
+        const auto pend = verifier.evaluate(drafts, scalars, 4, 16);
+        EXPECT_EQ(pend.accepted, greedy.accepted);
+        EXPECT_EQ(pend.next_token, greedy.next_token);
+        EXPECT_EQ(pend.emitted, greedy.emitted);
+        EXPECT_EQ(pend.needs_rollback, greedy.needs_rollback);
+        EXPECT_EQ(pend.soft_accepted_count, 0);
+        EXPECT_TRUE(!pend.rollback_triggered);
+    });
+
+    run_test("spec_pend_exact_match_and_soft_mismatch_commit", [] {
+        ink::PendVerifyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_mismatch_margin = 1.0f;
+        cfg.min_support_score = 0.5f;
+        cfg.max_pending_debt = 1.5f;
+        cfg.max_consecutive_soft = 2;
+        ink::PendConcurrentVerifier verifier(cfg);
+
+        const int32_t exact_drafts[3] = {5, 6, 7};
+        const ink::PendVerifyScalar exact_scalars[4] = {
+            {5, 7.0f, 3.0f, 7.0f},
+            {6, 8.0f, 2.0f, 8.0f},
+            {7, 9.0f, 4.0f, 9.0f},
+            {8, 6.0f, 1.0f, 6.0f},
+        };
+        const auto r_exact = verifier.evaluate(exact_drafts, exact_scalars, 3, 16);
+        EXPECT_EQ(r_exact.accepted, 3);
+        EXPECT_EQ(r_exact.next_token, 8);
+        EXPECT_EQ(r_exact.emitted, 4);
+        EXPECT_TRUE(!r_exact.needs_rollback);
+        EXPECT_EQ(r_exact.soft_accepted_count, 0);
+        EXPECT_TRUE(!r_exact.rollback_triggered);
+        EXPECT_EQ(r_exact.final_state, ink::PendVerifyState::Exact);
+
+        const int32_t soft1_drafts[4] = {10, 21, 30, 40};
+        const ink::PendVerifyScalar soft1_scalars[5] = {
+            {10, 8.0f, 4.0f, 8.0f},
+            {20, 6.0f, 5.6f, 5.6f},
+            {30, 9.0f, 7.5f, 9.0f},
+            {40, 8.0f, 5.0f, 8.0f},
+            {50, 7.0f, 2.0f, 7.0f},
+        };
+        const auto r_soft1 = verifier.evaluate(soft1_drafts, soft1_scalars, 4, 16);
+        EXPECT_EQ(r_soft1.accepted, 4);
+        EXPECT_EQ(r_soft1.next_token, 50);
+        EXPECT_EQ(r_soft1.emitted, 5);
+        EXPECT_TRUE(!r_soft1.needs_rollback);
+        EXPECT_EQ(r_soft1.soft_accepted_count, 1);
+        EXPECT_TRUE(!r_soft1.rollback_triggered);
+        EXPECT_EQ(r_soft1.final_state, ink::PendVerifyState::Committed);
+
+        const int32_t soft2_drafts[4] = {11, 22, 30, 40};
+        const ink::PendVerifyScalar soft2_scalars[5] = {
+            {10, 6.0f, 5.5f, 5.5f},
+            {20, 6.0f, 5.5f, 5.5f},
+            {30, 9.0f, 7.0f, 9.0f},
+            {40, 8.0f, 6.0f, 8.0f},
+            {50, 7.0f, 2.0f, 7.0f},
+        };
+        const auto r_soft2 = verifier.evaluate(soft2_drafts, soft2_scalars, 4, 16);
+        EXPECT_EQ(r_soft2.accepted, 4);
+        EXPECT_EQ(r_soft2.next_token, 50);
+        EXPECT_EQ(r_soft2.soft_accepted_count, 2);
+        EXPECT_TRUE(!r_soft2.rollback_triggered);
+        EXPECT_EQ(r_soft2.final_state, ink::PendVerifyState::Committed);
+    });
+
+    run_test("spec_pend_rollback_on_low_confidence_and_hard_mismatch", [] {
+        ink::PendVerifyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_mismatch_margin = 1.0f;
+        cfg.min_support_score = 0.5f;
+        cfg.max_pending_debt = 1.5f;
+        cfg.max_consecutive_soft = 2;
+        ink::PendConcurrentVerifier verifier(cfg);
+
+        const int32_t drafts_low_conf[4] = {10, 21, 30, 40};
+        const ink::PendVerifyScalar scalars_low_conf[5] = {
+            {10, 8.0f, 4.0f, 8.0f},
+            {20, 6.0f, 5.2f, 5.2f},
+            {30, 5.2f, 5.0f, 5.2f},
+            {40, 5.2f, 5.0f, 5.2f},
+            {50, 9.0f, 1.0f, 9.0f},
+        };
+        const auto r_low = verifier.evaluate(drafts_low_conf, scalars_low_conf, 4, 16);
+        EXPECT_EQ(r_low.accepted, 1);
+        EXPECT_EQ(r_low.next_token, 20);
+        EXPECT_EQ(r_low.emitted, 2);
+        EXPECT_TRUE(r_low.needs_rollback);
+        EXPECT_EQ(r_low.soft_accepted_count, 0);
+        EXPECT_TRUE(r_low.rollback_triggered);
+        EXPECT_EQ(r_low.final_state, ink::PendVerifyState::RolledBack);
+
+        const int32_t drafts_hard[4] = {10, 21, 31, 40};
+        const ink::PendVerifyScalar scalars_hard[5] = {
+            {10, 8.0f, 4.0f, 8.0f},
+            {20, 6.0f, 5.5f, 5.5f},
+            {30, 9.0f, 4.0f, 4.0f},
+            {40, 9.0f, 1.0f, 9.0f},
+            {50, 8.0f, 2.0f, 8.0f},
+        };
+        const auto r_hard = verifier.evaluate(drafts_hard, scalars_hard, 4, 16);
+        EXPECT_EQ(r_hard.accepted, 1);
+        EXPECT_EQ(r_hard.next_token, 20);
+        EXPECT_TRUE(r_hard.rollback_triggered);
+        EXPECT_EQ(r_hard.final_state, ink::PendVerifyState::RolledBack);
+
+        const int32_t drafts_too_many_soft[4] = {11, 21, 31, 40};
+        const ink::PendVerifyScalar scalars_too_many_soft[5] = {
+            {10, 6.0f, 5.6f, 5.6f},
+            {20, 6.0f, 5.6f, 5.6f},
+            {30, 6.0f, 5.6f, 5.6f},
+            {40, 12.0f, 1.0f, 12.0f},
+            {50, 9.0f, 2.0f, 9.0f},
+        };
+        const auto r_many = verifier.evaluate(drafts_too_many_soft, scalars_too_many_soft, 4, 16);
+        EXPECT_EQ(r_many.accepted, 0);
+        EXPECT_EQ(r_many.next_token, 10);
+        EXPECT_TRUE(r_many.rollback_triggered);
+        EXPECT_EQ(r_many.final_state, ink::PendVerifyState::RolledBack);
+
+        const int32_t drafts_imm[2] = {99, 20};
+        const ink::PendVerifyScalar scalars_imm[3] = {
+            {10, 9.0f, 2.0f, 1.0f},
+            {20, 8.0f, 1.0f, 8.0f},
+            {30, 7.0f, 1.0f, 7.0f},
+        };
+        const auto r_imm = verifier.evaluate(drafts_imm, scalars_imm, 2, 16);
+        EXPECT_EQ(r_imm.accepted, 0);
+        EXPECT_EQ(r_imm.next_token, 10);
+        EXPECT_TRUE(!r_imm.rollback_triggered);
+        EXPECT_EQ(r_imm.final_state, ink::PendVerifyState::Exact);
+
+        const auto st = verifier.stats();
+        EXPECT_EQ(st.rounds, 4u);
+        EXPECT_EQ(st.rollbacks, 3u);
+        EXPECT_EQ(st.hard_rejects, 1u);
+        verifier.reset();
+        EXPECT_EQ(verifier.stats().rounds, 0u);
+        EXPECT_EQ(verifier.last_state(), ink::PendVerifyState::Idle);
+    });
+
+    run_test("spec_pend_boundary_conditions_and_scalar_extraction", [] {
+        ink::PendVerifyConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_mismatch_margin = 1.0f;
+        cfg.min_support_score = 0.5f;
+        ink::PendConcurrentVerifier verifier(cfg);
+
+        const ink::PendVerifyScalar single_scalar[1] = {{42, 5.0f, 2.0f, 5.0f}};
+        const auto r_zero = verifier.evaluate(nullptr, single_scalar, 0, 8);
+        EXPECT_EQ(r_zero.accepted, 0);
+        EXPECT_EQ(r_zero.next_token, 42);
+        EXPECT_EQ(r_zero.emitted, 1);
+        EXPECT_TRUE(!r_zero.needs_rollback);
+
+        const int32_t nan_drafts[2] = {11, 20};
+        const ink::PendVerifyScalar nan_scalars[3] = {
+            {10, 6.0f, 5.5f, std::numeric_limits<float>::quiet_NaN()},
+            {20, 12.0f, 1.0f, 12.0f},
+            {30, 8.0f, 1.0f, 8.0f},
+        };
+        const auto r_nan = verifier.evaluate(nan_drafts, nan_scalars, 2, 8);
+        EXPECT_EQ(r_nan.accepted, 0);
+        EXPECT_EQ(r_nan.next_token, 10);
+
+        const int32_t h_tokens[3] = {100, 1, 2};
+        const float logits[3 * 4] = {
+            5.0f, 4.5f, 1.0f, 5.0f,
+            1.0f, 2.0f, 7.5f, 3.0f,
+            -2.0f, 9.0f, 4.0f, 6.0f,
+        };
+        ink::PendVerifyScalar out_s[3] = {};
+        ink::extract_pend_verify_scalars_f32(logits, h_tokens, 3, 4, out_s);
+        EXPECT_EQ(out_s[0].top1_id, 0);
+        EXPECT_TRUE(std::fabs(out_s[0].top1_logit - 5.0f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[0].top2_logit - 5.0f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[0].draft_logit - 4.5f) < 1e-5f);
+        EXPECT_EQ(out_s[1].top1_id, 2);
+        EXPECT_TRUE(std::fabs(out_s[1].top1_logit - 7.5f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[1].top2_logit - 3.0f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[1].draft_logit - 7.5f) < 1e-5f);
+        EXPECT_EQ(out_s[2].top1_id, 1);
+        EXPECT_TRUE(std::fabs(out_s[2].top1_logit - 9.0f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[2].top2_logit - 6.0f) < 1e-5f);
+        EXPECT_TRUE(std::fabs(out_s[2].draft_logit - 9.0f) < 1e-5f);
+
+        struct MockPendModel {
+            bool enabled = true;
+            ink::PendVerifyScalar scalars[4] = {
+                {10, 6.0f, 5.6f, 5.6f},
+                {20, 10.0f, 2.0f, 10.0f},
+                {30, 8.0f, 3.0f, 8.0f},
+                {40, 7.0f, 2.0f, 7.0f},
+            };
+            bool pend_verify_enabled() const { return enabled; }
+            ink::PendVerifyConfig pend_verify_config() const {
+                ink::PendVerifyConfig c{};
+                c.enabled = enabled;
+                c.max_mismatch_margin = 1.0f;
+                return c;
+            }
+            const ink::PendVerifyScalar* last_pend_verify_scalars(int* out_len = nullptr) const {
+                if (out_len) *out_len = 4;
+                return enabled ? scalars : nullptr;
+            }
+        };
+        struct MockPlainModel {};
+
+        MockPendModel pm{};
+        MockPlainModel plain{};
+        const int32_t d[3] = {11, 20, 30};
+        const int32_t vo[4] = {10, 20, 30, 40};
+        const auto c_pend = ink::evaluate_greedy_spec_accept_compat(pm, d, vo, 3, 16);
+        EXPECT_EQ(c_pend.accepted, 3);
+        EXPECT_EQ(c_pend.next_token, 40);
+
+        pm.enabled = false;
+        const auto c_off = ink::evaluate_greedy_spec_accept_compat(pm, d, vo, 3, 16);
+        EXPECT_EQ(c_off.accepted, 0);
+        EXPECT_EQ(c_off.next_token, 10);
+
+        const auto c_plain = ink::evaluate_greedy_spec_accept_compat(plain, d, vo, 3, 16);
+        EXPECT_EQ(c_plain.accepted, 0);
+        EXPECT_EQ(c_plain.next_token, 10);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

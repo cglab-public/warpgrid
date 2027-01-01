@@ -5727,6 +5727,14 @@ void MuseGlimmerModel::forward_verify_greedy(
     impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
                                    true, true, profile_stages);
     std::memcpy(h_out_tokens, impl_->d_out_ids.contents, (size_t)L * sizeof(int32_t));
+    if (spec_pend && L <= kPendMaxVerifyPositions && impl_->d_logits_f32 != nil) {
+        extract_pend_verify_scalars_f32(
+            reinterpret_cast<const float*>(impl_->d_logits_f32.contents),
+            h_tokens, L, cfg.vocab_size, h_pend_scalars_.data());
+        last_pend_scalars_len = L;
+    } else {
+        last_pend_scalars_len = 0;
+    }
 }
 
 void MuseGlimmerModel::forward_batch_verify_greedy(

@@ -2664,7 +2664,7 @@ class OpenAIServer : public HttpServerBase {
                     if (!chained) {
                         forward_verify_greedy_compat(model_, verify_in, verify_k + 1, r->pos, verify_out, r->slot_id);
                     }
-                    const auto acc_out = evaluate_greedy_spec_accept(drafts, verify_out, verify_k, rem);
+                    const auto acc_out = evaluate_greedy_spec_accept_compat(model_, drafts, verify_out, verify_k, rem);
                     acc = acc_out.accepted;
                     next_tok = acc_out.next_token;
                 } else {

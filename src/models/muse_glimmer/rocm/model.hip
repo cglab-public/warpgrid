@@ -668,6 +668,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     d_tokens = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_T * sizeof(int32_t)));
     d_pos = reinterpret_cast<int32_t*>(gpu_alloc(sizeof(int32_t)));
     d_out_ids = reinterpret_cast<int32_t*>(gpu_alloc((size_t)max_L * sizeof(int32_t)));
+    if (spec_pend) {
+        d_pend_scalars = reinterpret_cast<PendVerifyScalar*>(gpu_alloc(kPendPinnedBufferBytes));
+    }
     d_hidden = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)D * sizeof(__hip_bfloat16)));
     d_norm = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)D * sizeof(__hip_bfloat16)));
     d_q = reinterpret_cast<__hip_bfloat16*>(gpu_alloc((size_t)max_T * (size_t)Qdim * sizeof(__hip_bfloat16)));
@@ -3964,7 +3967,8 @@ void MuseGlimmerModel::forward_verify_greedy(
         }
     }
     MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), hipMemcpyHostToDevice, stream));
-    if (aux_tok_offset == 0 && muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
+    const bool use_pend_scalars = spec_pend && L <= kPendMaxVerifyPositions && d_pend_scalars != nullptr;
+    if (!use_pend_scalars && aux_tok_offset == 0 && muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!verify_graphs[slot_id][L]) {
             hipGraph_t graph = nullptr;
@@ -3978,10 +3982,20 @@ void MuseGlimmerModel::forward_verify_greedy(
         MG_CHECK_HIP(hipGraphLaunch(verify_graphs[slot_id][L], stream));
     } else {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
-        launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+        if (use_pend_scalars) {
+            launch_mg_pend_verify_scalars_f32(
+                d_logits_f32, d_tokens, L, cfg.vocab_size, d_out_ids, d_pend_scalars, stream);
+        } else {
+            launch_mg_argmax_f32(d_logits_f32, L, cfg.vocab_size, d_out_ids, stream);
+        }
     }
     MG_CHECK_HIP(hipMemcpyAsync(h_out_tokens, d_out_ids, (size_t)L * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+    if (use_pend_scalars) {
+        MG_CHECK_HIP(hipMemcpyAsync(
+            h_pend_scalars_.data(), d_pend_scalars, (size_t)L * sizeof(PendVerifyScalar), hipMemcpyDeviceToHost, stream));
+    }
     MG_CHECK_HIP(hipStreamSynchronize(stream));
+    last_pend_scalars_len = use_pend_scalars ? L : 0;
 }
 
 void MuseGlimmerModel::forward_batch_verify_greedy(

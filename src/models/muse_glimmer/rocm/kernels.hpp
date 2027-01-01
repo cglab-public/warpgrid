@@ -334,11 +334,22 @@ void launch_mg_dequant_nvfp4_pair_to_bf16(
     int K,
     hipStream_t stream);
 
+struct PendVerifyScalar;
+
 void launch_mg_argmax_f32(
     const float* logits,
     int B,
     int V,
     int32_t* d_out_ids,
+    hipStream_t stream);
+
+void launch_mg_pend_verify_scalars_f32(
+    const float* logits,
+    const int32_t* d_tokens,
+    int B,
+    int V,
+    int32_t* d_out_ids,
+    PendVerifyScalar* d_out_scalars,
     hipStream_t stream);
 
 void launch_mg_add_inplace(

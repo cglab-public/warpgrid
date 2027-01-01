@@ -1813,6 +1813,8 @@ int main(int argc, char** argv) {
     std::string draft_model_path;
     std::string mmproj_path;
     bool spec_ngram = false;
+    bool spec_pend = false;
+    float spec_pend_margin = 1.0f;
     std::string draft_vocab_file;
     std::string draft_pca_head_path;
     std::string dflash2_dir;
@@ -2047,6 +2049,19 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
+        else if (a == "--spec-pend") spec_pend = true;
+        else if (a == "--spec-pend-margin") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --spec-pend-margin requires a non-negative float\n");
+                return 1;
+            }
+            try {
+                spec_pend_margin = std::max(0.0f, std::stof(argv[++i]));
+            } catch (...) {
+                fprintf(stderr, "Error: --spec-pend-margin must be a valid float\n");
+                return 1;
+            }
+        }
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--draft-pca-head" && i + 1 < argc) draft_pca_head_path = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
@@ -2767,6 +2782,8 @@ int main(int argc, char** argv) {
                     "  --spec-ngram           Zero-VRAM prompt-lookup N-gram/suffix speculative decoding (GGUF, Qwen4 CUDA, and\n"
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
                     "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"
+                    "  --spec-pend            Opt-in PEND concurrent speculative verification (arXiv:2612.46503) for Muse-Glimmer.\n"
+                    "  --spec-pend-margin <f> Maximum soft-mismatch logit margin for --spec-pend (default: 1.0).\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --mmproj <gguf>        GGUF engine: multimodal projector sidecar GGUF for vision inputs\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
@@ -4732,6 +4749,8 @@ int main(int argc, char** argv) {
 #endif
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
+            mgmodel.spec_pend = spec_pend;
+            mgmodel.spec_pend_margin = spec_pend_margin;
             mgmodel.draft_k = mg_opts.draft_k;
             mgmodel.pp_wan_cfg = pp_wan_cfg;
             if (pp_cfg.enabled()) {
@@ -4848,9 +4867,10 @@ int main(int argc, char** argv) {
                         vin[0] = next_tok;
                         for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
                         mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
-                        int acc = 0;
-                        while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
-                        int emitted = acc + 1;
+                        const auto pend_out = ink::evaluate_greedy_spec_accept_compat(
+                            mgmodel, drafts.data(), vout.data(), nd, bench_tokens - gen_steps);
+                        const int acc = pend_out.accepted;
+                        const int emitted = acc + 1;
                         mgmodel.rollback_conv_states(emitted, 0);
                         mgmodel.commit_dspark_context(emitted, pos, 0, 0);
                         ++spec_rounds;
@@ -4862,7 +4882,7 @@ int main(int argc, char** argv) {
                             if (tok.is_stop_token(dt)) { next_tok = dt; break; }
                         }
                         if (tok.is_stop_token(next_tok)) { pos += emitted; break; }
-                        next_tok = vout[(size_t)acc];
+                        next_tok = pend_out.next_token;
                         if (gen_steps + 1 < bench_tokens) {
                             gen_ids.push_back(next_tok);
                             ++gen_steps;
@@ -4904,11 +4924,9 @@ int main(int argc, char** argv) {
                         verify_in[0] = next_tok;
                         for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
                         mgmodel.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
-                        int acc = 0;
-                        for (int j = 0; j < n_draft; ++j) {
-                            if (verify_out[j] == drafts[j]) ++acc;
-                            else break;
-                        }
+                        const auto pend_out = ink::evaluate_greedy_spec_accept_compat(
+                            mgmodel, drafts, verify_out, n_draft, bench_tokens - (int)gen_ids.size());
+                        const int acc = pend_out.accepted;
                         const int emitted = acc + 1;
                         mgmodel.commit_dspark_context(emitted, pos, 0);
                         mgmodel.rollback_conv_states(emitted, 0);
@@ -4922,7 +4940,7 @@ int main(int argc, char** argv) {
                             if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
                         }
                         if (!hit_eos && (int)gen_ids.size() < bench_tokens) {
-                            next_tok = verify_out[acc];
+                            next_tok = pend_out.next_token;
                             gen_ids.push_back(next_tok);
                             ++gen_steps;
                             if (tok.is_stop_token(next_tok)) hit_eos = true;

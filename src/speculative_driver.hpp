@@ -6,6 +6,7 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -438,6 +439,283 @@ inline SpecAcceptOutcome evaluate_greedy_spec_accept(
     out.emitted = std::min(acc + 1, std::max(1, rem_tokens));
     out.needs_rollback = (out.emitted < verify_k + 1);
     return out;
+}
+
+struct PendVerifyScalar {
+    int32_t top1_id = 0;
+    float top1_logit = 0.0f;
+    float top2_logit = 0.0f;
+    float draft_logit = 0.0f;
+};
+static_assert(sizeof(PendVerifyScalar) == 16, "PendVerifyScalar must be 16 bytes");
+
+inline constexpr int kPendMaxVerifyPositions = 16;
+inline constexpr size_t kPendPinnedBufferBytes =
+    static_cast<size_t>(kPendMaxVerifyPositions) * sizeof(PendVerifyScalar);
+
+struct PendVerifyConfig {
+    bool enabled = false;
+    float max_mismatch_margin = 1.0f;
+    float min_support_score = 0.5f;
+    float max_pending_debt = 1.5f;
+    int max_consecutive_soft = 2;
+};
+
+enum class PendVerifyState {
+    Idle,
+    Exact,
+    Pending,
+    Committed,
+    RolledBack,
+};
+
+struct PendVerifyStats {
+    uint64_t rounds = 0;
+    uint64_t exact_accepted = 0;
+    uint64_t soft_accepted = 0;
+    uint64_t rollbacks = 0;
+    uint64_t hard_rejects = 0;
+};
+
+struct PendVerifyOutcome {
+    int accepted = 0;
+    int32_t next_token = 0;
+    int emitted = 1;
+    bool needs_rollback = false;
+    int soft_accepted_count = 0;
+    bool rollback_triggered = false;
+    PendVerifyState final_state = PendVerifyState::Idle;
+
+    SpecAcceptOutcome to_spec_accept_outcome() const noexcept {
+        SpecAcceptOutcome s{};
+        s.accepted = accepted;
+        s.next_token = next_token;
+        s.emitted = emitted;
+        s.needs_rollback = needs_rollback;
+        return s;
+    }
+};
+
+inline void extract_pend_verify_scalars_f32(
+    const float* logits,
+    const int32_t* h_tokens,
+    int L,
+    int V,
+    PendVerifyScalar* out_scalars) {
+    if (!logits || !out_scalars || L <= 0 || V <= 0) return;
+    for (int b = 0; b < L; ++b) {
+        const float* row = logits + static_cast<size_t>(b) * static_cast<size_t>(V);
+        float top1_v = -std::numeric_limits<float>::max();
+        int32_t top1_i = 0;
+        float top2_v = -std::numeric_limits<float>::max();
+        for (int i = 0; i < V; ++i) {
+            const float v = row[i];
+            if (v > top1_v || (v == top1_v && i < top1_i)) {
+                top2_v = top1_v;
+                top1_v = v;
+                top1_i = i;
+            } else if (v > top2_v) {
+                top2_v = v;
+            }
+        }
+        const int32_t draft_tok = (h_tokens && b + 1 < L) ? h_tokens[b + 1] : top1_i;
+        const float draft_v = (draft_tok >= 0 && draft_tok < V)
+            ? row[draft_tok]
+            : -std::numeric_limits<float>::max();
+        out_scalars[b] = PendVerifyScalar{top1_i, top1_v, top2_v, draft_v};
+    }
+}
+
+class PendConcurrentVerifier {
+public:
+    explicit PendConcurrentVerifier(PendVerifyConfig cfg = {}) : cfg_(cfg) {}
+
+    void set_config(PendVerifyConfig cfg) noexcept { cfg_ = cfg; }
+    const PendVerifyConfig& config() const noexcept { return cfg_; }
+    PendVerifyState last_state() const noexcept { return last_state_; }
+    PendVerifyStats stats() const noexcept { return stats_; }
+
+    void reset() noexcept {
+        last_state_ = PendVerifyState::Idle;
+        stats_ = {};
+    }
+
+    PendVerifyOutcome evaluate(
+        const int32_t* drafts,
+        const PendVerifyScalar* scalars,
+        int verify_k,
+        int rem_tokens) noexcept {
+        PendVerifyOutcome out{};
+        if (!scalars || verify_k <= 0 || !drafts) {
+            out.accepted = 0;
+            out.next_token = scalars ? scalars[0].top1_id : 0;
+            out.emitted = 1;
+            out.needs_rollback = false;
+            out.final_state = PendVerifyState::Exact;
+            last_state_ = out.final_state;
+            ++stats_.rounds;
+            return out;
+        }
+
+        if (!cfg_.enabled) {
+            int acc = 0;
+            for (int j = 0; j < verify_k; ++j) {
+                if (scalars[j].top1_id == drafts[j]) ++acc;
+                else break;
+            }
+            out.accepted = acc;
+            out.next_token = scalars[acc].top1_id;
+            out.emitted = std::min(acc + 1, std::max(1, rem_tokens));
+            out.needs_rollback = (out.emitted < verify_k + 1);
+            out.final_state = PendVerifyState::Exact;
+            last_state_ = out.final_state;
+            ++stats_.rounds;
+            stats_.exact_accepted += static_cast<uint64_t>(acc);
+            if (acc < verify_k) ++stats_.hard_rejects;
+            return out;
+        }
+
+        const float max_margin = std::max(0.0f, cfg_.max_mismatch_margin);
+        const float min_support = std::max(0.0f, cfg_.min_support_score);
+        const float max_debt = std::max(max_margin, cfg_.max_pending_debt);
+        const int max_consec_soft = std::max(1, cfg_.max_consecutive_soft);
+
+        bool in_pending = false;
+        int pending_start_idx = 0;
+        int32_t pending_fallback_tok = scalars[0].top1_id;
+        float pending_debt = 0.0f;
+        float pending_support = 0.0f;
+        int pending_soft_count = 0;
+        int consecutive_soft = 0;
+        int committed_soft = 0;
+        int acc = 0;
+        int32_t next_tok = scalars[verify_k].top1_id;
+        bool rolled_back = false;
+        bool hard_reject = false;
+
+        for (int j = 0; j < verify_k; ++j) {
+            const PendVerifyScalar& s = scalars[j];
+            if (s.top1_id == drafts[j]) {
+                if (in_pending) {
+                    const float conf = (std::isfinite(s.top1_logit) && std::isfinite(s.top2_logit))
+                        ? std::max(0.0f, s.top1_logit - s.top2_logit)
+                        : 0.0f;
+                    pending_support += conf;
+                    consecutive_soft = 0;
+                    if (pending_support >= pending_debt + min_support) {
+                        committed_soft += pending_soft_count;
+                        in_pending = false;
+                        pending_debt = 0.0f;
+                        pending_support = 0.0f;
+                        pending_soft_count = 0;
+                    }
+                }
+                acc = j + 1;
+                continue;
+            }
+
+            const bool logits_ok = std::isfinite(s.top1_logit) && std::isfinite(s.draft_logit);
+            const float deficit = logits_ok
+                ? std::max(0.0f, s.top1_logit - s.draft_logit)
+                : std::numeric_limits<float>::infinity();
+
+            const bool soft_ok = logits_ok &&
+                (deficit <= max_margin) &&
+                (consecutive_soft < max_consec_soft) &&
+                (pending_debt + deficit <= max_debt);
+
+            if (soft_ok) {
+                if (!in_pending) {
+                    in_pending = true;
+                    pending_start_idx = j;
+                    pending_fallback_tok = s.top1_id;
+                    pending_debt = 0.0f;
+                    pending_support = 0.0f;
+                    pending_soft_count = 0;
+                }
+                pending_debt += deficit;
+                ++pending_soft_count;
+                ++consecutive_soft;
+                acc = j + 1;
+            } else {
+                if (in_pending) {
+                    acc = pending_start_idx;
+                    next_tok = pending_fallback_tok;
+                    rolled_back = true;
+                } else {
+                    acc = j;
+                    next_tok = s.top1_id;
+                    hard_reject = true;
+                }
+                in_pending = false;
+                break;
+            }
+        }
+
+        if (in_pending) {
+            acc = pending_start_idx;
+            next_tok = pending_fallback_tok;
+            rolled_back = true;
+        } else if (!rolled_back && !hard_reject) {
+            next_tok = scalars[acc].top1_id;
+        }
+
+        out.accepted = acc;
+        out.next_token = next_tok;
+        out.emitted = std::min(acc + 1, std::max(1, rem_tokens));
+        out.needs_rollback = (out.emitted < verify_k + 1);
+        out.soft_accepted_count = committed_soft;
+        out.rollback_triggered = rolled_back;
+        if (rolled_back) {
+            out.final_state = PendVerifyState::RolledBack;
+        } else if (committed_soft > 0) {
+            out.final_state = PendVerifyState::Committed;
+        } else {
+            out.final_state = PendVerifyState::Exact;
+        }
+
+        last_state_ = out.final_state;
+        ++stats_.rounds;
+        stats_.exact_accepted += static_cast<uint64_t>(std::max(0, acc - committed_soft));
+        stats_.soft_accepted += static_cast<uint64_t>(committed_soft);
+        if (rolled_back) ++stats_.rollbacks;
+        if (hard_reject) ++stats_.hard_rejects;
+        return out;
+    }
+
+private:
+    PendVerifyConfig cfg_{};
+    PendVerifyState last_state_ = PendVerifyState::Idle;
+    PendVerifyStats stats_{};
+};
+
+template <typename M>
+inline SpecAcceptOutcome evaluate_greedy_spec_accept_compat(
+    const M& model,
+    const int32_t* drafts,
+    const int32_t* verify_out,
+    int verify_k,
+    int rem_tokens,
+    PendConcurrentVerifier* pend_verifier = nullptr) {
+    if constexpr (requires(const M& m, int* n) {
+        { m.pend_verify_enabled() } -> std::convertible_to<bool>;
+        { m.pend_verify_config() } -> std::convertible_to<PendVerifyConfig>;
+        { m.last_pend_verify_scalars(n) } -> std::convertible_to<const PendVerifyScalar*>;
+    }) {
+        if (model.pend_verify_enabled()) {
+            int n_scalars = 0;
+            const PendVerifyScalar* scalars = model.last_pend_verify_scalars(&n_scalars);
+            if (scalars && n_scalars >= verify_k + 1) {
+                if (pend_verifier) {
+                    pend_verifier->set_config(model.pend_verify_config());
+                    return pend_verifier->evaluate(drafts, scalars, verify_k, rem_tokens).to_spec_accept_outcome();
+                }
+                PendConcurrentVerifier local_v(model.pend_verify_config());
+                return local_v.evaluate(drafts, scalars, verify_k, rem_tokens).to_spec_accept_outcome();
+            }
+        }
+    }
+    return evaluate_greedy_spec_accept(drafts, verify_out, verify_k, rem_tokens);
 }
 
 inline SpecAcceptOutcome evaluate_sampled_spec_accept(

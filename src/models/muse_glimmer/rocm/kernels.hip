@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/rocm/kernels.hpp"
+#include "speculative_driver.hpp"
 #include "rocm/kernel_primitives.hiph"
 #include "models/muse_glimmer/config.hpp"
 #include <hip/hip_bf16.h>
@@ -5885,6 +5886,65 @@ void launch_mg_dequant_nvfp4_pair_to_bf16(
         w_fp4, w_sc, u32_a, gsa, gsb, dst_bf16, total_u32);
 }
 
+__global__ void mg_pend_verify_scalars_f32_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ d_tokens,
+    int B,
+    int V,
+    int32_t* __restrict__ d_out_ids,
+    PendVerifyScalar* __restrict__ d_out_scalars) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const float* row = logits + (size_t)b * (size_t)V;
+    float top1_v = -FLT_MAX;
+    int32_t top1_i = 0;
+    float top2_v = -FLT_MAX;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float v = row[i];
+        if (v > top1_v || (v == top1_v && i < top1_i)) {
+            top2_v = top1_v;
+            top1_v = v;
+            top1_i = i;
+        } else if (v > top2_v) {
+            top2_v = v;
+        }
+    }
+    __shared__ float sm_v1[256];
+    __shared__ float sm_v2[256];
+    __shared__ int32_t sm_i1[256];
+    sm_v1[threadIdx.x] = top1_v;
+    sm_v2[threadIdx.x] = top2_v;
+    sm_i1[threadIdx.x] = top1_i;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            const float a1 = sm_v1[threadIdx.x];
+            const float a2 = sm_v2[threadIdx.x];
+            const int32_t i1 = sm_i1[threadIdx.x];
+            const float b1 = sm_v1[threadIdx.x + s];
+            const float b2 = sm_v2[threadIdx.x + s];
+            const int32_t j1 = sm_i1[threadIdx.x + s];
+            if (b1 > a1 || (b1 == a1 && j1 < i1)) {
+                sm_v1[threadIdx.x] = b1;
+                sm_i1[threadIdx.x] = j1;
+                sm_v2[threadIdx.x] = fmaxf(a1, b2);
+            } else {
+                sm_v2[threadIdx.x] = fmaxf(a2, b1);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const int32_t best_id = sm_i1[0];
+        const float best_v = sm_v1[0];
+        const float second_v = sm_v2[0];
+        const int32_t draft_tok = (d_tokens && b + 1 < B) ? d_tokens[b + 1] : best_id;
+        const float draft_v = (draft_tok >= 0 && draft_tok < V) ? row[draft_tok] : -FLT_MAX;
+        d_out_ids[b] = best_id;
+        d_out_scalars[b] = PendVerifyScalar{best_id, best_v, second_v, draft_v};
+    }
+}
+
 void launch_mg_argmax_f32(
     const float* logits,
     int B,
@@ -5895,6 +5955,20 @@ void launch_mg_argmax_f32(
     hipLaunchKernelGGL(
         mg_argmax_f32_kernel, dim3(B), dim3(256), 0, stream,
         logits, B, V, d_out_ids);
+}
+
+void launch_mg_pend_verify_scalars_f32(
+    const float* logits,
+    const int32_t* d_tokens,
+    int B,
+    int V,
+    int32_t* d_out_ids,
+    PendVerifyScalar* d_out_scalars,
+    hipStream_t stream) {
+    if (B <= 0 || V <= 0 || !logits || !d_out_ids || !d_out_scalars) return;
+    hipLaunchKernelGGL(
+        mg_pend_verify_scalars_f32_kernel, dim3(B), dim3(256), 0, stream,
+        logits, d_tokens, B, V, d_out_ids, d_out_scalars);
 }
 
 void launch_mg_add_inplace(

@@ -1151,6 +1151,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         if (use_df2_fast_commit) {
             h_verify_out_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc((size_t)max_L * sizeof(int32_t)));
         }
+        if (spec_pend) {
+            d_pend_scalars = reinterpret_cast<PendVerifyScalar*>(gpu_alloc(kPendPinnedBufferBytes));
+            h_pend_scalars_pinned = reinterpret_cast<PendVerifyScalar*>(host_pinned_alloc(kPendPinnedBufferBytes));
+        }
         h_sample_params_pinned = reinterpret_cast<MgSampleRowParams*>(host_pinned_alloc((size_t)max_slots * sizeof(MgSampleRowParams)));
         h_dry_toks_pinned = reinterpret_cast<int32_t*>(host_pinned_alloc(dry_buf_cap_ * sizeof(int32_t)));
         h_dry_vals_pinned = reinterpret_cast<float*>(host_pinned_alloc(dry_buf_cap_ * sizeof(float)));
@@ -6758,13 +6762,16 @@ void MuseGlimmerModel::forward_verify_greedy_impl(
     } else {
         MG_CHECK_CUDA(cudaMemcpyAsync(d_tokens, h_tokens, (size_t)L * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
+    const bool use_pend_scalars =
+        spec_pend && L <= kPendMaxVerifyPositions && d_pend_scalars != nullptr && h_pend_scalars_pinned != nullptr;
     const bool use_fused_lm_argmax =
+        !use_pend_scalars &&
         muse_glimmer_fused_lm_head_argmax_eligible(
             verify_fast_epilogue_mode > 0, decode_lt_lm_head_min_b, L, cfg.vocab_size, cfg.hidden_size,
             lm_head.global_scale, cfg.output_multiplier) &&
         d_lm_argmax_part_v != nullptr && d_lm_argmax_part_i != nullptr;
     bool launched_graph = false;
-    if (aux_tok_offset == 0 && use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
+    if (!use_pend_scalars && aux_tok_offset == 0 && use_cuda_graph && !profile_stages && L >= 2 && L <= 16 && slot_id >= 0 && slot_id < max_slots) {
         if (use_df2_fast_commit && h_positions_pinned) {
             h_positions_pinned[0] = start_pos;
             MG_CHECK_CUDA(cudaMemcpyAsync(d_pos, h_positions_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -6787,7 +6794,10 @@ void MuseGlimmerModel::forward_verify_greedy_impl(
     }
     if (!launched_graph) {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset, nullptr, use_fused_lm_argmax);
-        if (!use_fused_lm_argmax) {
+        if (use_pend_scalars) {
+            launch_mg_pend_verify_scalars_f32(
+                d_logits_f32, d_tokens, L, cfg.vocab_size, d_out_ids, d_pend_scalars, stream);
+        } else if (!use_fused_lm_argmax) {
             launch_verify_argmax_f32(L);
         }
     }
@@ -6799,7 +6809,12 @@ void MuseGlimmerModel::forward_verify_greedy_impl(
             MG_CHECK_CUDA(cudaMemcpyAsync(h_out_tokens, d_out_ids, (size_t)L * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         }
     }
+    if (use_pend_scalars) {
+        MG_CHECK_CUDA(cudaMemcpyAsync(
+            h_pend_scalars_pinned, d_pend_scalars, (size_t)L * sizeof(PendVerifyScalar), cudaMemcpyDeviceToHost, stream));
+    }
     MG_CHECK_CUDA(cudaStreamSynchronize(stream));
+    last_pend_scalars_len = use_pend_scalars ? L : 0;
     if (use_pinned_d2h) {
         std::memcpy(h_out_tokens, h_verify_out_pinned, (size_t)L * sizeof(int32_t));
     }

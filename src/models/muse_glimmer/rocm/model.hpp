@@ -20,6 +20,8 @@
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "speculative_driver.hpp"
+#include <array>
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
@@ -166,6 +168,22 @@ public:
     int tp_inter_local_ = 0;
     int tp_inter_start_ = 0;
     bool spec_ngram = false;
+    bool spec_pend = false;
+    float spec_pend_margin = 1.0f;
+    PendVerifyScalar* d_pend_scalars = nullptr;
+    std::array<PendVerifyScalar, kPendMaxVerifyPositions> h_pend_scalars_{};
+    int last_pend_scalars_len = 0;
+    bool pend_verify_enabled() const { return spec_pend; }
+    PendVerifyConfig pend_verify_config() const {
+        PendVerifyConfig c{};
+        c.enabled = spec_pend;
+        c.max_mismatch_margin = spec_pend_margin;
+        return c;
+    }
+    const PendVerifyScalar* last_pend_verify_scalars(int* out_len = nullptr) const {
+        if (out_len) *out_len = last_pend_scalars_len;
+        return (spec_pend && last_pend_scalars_len > 0) ? h_pend_scalars_.data() : nullptr;
+    }
     bool disable_vision = false;
     bool kv_int2 = false;
     GqaKvDtype kv_dtype = GqaKvDtype::BF16;
