@@ -1167,6 +1167,7 @@ bool MuseGlimmerModel::import_slot_state(int slot_id, int valid_len, const std::
             MG_CHECK_HIP(hipMemcpyAsync(sl.mu_k_i2[(size_t)l], in.data() + off, mu_bytes, hipMemcpyHostToDevice, stream));
             off += mu_bytes;
             sl.pf_bf16_prefix_valid = false;
+            sl.pf_mu_k_tokens = 0;
         } else {
             if (!sl.k_caches[(size_t)l] || !sl.v_caches[(size_t)l]) return false;
             copy_ring_h2d(sl.k_caches[(size_t)l], start, rows, cap, kv_row_bytes);
@@ -1490,6 +1491,7 @@ bool MuseGlimmerModel::load_pp_layer_range(
 void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
     slots[slot_id].pf_bf16_prefix_valid = true;
+    slots[slot_id].pf_mu_k_tokens = 0;
     const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
     const int KVdim = Hkv * cfg.head_dim;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -2020,6 +2022,31 @@ void MuseGlimmerModel::collect_local_pp_taps(const std::vector<uint16_t>& local_
     }
 }
 
+void MuseGlimmerModel::refresh_pinforge_mu_k_if_needed(int slot_id, int start_pos, int T, bool force_int2) {
+    if (!kv_int2 || slot_id < 0 || slot_id >= max_slots) return;
+    auto& sl = slots[slot_id];
+    if (!muse_glimmer_pinforge_needs_mu_k_refresh(
+            true, !sl.k_caches.empty(), sl.pf_bf16_prefix_valid, sl.pf_mu_k_tokens, start_pos, T, force_int2)) {
+        return;
+    }
+    const int Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
+    const int Hkv = (tp_kv_heads_ > 0) ? tp_kv_heads_ : cfg.num_key_value_heads;
+    const int HD = cfg.head_dim;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const auto& lw = layers[l];
+        if (!muse_glimmer_rocm_pinforge_global_kv_eligible(kv_int2, lw.is_sliding, lw.rope_theta, HD, Hq, Hkv)) continue;
+        if (l >= (int)sl.k_caches_i2.size() || !sl.k_caches_i2[l]) continue;
+        if (l >= (int)sl.k_caches.size() || !sl.k_caches[l]) continue;
+        const int prefix_len = std::min(start_pos, std::min(lw.kv_cap, kMgPinForgeBf16PrefixCap));
+        if (prefix_len <= 0) continue;
+        launch_mg_pinforge_refresh_k_from_bf16(
+            sl.k_caches[l], sl.mu_k_i2[l], sl.k_caches_i2[l], sl.k_scales_i2[l],
+            prefix_len, Hkv, HD, lw.kv_cap, stream);
+    }
+    sl.pf_mu_k_tokens = std::min(start_pos, kMgPinForgeBf16PrefixCap);
+    sl.pf_bf16_prefix_valid = false;
+}
+
 void MuseGlimmerModel::forward_tokens_gpu(
     int T, int start_pos, int slot_id, bool graph_t1, bool all_logits,
     int layer_begin, int layer_end, bool run_embed, bool run_lm_head, int aux_tok_offset,
@@ -2066,6 +2093,15 @@ void MuseGlimmerModel::forward_tokens_gpu(
     prof_start();
     launch_mg_rmsnorm(d_hidden, layers[layer_begin].input_layernorm, d_norm, T, D, cfg.rms_norm_eps, true, stream);
     prof_stop(prof.norm_ms);
+
+    if (!graph_t1 && kv_int2 && slot_id >= 0 && slot_id < max_slots) {
+        if (start_pos == 0) {
+            slots[slot_id].pf_bf16_prefix_valid = true;
+            slots[slot_id].pf_mu_k_tokens = std::min(T, kMgPinForgeBf16PrefixCap);
+        } else {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, T);
+        }
+    }
 
     const int N_qkvg = 2 * Qdim + 2 * KVdim;
     const bool l5_last_layer_m1 = muse_glimmer_prefill_last_layer_m1_eligible(
@@ -2255,7 +2291,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_attn_out, pos_ptr, start_pos, T, Hq, Hkv, HD, pf_bf16_cap,
                     0, stream, &attn_splitk, 0, 0, rocm_prefill_opts_.t1_high_splitk);
             } else {
-                slots[slot_id].pf_bf16_prefix_valid = false;
+                if (!graph_t1) slots[slot_id].pf_bf16_prefix_valid = false;
                 launch_mg_qk_norm_pinforge_kv_write(
                     d_q, d_k, d_v, slots[slot_id].mu_k_i2[l],
                     slots[slot_id].k_caches_i2[l], slots[slot_id].v_caches_i2[l],
@@ -2668,6 +2704,10 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
         (start_pos + 1) > kMgPinForgeBf16PrefixCap;
     if (T == 1 && use_hip_graph && allow_t1_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
         !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
+        if (kv_int2) {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, 1);
+            slots[slot_id].pf_bf16_prefix_valid = false;
+        }
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -2679,7 +2719,6 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
             MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        if (kv_int2) slots[slot_id].pf_bf16_prefix_valid = false;
         MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
         int32_t tok = 0;
         MG_CHECK_HIP(hipMemcpyAsync(&tok, d_out_ids, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
@@ -2689,6 +2728,10 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
 
     if (T == 1 && use_hip_graph && allow_t1_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
         !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
+        if (kv_int2) {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, 1);
+            slots[slot_id].pf_bf16_prefix_valid = false;
+        }
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -2700,7 +2743,6 @@ int32_t MuseGlimmerModel::forward_and_greedy_impl(const int32_t* h_tokens, int T
             MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        if (kv_int2) slots[slot_id].pf_bf16_prefix_valid = false;
         MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
     } else {
         int pos = start_pos;
@@ -3041,6 +3083,10 @@ void MuseGlimmerModel::forward_logits_impl(
         (start_pos + 1) > kMgPinForgeBf16PrefixCap;
     if (T == 1 && use_hip_graph && allow_t1_graph && !profile_stages && slot_id >= 0 && slot_id < max_slots &&
         !slot_vision_overlaps_rocm(slot_id, start_pos, 1)) {
+        if (kv_int2) {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, 1);
+            slots[slot_id].pf_bf16_prefix_valid = false;
+        }
         MG_CHECK_HIP(hipMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!decode_graphs[slot_id]) {
@@ -3052,7 +3098,6 @@ void MuseGlimmerModel::forward_logits_impl(
             MG_CHECK_HIP(hipGraphInstantiate(&decode_graphs[slot_id], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        if (kv_int2) slots[slot_id].pf_bf16_prefix_valid = false;
         MG_CHECK_HIP(hipGraphLaunch(decode_graphs[slot_id], stream));
     } else {
         int pos = start_pos;
@@ -3366,6 +3411,7 @@ void MuseGlimmerModel::forward_batch_decode_gpu(
             for (int b = 0; b < B; ++b) {
                 const int sid = h_slots[b];
                 if (sid >= 0 && sid < max_slots) {
+                    refresh_pinforge_mu_k_if_needed(sid, h_positions[b], 1, true);
                     slots[sid].pf_bf16_prefix_valid = false;
                 }
             }
@@ -4072,6 +4118,10 @@ void MuseGlimmerModel::forward_verify_greedy(
         !slots[slot_id].pf_bf16_prefix_valid ||
         (start_pos + L) > kMgPinForgeBf16PrefixCap;
     if (aux_tok_offset == 0 && allow_verify_graph && muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
+        if (kv_int2) {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, L);
+            slots[slot_id].pf_bf16_prefix_valid = false;
+        }
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!verify_graphs[slot_id][L]) {
             hipGraph_t graph = nullptr;
@@ -4082,7 +4132,6 @@ void MuseGlimmerModel::forward_verify_greedy(
             MG_CHECK_HIP(hipGraphInstantiate(&verify_graphs[slot_id][L], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        if (kv_int2) slots[slot_id].pf_bf16_prefix_valid = false;
         MG_CHECK_HIP(hipGraphLaunch(verify_graphs[slot_id][L], stream));
     } else {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
@@ -4421,6 +4470,10 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
         !slots[slot_id].pf_bf16_prefix_valid ||
         (start_pos + L) > kMgPinForgeBf16PrefixCap;
     if (aux_tok_offset == 0 && allow_verify_logits_graph && muse_glimmer_rocm_verify_graph_eligible(use_hip_graph, profile_stages, L, slot_id, max_slots)) {
+        if (kv_int2) {
+            refresh_pinforge_mu_k_if_needed(slot_id, start_pos, L);
+            slots[slot_id].pf_bf16_prefix_valid = false;
+        }
         MG_CHECK_HIP(hipMemcpyAsync(d_pos, &start_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         if (!verify_logits_graphs[slot_id][L]) {
             hipGraph_t graph = nullptr;
@@ -4430,7 +4483,6 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
             MG_CHECK_HIP(hipGraphInstantiate(&verify_logits_graphs[slot_id][L], graph, nullptr, nullptr, 0));
             MG_CHECK_HIP(hipGraphDestroy(graph));
         }
-        if (kv_int2) slots[slot_id].pf_bf16_prefix_valid = false;
         MG_CHECK_HIP(hipGraphLaunch(verify_logits_graphs[slot_id][L], stream));
     } else {
         forward_tokens_gpu(L, start_pos, slot_id, false, true, 0, -1, true, true, aux_tok_offset);
@@ -4934,6 +4986,10 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                 !kv_int2 || !slots[sid].pf_bf16_prefix_valid ||
                 (pos + 1) > kMgPinForgeBf16PrefixCap;
             if (use_hip_graph && allow_v1_graph && !profile_stages && sid >= 0 && sid < max_slots) {
+                if (kv_int2) {
+                    refresh_pinforge_mu_k_if_needed(sid, pos, 1);
+                    slots[sid].pf_bf16_prefix_valid = false;
+                }
                 MG_CHECK_HIP(hipMemcpyAsync(d_pos, &pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
                 if (!verify_logits_graphs[sid][1]) {
                     hipGraph_t graph = nullptr;
@@ -4943,7 +4999,6 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
                     MG_CHECK_HIP(hipGraphInstantiate(&verify_logits_graphs[sid][1], graph, nullptr, nullptr, 0));
                     MG_CHECK_HIP(hipGraphDestroy(graph));
                 }
-                if (kv_int2) slots[sid].pf_bf16_prefix_valid = false;
                 MG_CHECK_HIP(hipGraphLaunch(verify_logits_graphs[sid][1], stream));
             } else {
                 forward_tokens_gpu(1, pos, sid, false, false);

@@ -6091,6 +6091,62 @@ __global__ void mg_pinforge_compute_mu_k_kernel(
     mp[3] = __float2half(sum.w);
 }
 
+__global__ void mg_pinforge_compute_mu_k_normed_kernel(
+    const __hip_bfloat16* __restrict__ k_bf16_normed,
+    uint16_t* __restrict__ mu_k_f16,
+    int prefix_len,
+    int Hkv) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (h >= Hkv || prefix_len <= 0 || lane >= 32) return;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int t = 0; t < prefix_len; ++t) {
+        const __hip_bfloat16* kp = k_bf16_normed + ((size_t)t * (size_t)Hkv + (size_t)h) * 128u + (size_t)lane * 4u;
+        const float4 kv = make_float4(mg_bf2f(kp[0]), mg_bf2f(kp[1]), mg_bf2f(kp[2]), mg_bf2f(kp[3]));
+        sum = mg_pf_f4_add(sum, kv);
+    }
+    const float inv_t = 1.0f / (float)prefix_len;
+    sum = mg_pf_f4_scale(sum, inv_t);
+    __half* mp = reinterpret_cast<__half*>(mu_k_f16) + (size_t)h * 128u + (size_t)lane * 4u;
+    mp[0] = __float2half(sum.x);
+    mp[1] = __float2half(sum.y);
+    mp[2] = __float2half(sum.z);
+    mp[3] = __float2half(sum.w);
+}
+
+__global__ void mg_pinforge_reencode_k_from_bf16_kernel(
+    const __hip_bfloat16* __restrict__ k_bf16_normed,
+    const uint16_t* __restrict__ mu_k_f16,
+    uint8_t* __restrict__ k_cache_i2,
+    uint16_t* __restrict__ k_scale_i2,
+    int prefix_len,
+    int Hkv,
+    int kv_cap) {
+    const int kvh = blockIdx.x;
+    const int pos = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (kvh >= Hkv || pos >= prefix_len || lane >= 32) return;
+
+    const __hip_bfloat16* kp = k_bf16_normed + ((size_t)pos * (size_t)Hkv + (size_t)kvh) * 128u + (size_t)lane * 4u;
+    float4 kv = make_float4(mg_bf2f(kp[0]), mg_bf2f(kp[1]), mg_bf2f(kp[2]), mg_bf2f(kp[3]));
+    if (mu_k_f16) {
+        const __half* mp = reinterpret_cast<const __half*>(mu_k_f16) + (size_t)kvh * 128u + (size_t)lane * 4u;
+        const float4 mu = make_float4(__half2float(mp[0]), __half2float(mp[1]), __half2float(mp[2]), __half2float(mp[3]));
+        kv = mg_pf_f4_sub(kv, mu);
+    }
+    mg_pf_rotate128_w32(kv, lane);
+    const float k_inv_sig = rsqrtf(mg_pf_w32_sum(mg_pf_f4_dot(kv, kv)) * (1.0f / 128.0f) + 1e-12f);
+    float ks_f = 0.0f;
+    const uint8_t k_pk = mg_pf_quantize4_w32(kv, k_inv_sig, ks_f);
+
+    const int slot_pos = pos % kv_cap;
+    const size_t tok_idx = (size_t)slot_pos * (size_t)Hkv + (size_t)kvh;
+    k_cache_i2[tok_idx * 32u + (size_t)lane] = k_pk;
+    if (lane == 0) {
+        reinterpret_cast<__half*>(k_scale_i2)[tok_idx] = __float2half(ks_f);
+    }
+}
+
 template <bool IS_BATCH>
 __global__ void mg_qk_norm_pinforge_kv_write_kernel(
     __hip_bfloat16* __restrict__ q,
@@ -9478,6 +9534,25 @@ void launch_mg_pinforge_compute_mu_k(
     hipLaunchKernelGGL(
         mg_pinforge_compute_mu_k_kernel, dim3(Hkv), dim3(32), 0, stream,
         k_in, mu_k_f16, T, Hkv, eps);
+}
+
+void launch_mg_pinforge_refresh_k_from_bf16(
+    const __hip_bfloat16* k_bf16_normed,
+    uint16_t* mu_k_f16,
+    uint8_t* k_cache_i2,
+    uint16_t* k_scale_i2,
+    int prefix_len,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    hipStream_t stream) {
+    if (prefix_len <= 0 || Hkv <= 0 || HD != 128 || kv_cap <= 0) return;
+    hipLaunchKernelGGL(
+        mg_pinforge_compute_mu_k_normed_kernel, dim3(Hkv), dim3(32), 0, stream,
+        k_bf16_normed, mu_k_f16, prefix_len, Hkv);
+    hipLaunchKernelGGL(
+        mg_pinforge_reencode_k_from_bf16_kernel, dim3(Hkv, prefix_len), dim3(32), 0, stream,
+        k_bf16_normed, mu_k_f16, k_cache_i2, k_scale_i2, prefix_len, Hkv, kv_cap);
 }
 
 void launch_mg_qk_norm_pinforge_kv_write(
