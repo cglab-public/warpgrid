@@ -6120,6 +6120,7 @@ __global__ void mg_qk_norm_pinforge_kv_write_kernel(
     if (r >= rows || lane >= 32) return;
 
     if (head_idx < Hq) {
+        if (!q) return;
         __hip_bfloat16* qp = q + ((size_t)r * (size_t)Hq + (size_t)head_idx) * 128u + (size_t)lane * 4u;
         float4 qv = make_float4(mg_bf2f(qp[0]), mg_bf2f(qp[1]), mg_bf2f(qp[2]), mg_bf2f(qp[3]));
         const float ss = mg_pf_w32_sum(mg_pf_f4_dot(qv, qv));

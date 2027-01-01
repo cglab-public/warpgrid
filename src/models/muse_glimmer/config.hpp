@@ -486,6 +486,15 @@ inline constexpr bool muse_glimmer_rocm_pinforge_global_kv_eligible(
     return g <= 4 || g == 8 || g == 16;
 }
 
+inline constexpr int kMgPinForgeBf16PrefixCap = 3072;
+
+inline constexpr bool muse_glimmer_pinforge_use_bf16_prefix(
+    bool use_pf, bool has_bf16_prefix, bool prefix_valid,
+    int max_end_pos, bool graph_capture) {
+    return use_pf && has_bf16_prefix && prefix_valid && !graph_capture &&
+           max_end_pos > 0 && max_end_pos <= kMgPinForgeBf16PrefixCap;
+}
+
 inline constexpr bool muse_glimmer_rocm_cascade_prefix_eligible(
     int B, int common_prefix_len, int sliding_window, int Hq, int Hkv, int HD, bool is_gfx11_wmma) {
     return is_gfx11_wmma && B >= 2 && B <= kMgAttnSplitkMaxT && sliding_window == 0 &&
