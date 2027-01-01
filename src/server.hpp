@@ -3759,6 +3759,16 @@ class OpenAIServer : public HttpServerBase {
             send_api_error(400, req_err, "invalid_request_error", "invalid_request", req_param);
             return;
         }
+        const bool tc_req_ok = (tok_.chat_format == ChatFormat::DeepSeek)
+            ? chat_format_spec(ChatFormat::DeepSeek).supports_tool_choice_required
+            : chat_template_spec(tok_.chat_template).supports_tool_choice_required;
+        const bool tc_named_ok = (tok_.chat_format == ChatFormat::DeepSeek)
+            ? chat_format_spec(ChatFormat::DeepSeek).supports_named_tool_choice
+            : chat_template_spec(tok_.chat_template).supports_named_tool_choice;
+        if (!validate_tool_choice_request(req, tc_req_ok, tc_named_ok, req_err, req_param)) {
+            send_api_error(400, req_err, "invalid_request_error", "invalid_request", req_param);
+            return;
+        }
         int default_loops = 0;
         int max_loops = 0;
         if constexpr (requires(const ModelT& m) { m.default_num_loops(); m.max_num_loops(); }) {
@@ -3909,8 +3919,12 @@ class OpenAIServer : public HttpServerBase {
         int leading_sys_msgs = 1;
         if (tok_.chat_template == Tokenizer::ChatTemplate::Inkling) {
             int cnt = 0;
-            if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            const auto tc_dir = Tokenizer::parse_tool_choice_directive(req);
+            if (!tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
                 ++cnt;
+                if ((tc_dir.has_tools && tc_dir.is_required) || tc_dir.forced_matched) {
+                    ++cnt;
+                }
             }
             if (req.contains("messages") && req["messages"].is_array()) {
                 for (const auto& m : req["messages"].arr) {

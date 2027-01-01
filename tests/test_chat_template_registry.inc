@@ -24,7 +24,7 @@ static void test_chat_template_registry_completeness() {
     EXPECT_TRUE(dsml_fmt.tool_call_format == ink::ToolCallFormat::DeepSeekDsml);
     EXPECT_TRUE(dsml_fmt.supports_tool_choice_none);
     EXPECT_TRUE(dsml_fmt.supports_tool_choice_required);
-    EXPECT_TRUE(!dsml_fmt.supports_named_tool_choice);
+    EXPECT_TRUE(dsml_fmt.supports_named_tool_choice);
     EXPECT_EQ(std::string(dsml_fmt.think_open_token), std::string("<think>"));
     EXPECT_EQ(std::string(dsml_fmt.think_close_token), std::string("</think>"));
 }
@@ -52,13 +52,17 @@ static void test_chat_template_registry_family_flags() {
     EXPECT_TRUE(muse.tool_call_format == ink::ToolCallFormat::MuseAtem);
     EXPECT_EQ(muse.min_thinking_max_tokens, 128);
     EXPECT_TRUE(muse.supports_tool_choice_none);
-    EXPECT_TRUE(!muse.supports_tool_choice_required);
+    EXPECT_TRUE(muse.supports_tool_choice_required);
+    EXPECT_TRUE(muse.supports_named_tool_choice);
     EXPECT_TRUE(muse.response_format_policy == ink::ResponseFormatPolicy::JsonSchemaOnly);
 
     const auto& ink_spec = ink::chat_template_spec(ink::ChatTemplate::Inkling);
     EXPECT_TRUE(!ink_spec.configures_special_tokens);
     EXPECT_TRUE(ink_spec.think_tag_policy == ink::ThinkTagPolicy::None);
     EXPECT_TRUE(ink_spec.tool_call_format == ink::ToolCallFormat::Json);
+    EXPECT_TRUE(ink_spec.supports_tool_choice_none);
+    EXPECT_TRUE(ink_spec.supports_tool_choice_required);
+    EXPECT_TRUE(ink_spec.supports_named_tool_choice);
     EXPECT_EQ(ink_spec.min_thinking_max_tokens, 0);
     EXPECT_TRUE(ink_spec.response_format_policy == ink::ResponseFormatPolicy::None);
 
@@ -67,6 +71,8 @@ static void test_chat_template_registry_family_flags() {
     EXPECT_TRUE(ergo.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(ergo.tool_call_format == ink::ToolCallFormat::Json);
     EXPECT_TRUE(ergo.supports_tool_choice_none);
+    EXPECT_TRUE(ergo.supports_tool_choice_required);
+    EXPECT_TRUE(ergo.supports_named_tool_choice);
     EXPECT_EQ(std::string(ergo.think_open_token), std::string("<ctrl1>"));
     EXPECT_EQ(std::string(ergo.think_close_token), std::string("<ctrl2>"));
     EXPECT_EQ(std::string(ergo.tool_call_open_token), std::string("<ctrl3>"));
@@ -77,23 +83,36 @@ static void test_chat_template_registry_family_flags() {
     EXPECT_TRUE(qwen4.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(qwen4.prompt_think_open_policy == ink::PromptThinkOpenPolicy::ExactThinkOnly);
     EXPECT_TRUE(qwen4.tool_call_format == ink::ToolCallFormat::Qwen4Xml);
+    EXPECT_TRUE(qwen4.supports_tool_choice_none);
+    EXPECT_TRUE(qwen4.supports_tool_choice_required);
+    EXPECT_TRUE(qwen4.supports_named_tool_choice);
 
     const auto& chatml = ink::chat_template_spec(ink::ChatTemplate::ChatML);
     EXPECT_TRUE(chatml.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(chatml.tool_call_format == ink::ToolCallFormat::Json);
+    EXPECT_TRUE(chatml.supports_tool_choice_none);
+    EXPECT_TRUE(chatml.supports_tool_choice_required);
+    EXPECT_TRUE(chatml.supports_named_tool_choice);
 
     const auto& dsr1 = ink::chat_template_spec(ink::ChatTemplate::DeepSeekR1);
     EXPECT_TRUE(dsr1.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(dsr1.tool_call_format == ink::ToolCallFormat::Json);
+    EXPECT_TRUE(!dsr1.supports_tool_choice_required);
+    EXPECT_TRUE(!dsr1.supports_named_tool_choice);
 
     const auto& llama3 = ink::chat_template_spec(ink::ChatTemplate::Llama3);
     EXPECT_TRUE(llama3.think_tag_policy == ink::ThinkTagPolicy::None);
     EXPECT_TRUE(llama3.tool_call_format == ink::ToolCallFormat::Json);
+    EXPECT_TRUE(!llama3.supports_tool_choice_required);
+    EXPECT_TRUE(!llama3.supports_named_tool_choice);
 
     const auto& gemma = ink::chat_template_spec(ink::ChatTemplate::Gemma);
     EXPECT_TRUE(gemma.think_tag_policy == ink::ThinkTagPolicy::IfTokensPresent);
     EXPECT_TRUE(gemma.dynamic_gemma_v4_detection);
     EXPECT_TRUE(gemma.tool_call_format == ink::ToolCallFormat::Json);
+    EXPECT_TRUE(gemma.supports_tool_choice_none);
+    EXPECT_TRUE(gemma.supports_tool_choice_required);
+    EXPECT_TRUE(gemma.supports_named_tool_choice);
 
     const auto& gemma4 = ink::chat_template_spec(ink::ChatTemplate::Gemma4);
     EXPECT_TRUE(gemma4.pretok_policy == ink::PreTokPolicy::Gemma4NewlineSplit);
@@ -102,10 +121,15 @@ static void test_chat_template_registry_family_flags() {
     EXPECT_TRUE(gemma4.prompt_think_open_policy == ink::PromptThinkOpenPolicy::Gemma4ThoughtChannel);
     EXPECT_TRUE(gemma4.tool_call_format == ink::ToolCallFormat::Gemma4Call);
     EXPECT_TRUE(gemma4.supports_tool_choice_none);
+    EXPECT_TRUE(gemma4.supports_tool_choice_required);
+    EXPECT_TRUE(gemma4.supports_named_tool_choice);
 
     const auto& mistral5 = ink::chat_template_spec(ink::ChatTemplate::Mistral5);
     EXPECT_TRUE(mistral5.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(mistral5.tool_call_format == ink::ToolCallFormat::Mistral5Args);
+    EXPECT_TRUE(mistral5.supports_tool_choice_none);
+    EXPECT_TRUE(mistral5.supports_tool_choice_required);
+    EXPECT_TRUE(mistral5.supports_named_tool_choice);
 
     const auto& dory2 = ink::chat_template_spec(ink::ChatTemplate::Dory2);
     EXPECT_EQ(std::string(dory2.name), std::string("dory2"));
@@ -113,7 +137,15 @@ static void test_chat_template_registry_family_flags() {
     EXPECT_TRUE(dory2.think_tag_policy == ink::ThinkTagPolicy::Always);
     EXPECT_TRUE(dory2.prompt_think_open_policy == ink::PromptThinkOpenPolicy::WhitespaceAfterThink);
     EXPECT_TRUE(dory2.tool_call_format == ink::ToolCallFormat::Qwen4Xml);
+    EXPECT_TRUE(dory2.supports_tool_choice_none);
+    EXPECT_TRUE(dory2.supports_tool_choice_required);
+    EXPECT_TRUE(dory2.supports_named_tool_choice);
     EXPECT_EQ(std::string(dory2.tool_response_token), std::string("<tool_response>"));
+
+    const auto& jinja_spec = ink::chat_template_spec(ink::ChatTemplate::Jinja);
+    EXPECT_TRUE(jinja_spec.supports_tool_choice_none);
+    EXPECT_TRUE(!jinja_spec.supports_tool_choice_required);
+    EXPECT_TRUE(!jinja_spec.supports_named_tool_choice);
 }
 
 static void test_chat_template_registry_set_template_and_predicates() {

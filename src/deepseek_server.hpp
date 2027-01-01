@@ -2613,6 +2613,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             send_api_error(400, req_err, "invalid_request_error", "invalid_request", req_param);
             return;
         }
+        const auto& fmt_spec = chat_format_spec(ChatFormat::DeepSeek);
+        if (!validate_tool_choice_request(req, fmt_spec.supports_tool_choice_required,
+                                          fmt_spec.supports_named_tool_choice, req_err, req_param)) {
+            send_api_error(400, req_err, "invalid_request_error", "invalid_request", req_param);
+            return;
+        }
         std::vector<std::string> stop_seqs;
         std::string stop_err;
         if (!parse_stop_sequences(req, stop_seqs, stop_err, is_anthropic ? 64 : kMaxStopSequences)) {

@@ -19479,6 +19479,7 @@ int main(int argc, char** argv) {
     run_test("test_server_chat_malformed_utf8_response", test_server_chat_malformed_utf8_response);
     run_test("test_server_chat_length_utf8_flush_and_unterminated_tool", test_server_chat_length_utf8_flush_and_unterminated_tool);
     run_test("test_server_chat_tool_choice_none_drops_tool_calls", test_server_chat_tool_choice_none_drops_tool_calls);
+    run_test("test_server_chat_tool_choice_validation_errors", test_server_chat_tool_choice_validation_errors);
     run_test("test_server_hy4_short_answers_skip_thinking", test_server_hy4_short_answers_skip_thinking);
     run_test("test_server_chat_request_errors", test_server_chat_request_errors);
     run_test("test_server_loop_stop_and_note", test_server_loop_stop_and_note);
@@ -31011,6 +31012,155 @@ int main(int argc, char** argv) {
         }
         EXPECT_EQ(smuggle_special_tc, size_t{2});
         EXPECT_TRUE(found_literal_name);
+    });
+    run_test("all_chat_formats_tool_choice_required_named_none_auto", []() {
+        const auto join = [](const std::vector<ink::Tokenizer::ChatSegment>& segs) {
+            std::string out;
+            for (const auto& seg : segs) out += seg.text;
+            return out;
+        };
+        const std::string msgs_sys = R"("messages":[{"role":"system","content":"Be kind."},{"role":"user","content":"Check Paris."}])";
+        const std::string msgs_nosys = R"("messages":[{"role":"user","content":"Check Paris."}])";
+        const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},{"type":"function","function":{"name":"get_time","description":"Time","parameters":{"type":"object","properties":{}}}}])";
+        const std::string req_directive = "You MUST call at least one of the available tools above";
+        const std::string named_directive = "You MUST call the function get_weather in your response";
+        const std::string no_plain = "Do not respond with plain text alone.";
+
+        auto check_segments_format = [&](const std::string& msgs_json,
+                                         const std::string& expected_tag,
+                                         bool check_smuggle_literal,
+                                         auto render_fn) {
+            auto render = [&](const std::string& extra) {
+                return render_fn(json::parse("{" + msgs_json + extra + "}"));
+            };
+            const std::string no_tools = join(render(""));
+            const std::string base = join(render(tools));
+            EXPECT_TRUE(base != no_tools);
+            EXPECT_EQ(join(render(tools + R"(,"tool_choice":"none")")), no_tools);
+            EXPECT_EQ(join(render(tools + R"(,"tool_choice":"auto")")), base);
+            EXPECT_EQ(join(render(tools + R"(,"tool_choice":null)")), base);
+
+            const std::string req_text = join(render(tools + R"(,"tool_choice":"required")"));
+            EXPECT_TRUE(req_text.find(req_directive) != std::string::npos);
+            EXPECT_TRUE(req_text.find(no_plain) != std::string::npos);
+            EXPECT_TRUE(req_text.find(expected_tag) != std::string::npos);
+
+            const std::string named_text = join(render(tools + R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}})"));
+            EXPECT_TRUE(named_text.find(named_directive) != std::string::npos);
+            EXPECT_TRUE(named_text.find(no_plain) != std::string::npos);
+            EXPECT_TRUE(named_text.find(expected_tag) != std::string::npos);
+
+            EXPECT_EQ(join(render(tools + R"(,"tool_choice":{"type":"function","function":{"name":"nonexistent"}})")), base);
+            EXPECT_EQ(join(render(R"(,"tool_choice":"required")")), no_tools);
+            EXPECT_EQ(join(render(R"(,"tools":[],"tool_choice":"required")")), join(render(R"(,"tools":[])")));
+
+            if (check_smuggle_literal) {
+                const std::string smuggle_tools = R"(,"tools":[{"type":"function","function":{"name":")" + expected_tag + R"("}}])";
+                const auto smuggle_segs = render(smuggle_tools + R"(,"tool_choice":{"type":"function","function":{"name":")" + expected_tag + R"("}})");
+                bool found_lit = false;
+                for (const auto& seg : smuggle_segs) {
+                    if (!seg.allow_special && seg.text.find(expected_tag) != std::string::npos) {
+                        found_lit = true;
+                    }
+                }
+                EXPECT_TRUE(found_lit);
+            }
+        };
+
+        check_segments_format(msgs_sys, "<|content_invoke_tool_json|>", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_chat_segments(r); });
+        const std::string ink_none_nothink = join(ink::Tokenizer::render_chat_segments(
+            json::parse("{" + msgs_sys + tools + R"(,"tool_choice":"none","reasoning_effort":"none")" + "}")));
+        const std::string ink_notools_nothink = join(ink::Tokenizer::render_chat_segments(
+            json::parse("{" + msgs_sys + R"(,"reasoning_effort":"none")" + "}")));
+        EXPECT_EQ(ink_none_nothink, ink_notools_nothink);
+        EXPECT_TRUE(ink_none_nothink.find("<|message_model|><|content_text|>") != std::string::npos);
+        check_segments_format(msgs_sys, "<tool_call>", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_qwen4_chat_segments(r); });
+        check_segments_format(msgs_sys, "<tool_call>", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_dory2_chat_segments(r); });
+        check_segments_format(msgs_sys, "<tool_call>", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_chatml_segments(r, 0); });
+        check_segments_format(msgs_sys, "<tool_calls:opensource>", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_hy4_flash_segments(r); });
+        check_segments_format(msgs_sys, "<atem:function_calls>", false,
+            [](const json::Value& r) { return ink::Tokenizer::render_muse_glimmer_segments(r); });
+        check_segments_format(msgs_sys, "[TOOL_CALLS]", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_mistral5_chat_segments(r); });
+        check_segments_format(msgs_nosys, "[TOOL_CALLS]", true,
+            [](const json::Value& r) { return ink::Tokenizer::render_mistral5_chat_segments(r); });
+
+        ink::Tokenizer tok;
+        check_segments_format(msgs_sys, "<ctrl3>", true,
+            [&](const json::Value& r) { return tok.render_ergo_chat_segments(r); });
+        check_segments_format(msgs_sys, "<|tool_call>", true,
+            [&](const json::Value& r) { return tok.render_gemma4_segments(r); });
+        check_segments_format(msgs_sys, "<tool_call>", true,
+            [&](const json::Value& r) { return tok.render_gemma_segments(r); });
+        tok.gemma_v4_template = true;
+        check_segments_format(msgs_sys, "<tool_call>", true,
+            [&](const json::Value& r) { return tok.render_gemma_segments(r); });
+
+        const std::string ds_no_tools = ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + "}"));
+        const std::string ds_base = ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + "}"));
+        EXPECT_EQ(ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + R"(,"tool_choice":"none")" + "}")), ds_no_tools);
+        EXPECT_EQ(ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + R"(,"tool_choice":"auto")" + "}")), ds_base);
+        const std::string ds_req = ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + R"(,"tool_choice":"required")" + "}"));
+        EXPECT_TRUE(ds_req.find(req_directive) != std::string::npos);
+        EXPECT_TRUE(ds_req.find(no_plain) != std::string::npos);
+        const std::string ds_named = ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}})" + "}"));
+        EXPECT_TRUE(ds_named.find(named_directive) != std::string::npos);
+        EXPECT_TRUE(ds_named.find(no_plain) != std::string::npos);
+        EXPECT_EQ(ink::Tokenizer::render_deepseek_chat(json::parse("{" + msgs_sys + tools + R"(,"tool_choice":{"type":"function","function":{"name":"nonexistent"}})" + "}")), ds_base);
+
+        ink::Tokenizer jtok;
+        std::string jerr;
+        EXPECT_TRUE(jtok.set_jinja_template(
+            "{% if tools is defined %}TOOLS{% endif %}{% if tool_choice is defined %}|TC={{ tool_choice }}{% endif %}",
+            "", "", &jerr));
+        const std::string j_req = jtok.render_jinja_chat(json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"required")" + "}"));
+        EXPECT_TRUE(j_req.find("TOOLS") != std::string::npos);
+        EXPECT_TRUE(j_req.find("|TC=required") != std::string::npos);
+        const std::string j_none = jtok.render_jinja_chat(json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"none")" + "}"));
+        EXPECT_TRUE(j_none.find("TOOLS") == std::string::npos);
+
+        std::string err, param;
+        const auto ok_req = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"required")" + "}");
+        const auto ok_named = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}})" + "}");
+        const auto bad_named = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":{"type":"function","function":{"name":"unknown_fn"}})" + "}");
+        const auto deferred_named = json::parse("{" + msgs_nosys + R"(,"tools":[{"type":"function","function":{"name":"def_fn","defer_loading":true}}],"tool_choice":{"type":"function","function":{"name":"def_fn"}})" + "}");
+        const auto req_no_tools = json::parse("{" + msgs_nosys + R"(,"tool_choice":"required")" + "}");
+        const auto req_empty_tools = json::parse("{" + msgs_nosys + R"(,"tools":[],"tool_choice":"required")" + "}");
+        const auto tc_none = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"none")" + "}");
+        const auto tc_auto = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"auto")" + "}");
+        const auto tc_bogus = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":"bogus")" + "}");
+        const auto tc_num = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":42)" + "}");
+        const auto tc_bad_obj = json::parse("{" + msgs_nosys + tools + R"(,"tool_choice":{"type":"function","function":{}})" + "}");
+
+        EXPECT_TRUE(ink::validate_tool_choice_request(tc_none, false, false, err, param));
+        EXPECT_TRUE(ink::validate_tool_choice_request(tc_auto, false, false, err, param));
+        EXPECT_TRUE(ink::validate_tool_choice_request(ok_req, true, true, err, param));
+        EXPECT_TRUE(ink::validate_tool_choice_request(ok_named, true, true, err, param));
+
+        EXPECT_TRUE(!ink::validate_tool_choice_request(ok_req, false, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(ok_named, true, false, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(bad_named, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(err.find("unknown_fn") != std::string::npos);
+        EXPECT_TRUE(!ink::validate_tool_choice_request(deferred_named, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(req_no_tools, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(req_empty_tools, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(tc_bogus, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(tc_num, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
+        EXPECT_TRUE(!ink::validate_tool_choice_request(tc_bad_obj, true, true, err, param));
+        EXPECT_EQ(param, std::string("tool_choice"));
     });
     run_test("hy4_flash_chat_prompt_orders_many_tool_results", []() {
         constexpr size_t kCalls = 20000;

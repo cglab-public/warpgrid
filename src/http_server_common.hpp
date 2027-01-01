@@ -180,6 +180,79 @@ inline bool validate_chat_request_params(const json::Value& req, std::string& ou
     return true;
 }
 
+inline bool validate_tool_choice_request(const json::Value& req,
+                                         bool supports_required,
+                                         bool supports_named,
+                                         std::string& out_err,
+                                         std::string& out_param) {
+    out_err.clear();
+    out_param.clear();
+    if (!req.is_object() || !req.contains("tool_choice") || req["tool_choice"].is_null()) {
+        return true;
+    }
+    const auto& tc = req["tool_choice"];
+    const bool has_tools_arr = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+    if (tc.is_string()) {
+        const std::string& s = tc.as_str();
+        if (s == "auto" || s == "none") {
+            return true;
+        }
+        if (s == "required") {
+            if (!supports_required) {
+                out_err = "'tool_choice' value 'required' is not supported by the active chat template";
+                out_param = "tool_choice";
+                return false;
+            }
+            if (!has_tools_arr) {
+                out_err = "'tool_choice' value 'required' requires a non-empty 'tools' array";
+                out_param = "tool_choice";
+                return false;
+            }
+            return true;
+        }
+        out_err = "Unsupported 'tool_choice' value; expected 'auto', 'none', 'required', or a function object";
+        out_param = "tool_choice";
+        return false;
+    }
+    if (tc.is_object()) {
+        if (!tc.contains("type") || !tc["type"].is_string() || tc["type"].as_str() != "function" ||
+            !tc.contains("function") || !tc["function"].is_object() ||
+            !tc["function"].contains("name") || !tc["function"]["name"].is_string() ||
+            tc["function"]["name"].as_str().empty()) {
+            out_err = "'tool_choice' object must have type 'function' and a non-empty string 'function.name'";
+            out_param = "tool_choice";
+            return false;
+        }
+        if (!supports_named) {
+            out_err = "Named 'tool_choice' is not supported by the active chat template";
+            out_param = "tool_choice";
+            return false;
+        }
+        const std::string& fname = tc["function"]["name"].as_str();
+        bool found = false;
+        if (has_tools_arr) {
+            for (const auto& t : req["tools"].arr) {
+                if (!t.is_object()) continue;
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                if (fn.contains("defer_loading") && fn["defer_loading"].as_bool(false)) continue;
+                if (fn.contains("name") && fn["name"].is_string() && fn["name"].as_str() == fname) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            out_err = "Requested tool '" + fname + "' in 'tool_choice' was not found in 'tools'";
+            out_param = "tool_choice";
+            return false;
+        }
+        return true;
+    }
+    out_err = "'tool_choice' must be a string or a function object";
+    out_param = "tool_choice";
+    return false;
+}
+
 inline int resolve_requested_max_tokens(const json::Value& req, int max_seq_len) {
     const int fallback = std::max(1, max_seq_len);
     if (req.contains("max_tokens") && req["max_tokens"].is_number()) {

@@ -1442,6 +1442,43 @@ static void test_server_chat_tool_choice_none_drops_tool_calls() {
     fx.model->set_script({fx.tok->eos_id});
 }
 
+static void test_server_chat_tool_choice_validation_errors() {
+    auto& fx = cov::server_fixture();
+    const int port = cov::chat_port();
+    const std::string tools = R"("tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}])";
+
+    const auto r_unknown = cov::http_req(
+        port, "POST", "/v1/chat/completions",
+        cov::chat_body("hi", tools + R"(,"tool_choice":{"type":"function","function":{"name":"missing_tool"}})"));
+    EXPECT_EQ(r_unknown.status, 400);
+    const auto err_unknown = json::parse(r_unknown.body)["error"];
+    EXPECT_EQ(err_unknown["param"].as_str(), std::string("tool_choice"));
+    EXPECT_TRUE(err_unknown["message"].as_str().find("missing_tool") != std::string::npos);
+
+    const auto r_req_empty = cov::http_req(
+        port, "POST", "/v1/chat/completions",
+        cov::chat_body("hi", R"("tool_choice":"required")"));
+    EXPECT_EQ(r_req_empty.status, 400);
+    EXPECT_EQ(json::parse(r_req_empty.body)["error"]["param"].as_str(), std::string("tool_choice"));
+
+    auto* llama = new ink::Tokenizer(*fx.tok);
+    llama->chat_template = ink::Tokenizer::ChatTemplate::Llama3;
+    const int llama_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+        return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *llama, "llama-tc", p);
+    });
+    const auto r_unsup_req = cov::http_req(
+        llama_port, "POST", "/v1/chat/completions",
+        cov::chat_body("hi", tools + R"(,"tool_choice":"required")"));
+    EXPECT_EQ(r_unsup_req.status, 400);
+    EXPECT_EQ(json::parse(r_unsup_req.body)["error"]["param"].as_str(), std::string("tool_choice"));
+
+    const auto r_unsup_named = cov::http_req(
+        llama_port, "POST", "/v1/chat/completions",
+        cov::chat_body("hi", tools + R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}})"));
+    EXPECT_EQ(r_unsup_named.status, 400);
+    EXPECT_EQ(json::parse(r_unsup_named.body)["error"]["param"].as_str(), std::string("tool_choice"));
+}
+
 static void test_server_chat_malformed_utf8_response() {
     auto& fx = cov::server_fixture();
     const auto& tok = *fx.tok;

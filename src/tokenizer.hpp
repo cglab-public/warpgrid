@@ -2130,6 +2130,60 @@ public:
         bool allow_special;
     };
 
+    struct ToolChoiceDirective {
+        bool is_none = false;
+        bool is_required = false;
+        bool has_tools = false;
+        std::string forced_name;
+        bool forced_matched = false;
+    };
+
+    static ToolChoiceDirective parse_tool_choice_directive(const json::Value& req, bool skip_deferred = false) {
+        ToolChoiceDirective d;
+        if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
+            const auto& tc = req["tool_choice"];
+            if (tc.is_string()) {
+                if (tc.as_str() == "none") d.is_none = true;
+                else if (tc.as_str() == "required") d.is_required = true;
+            } else if (tc.is_object() && tc.contains("type") && tc["type"].is_string() &&
+                       tc["type"].as_str() == "function" && tc.contains("function") &&
+                       tc["function"].is_object() && tc["function"].contains("name") &&
+                       tc["function"]["name"].is_string()) {
+                d.forced_name = tc["function"]["name"].as_str();
+            }
+        }
+        if (!d.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            for (const auto& t : req["tools"].arr) {
+                if (!t.is_object()) continue;
+                const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                if (skip_deferred && fn.contains("defer_loading") && fn["defer_loading"].as_bool(false)) continue;
+                d.has_tools = true;
+                if (!d.forced_name.empty() && fn.contains("name") && fn["name"].is_string() &&
+                    fn["name"].as_str() == d.forced_name) {
+                    d.forced_matched = true;
+                }
+            }
+        }
+        return d;
+    }
+
+    static void emit_tool_choice_directive_segments(std::vector<ChatSegment>& segs,
+                                                    const ToolChoiceDirective& tc_dir,
+                                                    const std::string& open_tag,
+                                                    const char* prefix = "\n\n") {
+        if (tc_dir.has_tools && tc_dir.is_required) {
+            segs.push_back({std::string(prefix) + "You MUST call at least one of the available tools above in your response using ", false});
+            segs.push_back({open_tag, true});
+            segs.push_back({". Do not respond with plain text alone.", false});
+        } else if (tc_dir.forced_matched) {
+            segs.push_back({std::string(prefix) + "You MUST call the function ", false});
+            segs.push_back({tc_dir.forced_name, false});
+            segs.push_back({" in your response using ", false});
+            segs.push_back({open_tag, true});
+            segs.push_back({". Do not respond with plain text alone.", false});
+        }
+    }
+
     static std::vector<ChatSegment> render_chat_segments(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) {
         std::vector<ChatSegment> segs;
         auto emit_special = [&](const std::string& s) {
@@ -2139,7 +2193,8 @@ public:
             if (!s.empty()) segs.push_back({s, false});
         };
 
-        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+        const auto tc_dir = parse_tool_choice_directive(req);
+        if (!tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
             json::Value specs;
             specs.type = json::Value::Array;
             for (const auto& t : req["tools"].arr) {
@@ -2156,6 +2211,11 @@ public:
             emit_special("<|message_system|>tool_declare<|content_xml|>");
             emit_literal(json::dump(specs));
             emit_special("<|end_message|>");
+            if ((tc_dir.has_tools && tc_dir.is_required) || tc_dir.forced_matched) {
+                emit_special("<|message_system|><|content_text|>");
+                emit_tool_choice_directive_segments(segs, tc_dir, "<|content_invoke_tool_json|>", "");
+                emit_special("<|end_message|>");
+            }
         }
 
         auto parse_reasoning_effort = [](const json::Value& re, std::string& out) -> bool {
@@ -2302,7 +2362,7 @@ public:
             if (role == "assistant") emit_special("<|content_model_end_sampling|>");
         }
         if (!effort_emitted) emit_effort();
-        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         if (effort_str == "0" && !has_tools) {
             emit_special("<|message_model|><|content_text|>");
         }
@@ -2376,7 +2436,8 @@ public:
                 start_mi = 1;
             }
         }
-        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
 
         emit_special("<|im_start|>system\n");
         if (!lead_sys.empty()) {
@@ -2394,6 +2455,7 @@ public:
             emit_literal("<function={function-name}>\n<parameter={parameter-name}>\n"
                          "{parameter-value}\n</parameter>\n</function>\n");
             emit_special("</tool_call>");
+            emit_tool_choice_directive_segments(segs, tc_dir, "<tool_call>");
         }
         if (!lead_sys.empty() || has_tools) {
             emit_literal("\n\n");
@@ -2613,7 +2675,8 @@ public:
             }
         }
 
-        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         emit_special("<|im_start|>system\n");
         if (!system_message.empty()) {
             emit_literal(system_message);
@@ -2670,6 +2733,7 @@ public:
                            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
                            "</IMPORTANT>";
             emit_literal(tools_block);
+            emit_tool_choice_directive_segments(segs, tc_dir, "<tool_call>");
         }
         emit_special("<|im_end|>\n");
 
@@ -3137,7 +3201,8 @@ public:
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
         const auto& msgs = req["messages"];
-        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         size_t first = 0;
         std::string sys;
         if (!msgs.arr.empty() && msgs.arr[0]["role"].is_string() &&
@@ -3156,6 +3221,7 @@ public:
                 lit("\n</tools>\n\nFor each function call, return a json object with function name and arguments "
                     "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
                     "\"arguments\": <args-json-object>}\n</tool_call>");
+                emit_tool_choice_directive_segments(segs, tc_dir, "<tool_call>");
             }
             sp("<|im_end|>\n");
         }
@@ -3272,7 +3338,8 @@ public:
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
         sp(bos_text);
-        const bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         std::string tools_block;
         if (has_tools) {
             tools_block =
@@ -3285,6 +3352,11 @@ public:
                 "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
                 "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
                 "\"arguments\": <args-json-object>}\n</tool_call>";
+            if (tc_dir.has_tools && tc_dir.is_required) {
+                tools_block += "\n\nYou MUST call at least one of the available tools above in your response using <tool_call>. Do not respond with plain text alone.";
+            } else if (tc_dir.forced_matched) {
+                tools_block += "\n\nYou MUST call the function " + tc_dir.forced_name + " in your response using <tool_call>. Do not respond with plain text alone.";
+            }
         }
 
         std::string pending_sys;
@@ -3407,9 +3479,8 @@ public:
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
-        const bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
-                                      req["tool_choice"].as_str() == "none";
-        const bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         auto emit_tools_block = [&](bool need_sep) {
             if (!has_tools) return;
             lit(std::string(need_sep ? "\n\n" : "") +
@@ -3425,6 +3496,7 @@ public:
             sp("<ctrl3>");
             lit("{\"name\": <function-name>, \"arguments\": <args-json-object>}");
             sp("<ctrl4>");
+            emit_tool_choice_directive_segments(segs, tc_dir, "<ctrl3>");
         };
 
         bool started = false;
@@ -3734,9 +3806,8 @@ public:
         };
 
         const bool enable_thinking = chat_thinking_enabled(req);
-        const bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
-                                      req["tool_choice"].as_str() == "none";
-        const bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         const auto& msgs = req["messages"].arr;
         size_t start_idx = 0;
         const bool first_is_sys = !msgs.empty() && (msgs[0]["role"].as_str() == "system" || msgs[0]["role"].as_str() == "developer");
@@ -3755,6 +3826,7 @@ public:
             }
             if (has_tools) {
                 for (const auto& tool : req["tools"].arr) emit_tool_decl(tool);
+                emit_tool_choice_directive_segments(segs, tc_dir, "<|tool_call>");
             }
             sp("<turn|>");
             lit("\n");
@@ -4289,9 +4361,8 @@ public:
             }
         }
 
-        const bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
-                                      req["tool_choice"].as_str() == "none";
-        const bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         sp("<|begin_of_text|>");
         sp("<|start|>");
         lit("system");
@@ -4343,6 +4414,11 @@ public:
                   "Tool Use Constraints:\n"
                   "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, "
                   "emit them across separate messages in the same assistant turn, one per message.";
+            if (tc_dir.has_tools && tc_dir.is_required) {
+                td += "\n\nYou MUST call at least one of the available tools above in your response using <atem:function_calls>. Do not respond with plain text alone.";
+            } else if (tc_dir.forced_matched) {
+                td += "\n\nYou MUST call the function " + muse_glimmer_escape(tc_dir.forced_name) + " in your response using <atem:function_calls>. Do not respond with plain text alone.";
+            }
             sys_body += "\n\n" + td;
         }
         if (req.contains("response_format") && req["response_format"].is_object()) {
@@ -4550,10 +4626,34 @@ public:
             lit("{\"reasoning_effort\":\"" + eff + "\"}");
             sp("[/MODEL_SETTINGS]");
         }
-        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+        const auto tc_dir = parse_tool_choice_directive(req);
+        const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const bool need_tc_directive = has_tools && ((tc_dir.has_tools && tc_dir.is_required) || tc_dir.forced_matched);
+        auto emit_mistral_tc_directive = [&](bool need_sep) {
+            emit_tool_choice_directive_segments(segs, tc_dir, "[TOOL_CALLS]", need_sep ? "\n\n" : "");
+        };
+        if (has_tools) {
             sp("[AVAILABLE_TOOLS]");
             lit(json::dump(req["tools"]));
             sp("[/AVAILABLE_TOOLS]");
+        }
+        bool has_sys_msg = false;
+        if (req.contains("messages") && req["messages"].is_array()) {
+            for (const auto& m : req["messages"].arr) {
+                if (!m.is_object()) continue;
+                std::string role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "";
+                if (role == "system" || role == "developer") {
+                    has_sys_msg = true;
+                    break;
+                }
+            }
+        }
+        bool tc_directive_emitted = false;
+        if (need_tc_directive && !has_sys_msg) {
+            sp("[SYSTEM_PROMPT]");
+            emit_mistral_tc_directive(false);
+            sp("[/SYSTEM_PROMPT]");
+            tc_directive_emitted = true;
         }
         size_t image_index = 0;
         if (req.contains("messages") && req["messages"].is_array()) {
@@ -4590,6 +4690,10 @@ public:
                 if (role == "system" || role == "developer") {
                     sp("[SYSTEM_PROMPT]");
                     lit(content);
+                    if (need_tc_directive && !tc_directive_emitted) {
+                        emit_mistral_tc_directive(!content.empty());
+                        tc_directive_emitted = true;
+                    }
                     sp("[/SYSTEM_PROMPT]");
                 } else if (role == "user") {
                     sp("[INST]");
@@ -4676,6 +4780,9 @@ public:
                                 req["tool_choice"].as_str() == "none";
         if (!tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
             ctx["tools"] = jinja::Value::from_json(req["tools"]);
+        }
+        if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
+            ctx["tool_choice"] = jinja::Value::from_json(req["tool_choice"]);
         }
         bool agp = add_generation_prompt;
         if (req.contains("add_generation_prompt") && req["add_generation_prompt"].is_bool()) {
@@ -4785,11 +4892,8 @@ public:
             const auto& ctk = req["chat_template_kwargs"];
             if (ctk.contains("drop_thinking")) drop_thinking = ctk["drop_thinking"].as_bool(true);
         }
-        bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
-                                req["tool_choice"].as_str() == "none";
-        bool tool_choice_required = req.contains("tool_choice") && req["tool_choice"].is_string() &&
-                                    req["tool_choice"].as_str() == "required";
-        bool has_tools = !tool_choice_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        const auto tc_dir = parse_tool_choice_directive(req);
+        bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
         bool effective_drop = drop_thinking && !has_tools;
 
         auto build_tools_block = [&]() -> std::string {
@@ -4821,8 +4925,10 @@ public:
                 tb += json::dump(fn);
             }
             tb += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
-            if (tool_choice_required) {
+            if (tc_dir.has_tools && tc_dir.is_required) {
                 tb += "\nYou MUST call at least one of the available tools above in your response using a <｜DSML｜ calls> block. Do not respond with plain text alone.\n";
+            } else if (tc_dir.forced_matched) {
+                tb += "\nYou MUST call the function " + tc_dir.forced_name + " in your response using a <｜DSML｜ calls> block. Do not respond with plain text alone.\n";
             }
             return tb;
         };
