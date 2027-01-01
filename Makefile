@@ -605,7 +605,8 @@ test-host: tests/test_host
 
 ASAN_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
 ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
-ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_DEBUG_FLAGS ?= $(strip -g1 $(shell printf '' | $(ASAN_CXX) -Werror -fno-var-tracking-assignments -x c++ -fsyntax-only - >/dev/null 2>&1 && echo -fno-var-tracking-assignments))
+ASAN_CXXFLAGS = -O1 $(ASAN_DEBUG_FLAGS) -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),-lz,-ldl))
 
 tests/test_host_asan: tests/test_host.cpp tests/test_host_coverage.inc tests/test_openai_sampling_parity.inc tests/test_treestack_and_gumbo.inc tests/test_nemochonk_treestack.inc tests/test_nemochonk_paged_kv.inc tests/test_nemochonk_pca_and_dsa.inc tests/test_nemochonk_prefill_plan.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc tests/test_hy4_flash.inc tests/hy4_engram_golden.hpp tests/hy4_indexpool_golden.hpp tests/test_hy4_flash_dfly.inc tests/test_hy4_flash_batch.inc tests/test_hy4_flash_fitq2.inc src/models/hy4_flash/cuda/limits.hpp tests/hy4_fitq2_fixture.hpp tests/test_hy4_flash_vision.inc tests/hy4_vision_fixture.hpp tests/hy4_vision_golden.hpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
@@ -671,7 +672,7 @@ test-spec16-host: tests/test_spec16_host
 	./tests/test_spec16_host
 
 test-spec16-host-asan: tests/test_spec16_host.cpp src/certified_lm_head.hpp src/ngram_suffix_drafter.hpp src/sampling.hpp src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp
-	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
+	g++ -O1 -g1 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec16_host.cpp -o tests/test_spec16_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec16_host_asan
 
 tests/test_spec21_ngram: tests/test_spec21_ngram.cpp src/ngram_suffix_drafter.hpp src/sampling.hpp
@@ -681,7 +682,7 @@ test-spec21-host: tests/test_spec21_ngram
 	./tests/test_spec21_ngram
 
 test-spec21-host-asan: tests/test_spec21_ngram.cpp src/ngram_suffix_drafter.hpp src/sampling.hpp
-	g++ -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec21_ngram.cpp -o tests/test_spec21_ngram_asan
+	g++ -O1 -g1 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec21_ngram.cpp -o tests/test_spec21_ngram_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec21_ngram_asan
 
 SPEC23_CXX ?= $(if $(filter Darwin,$(UNAME_S)),clang++,g++)
@@ -695,7 +696,7 @@ test-spec23-host: tests/test_spec23_hicache_host
 test-spec23-hicache: test-spec23-host
 
 test-spec23-host-asan: tests/test_spec23_hicache_host.cpp src/hicache_policy.hpp src/models/ergo/config.hpp src/models/ergo/hicache.hpp src/models/qwen4/hicache_policy.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp
-	$(SPEC23_CXX) -O1 -g -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec23_hicache_host.cpp -o tests/test_spec23_hicache_host_asan
+	$(SPEC23_CXX) -O1 -g1 -std=c++20 -Isrc -pthread -Wall -Wextra -Wno-unused-function -DWARPGRID_NO_CUDA -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_spec23_hicache_host.cpp -o tests/test_spec23_hicache_host_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_spec23_hicache_host_asan
 
 # Opt-in Ultralight Native Dashboards (browser src/dashboard_html.hpp remains untouched):
@@ -718,7 +719,7 @@ test-ultralight-dash: tests/test_ultralight_dash
 	./tests/test_ultralight_dash
 
 test-ultralight-dash-asan: tests/test_ultralight_dash.cpp src/ultralight_dash.hpp src/json.hpp
-	$(DASH_CXX) -O1 -g -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash_asan
+	$(DASH_CXX) -O1 -g1 -std=c++20 -Isrc -Wall -Wextra -Wno-unused-function -pthread -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_ultralight_dash.cpp -o tests/test_ultralight_dash_asan
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./tests/test_ultralight_dash_asan
 
 clean-ultralight-dash:
