@@ -57,6 +57,9 @@ struct Exl3TrellisDecoder {
     struct RawTile {
         uint32_t rw0;
         uint32_t rw1;
+#if defined(__gfx950__)
+        uint32_t rw2;
+#endif
     };
 
     struct Plan {
@@ -90,8 +93,15 @@ struct Exl3TrellisDecoder {
         __device__ __forceinline__ RawTile load_raw(const uint32_t* __restrict__ ptr, uint32_t lane) const {
             RawTile raw{};
             if constexpr (BITS_X2 <= 8) {
+#if defined(__gfx950__)
+                (void)lane;
+                raw.rw0 = ptr[w0i];
+                raw.rw1 = ptr[w1i];
+                raw.rw2 = ptr[w2i];
+#else
                 raw.rw0 = (lane < kTileWords) ? ptr[lane] : 0u;
                 raw.rw1 = 0u;
+#endif
             } else {
                 raw.rw0 = ptr[lane];
                 raw.rw1 = (lane + 32u < kTileWords) ? ptr[lane + 32u] : 0u;
@@ -103,10 +113,17 @@ struct Exl3TrellisDecoder {
                                                            uint32_t& u0, uint32_t& u1, uint32_t& u2) const {
             uint32_t a0, a1, a2, a3;
             if constexpr (BITS_X2 <= 8) {
+#if defined(__gfx950__)
+                a0 = raw.rw0;
+                a1 = raw.rw1;
+                a2 = raw.rw2;
+                a3 = 0u;
+#else
                 a0 = __shfl(raw.rw0, static_cast<int>(w0i), 32);
                 a1 = __shfl(raw.rw0, static_cast<int>(w1i), 32);
                 a2 = __shfl(raw.rw0, static_cast<int>(w2i), 32);
                 a3 = 0u;
+#endif
             } else if constexpr (BITS_X2 <= 13) {
                 const uint32_t lo0 = __shfl(raw.rw0, static_cast<int>(w0i & 31u), 32);
                 const uint32_t hi0 = __shfl(raw.rw1, static_cast<int>(w0i & 31u), 32);
