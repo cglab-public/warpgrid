@@ -1,5 +1,6 @@
 #pragma once
 #include "deepseek_config.hpp"
+#include "model_backend.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -432,6 +433,40 @@ inline int deepseek_v41_exact_decoder_suffix_min_rows(int sliding_window, int nu
     if (sliding_window <= 0 || comp_stop_layer <= 0 || comp_stop_layer >= num_hidden_layers) return 0;
     int n_dec = num_hidden_layers - comp_stop_layer;
     return sliding_window + n_dec * (sliding_window - 1);
+}
+
+inline int deepseek_v41_comp_ratio_align(const DeepSeekConfig& cfg) {
+    int align = 1;
+    auto gcd_int = [](int a, int b) {
+        while (b != 0) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a > 0 ? a : 1;
+    };
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        int r = cfg.compress_ratio_for(l);
+        if (r > 1) align = (align / gcd_int(align, r)) * r;
+    }
+    return align;
+}
+
+inline int deepseek_v41_rocm_kv_ring_cap(int sliding_window, int max_chunk, int max_seq) {
+    return (sliding_window > 0)
+        ? std::min(max_seq, std::max(sliding_window + max_chunk + 64, 256))
+        : max_seq;
+}
+
+inline ModelBackend::SlotPrefixCacheInfo deepseek_v41_rocm_slot_prefix_cache_info(
+    const DeepSeekConfig& cfg, int num_snapshots, int kv_ring_cap, bool has_dspark, int dspark_swa) {
+    ModelBackend::SlotPrefixCacheInfo info{};
+    info.enabled = (num_snapshots == 0 && kv_ring_cap > 0);
+    info.kv_ring_cap = kv_ring_cap;
+    info.sliding_window = cfg.sliding_window;
+    info.comp_ratio_align = deepseek_v41_comp_ratio_align(cfg);
+    info.dspark_swa = (has_dspark && dspark_swa > 0) ? dspark_swa : 0;
+    return info;
 }
 
 }

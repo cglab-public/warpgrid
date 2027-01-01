@@ -29744,6 +29744,94 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
     });
+    run_test("deepseek_v41_rocm_slot_prefix_cache_invariants", []() {
+        ink::DeepSeekConfig cfg;
+        cfg.num_hidden_layers = 6;
+        cfg.sliding_window = 128;
+        cfg.compress_ratios = {0, 0, 0, 0, 0, 0};
+        EXPECT_EQ(ink::deepseek_v41_comp_ratio_align(cfg), 1);
+
+        cfg.compress_ratios = {0, 4, 6, 16, 0, 8};
+        EXPECT_EQ(ink::deepseek_v41_comp_ratio_align(cfg), 48);
+
+        cfg.compress_ratios = {0, 8, 16, 16, 32, 0};
+        EXPECT_EQ(ink::deepseek_v41_comp_ratio_align(cfg), 32);
+
+        cfg.compress_ratios = {0, 16, 16, 16, 16, 0};
+        EXPECT_EQ(ink::deepseek_v41_comp_ratio_align(cfg), 16);
+
+        const int kv_ring_cap = ink::deepseek_v41_rocm_kv_ring_cap(128, 512, 262144);
+        EXPECT_EQ(kv_ring_cap, 704);
+        EXPECT_EQ(ink::deepseek_v41_rocm_kv_ring_cap(0, 512, 4096), 4096);
+        EXPECT_EQ(ink::deepseek_v41_rocm_kv_ring_cap(128, 512, 512), 512);
+
+        auto info_on = ink::deepseek_v41_rocm_slot_prefix_cache_info(cfg, 0, kv_ring_cap, true, 128);
+        EXPECT_TRUE(info_on.enabled);
+        EXPECT_EQ(info_on.kv_ring_cap, 704);
+        EXPECT_EQ(info_on.sliding_window, 128);
+        EXPECT_EQ(info_on.comp_ratio_align, 16);
+        EXPECT_EQ(info_on.dspark_swa, 128);
+
+        auto info_no_ds = ink::deepseek_v41_rocm_slot_prefix_cache_info(cfg, 0, kv_ring_cap, false, 128);
+        EXPECT_TRUE(info_no_ds.enabled);
+        EXPECT_EQ(info_no_ds.dspark_swa, 0);
+
+        auto info_snap = ink::deepseek_v41_rocm_slot_prefix_cache_info(cfg, 4, kv_ring_cap, true, 128);
+        EXPECT_TRUE(!info_snap.enabled);
+
+        auto info_zero = ink::deepseek_v41_rocm_slot_prefix_cache_info(cfg, 0, 0, true, 128);
+        EXPECT_TRUE(!info_zero.enabled);
+
+        ink::SlotPrefixCache pc;
+        pc.init(4, info_on.kv_ring_cap, info_on.sliding_window, info_on.comp_ratio_align, info_on.dspark_swa);
+
+        std::vector<int32_t> short_t1(180);
+        for (int i = 0; i < 180; ++i) short_t1[(size_t)i] = 1000 + i;
+        pc.on_admit(0, 0);
+        pc.record_tokens(0, 0, short_t1.data(), (int)short_t1.size(), 180);
+
+        std::vector<int32_t> short_t2 = short_t1;
+        for (int i = 0; i < 160; ++i) short_t2.push_back(5000 + i);
+        EXPECT_EQ(pc.compute_hit(0, short_t2, true, false, 0), 176);
+
+        std::vector<int32_t> long_t1(27128);
+        for (int i = 0; i < 27128; ++i) long_t1[(size_t)i] = 100 + (i % 997);
+        pc.on_admit(1, 0);
+        pc.record_tokens(1, 0, long_t1.data(), (int)long_t1.size(), 27133);
+
+        std::vector<int32_t> long_t2 = long_t1;
+        for (int i = 0; i < 500; ++i) long_t2.push_back(90000 + i);
+        EXPECT_EQ(pc.compute_hit(1, long_t2, true, false, 0), 27120);
+
+        std::vector<int32_t> trunc_ok(long_t1.begin(), long_t1.begin() + 26560);
+        for (int i = 0; i < 600; ++i) trunc_ok.push_back(80000 + i);
+        EXPECT_EQ(pc.compute_hit(1, trunc_ok, true, false, 0), 26560);
+
+        std::vector<int32_t> trunc_stale(long_t1.begin(), long_t1.begin() + 26544);
+        for (int i = 0; i < 600; ++i) trunc_stale.push_back(80000 + i);
+        EXPECT_EQ(pc.compute_hit(1, trunc_stale, true, false, 0), 0);
+
+        std::vector<int32_t> slot2_toks(27128);
+        for (int i = 0; i < 27128; ++i) slot2_toks[(size_t)i] = 20000 + (i % 991);
+        pc.on_admit(2, 0);
+        pc.record_tokens(2, 0, slot2_toks.data(), (int)slot2_toks.size(), 27130);
+        pc.set_min_valid_swa(2, 24000);
+
+        std::vector<int32_t> slot2_t2 = slot2_toks;
+        for (int i = 0; i < 400; ++i) slot2_t2.push_back(70000 + i);
+        std::vector<bool> used(4, false);
+        auto sel1 = pc.select_slot(long_t2, used, 4, true);
+        EXPECT_EQ(sel1.slot_id, 1);
+        EXPECT_EQ(sel1.hit_tokens, 27120);
+
+        auto sel2 = pc.select_slot(slot2_t2, used, 4, true);
+        EXPECT_EQ(sel2.slot_id, 2);
+        EXPECT_EQ(sel2.hit_tokens, 27120);
+
+        std::vector<int32_t> slot2_short(slot2_toks.begin(), slot2_toks.begin() + 23500);
+        for (int i = 0; i < 400; ++i) slot2_short.push_back(71000 + i);
+        EXPECT_EQ(pc.compute_hit(2, slot2_short, true, false, 0), 0);
+    });
     run_test("muse_glimmer_model_family_and_config", []() {
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer"), (int)ink::ModelFamily::MuseGlimmer);
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer_text"), (int)ink::ModelFamily::MuseGlimmer);
