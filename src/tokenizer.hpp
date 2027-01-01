@@ -3194,12 +3194,58 @@ public:
         return chat_extract_text(part.contains("output") ? part["output"] : part["text"]);
     }
 
-    // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
-    // 2 Qwen3.5 (prompt opens "<think>\n" when enabled).
-    static std::vector<ChatSegment> render_chatml_segments(const json::Value& req, int think_mode) {
+    std::string image_token_text() const {
+        if (image_token_id < 0) return {};
+        auto sit = special_id_to_str_.find(image_token_id);
+        if (sit != special_id_to_str_.end() && !sit->second.empty()) return sit->second;
+        if ((size_t)image_token_id < id_to_token_.size()) {
+            return id_to_token_[(size_t)image_token_id];
+        }
+        return {};
+    }
+
+    static void append_content_segments_with_images(
+        const json::Value& content,
+        const std::vector<int>* image_token_counts,
+        size_t& img_idx,
+        const std::string& img_tok,
+        std::vector<ChatSegment>& segs) {
+        if (content.is_array() && image_token_counts && !img_tok.empty()) {
+            for (const auto& part : content.arr) {
+                if (part.is_string()) {
+                    const std::string& s = part.as_str();
+                    if (!s.empty()) segs.push_back({s, false});
+                    continue;
+                }
+                if (!part.is_object()) continue;
+                const std::string ptype = (part.contains("type") && part["type"].is_string()) ? part["type"].as_str() : "";
+                if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+                    const int cnt = (img_idx < image_token_counts->size()) ? std::max(0, (*image_token_counts)[img_idx++]) : 1;
+                    if (cnt > 0) {
+                        std::string rep;
+                        rep.reserve(img_tok.size() * (size_t)cnt);
+                        for (int i = 0; i < cnt; ++i) rep += img_tok;
+                        segs.push_back({std::move(rep), true});
+                    }
+                } else if (part.contains("text") && part["text"].is_string()) {
+                    const std::string& s = part["text"].as_str();
+                    if (!s.empty()) segs.push_back({s, false});
+                }
+            }
+            return;
+        }
+        const std::string txt = chat_extract_text(content);
+        if (!txt.empty()) segs.push_back({txt, false});
+    }
+
+    static std::vector<ChatSegment> render_chatml_segments(
+        const json::Value& req, int think_mode,
+        const std::vector<int>* image_token_counts = nullptr,
+        const std::string& img_tok = "") {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        size_t img_idx = 0;
         const auto& msgs = req["messages"];
         const auto tc_dir = parse_tool_choice_directive(req);
         bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
@@ -3232,7 +3278,9 @@ public:
             std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
             if (role == "system" || role == "user") {
                 sp("<|im_start|>" + role + "\n");
-                lit(content);
+                if (m.contains("content")) {
+                    append_content_segments_with_images(m["content"], image_token_counts, img_idx, img_tok, segs);
+                }
                 sp("<|im_end|>\n");
             } else if (role == "assistant") {
                 sp("<|im_start|>assistant\n");
@@ -3310,11 +3358,13 @@ public:
         return segs;
     }
 
-    // Llama 3.x: <|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>...
-    std::vector<ChatSegment> render_llama3_segments(const json::Value& req) const {
+    std::vector<ChatSegment> render_llama3_segments(
+        const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const std::string img_tok = image_token_text();
+        size_t img_idx = 0;
         sp(bos_text);
         for (const auto& m : req["messages"].arr) {
             std::string role = m["role"].as_str();
@@ -3323,7 +3373,10 @@ public:
             sp("<|start_header_id|>");
             lit(role);
             sp("<|end_header_id|>");
-            lit("\n\n" + (m.contains("content") ? chat_extract_text(m["content"]) : std::string()));
+            lit("\n\n");
+            if (m.contains("content")) {
+                append_content_segments_with_images(m["content"], image_token_counts, img_idx, img_tok, segs);
+            }
             sp("<|eot_id|>");
         }
         sp("<|start_header_id|>");
@@ -3333,10 +3386,13 @@ public:
         return segs;
     }
 
-    std::vector<ChatSegment> render_gemma_segments(const json::Value& req) const {
+    std::vector<ChatSegment> render_gemma_segments(
+        const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<ChatSegment> segs;
         auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
         auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const std::string img_tok = image_token_text();
+        size_t img_idx = 0;
         sp(bos_text);
         const auto tc_dir = parse_tool_choice_directive(req);
         const bool has_tools = !tc_dir.is_none && req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
@@ -3437,10 +3493,12 @@ public:
                     }
                     if (!pending_sys.empty()) {
                         lit(pending_sys);
-                        if (!content.empty()) lit("\n\n");
+                        if (!content.empty() || (m.contains("content") && m["content"].is_array())) lit("\n\n");
                         pending_sys.clear();
                     }
-                    lit(content);
+                    if (m.contains("content")) {
+                        append_content_segments_with_images(m["content"], image_token_counts, img_idx, img_tok, segs);
+                    }
                     sp(gemma_turn_end);
                     lit("\n");
                 }
@@ -4826,10 +4884,10 @@ public:
             case ChatTemplate::Inkling: return render_chat_segments(req, image_token_counts);
             case ChatTemplate::Qwen4: return render_qwen4_chat_segments(req, image_token_counts);
             case ChatTemplate::Ergo: return render_ergo_chat_segments(req);
-            case ChatTemplate::ChatML: return render_chatml_segments(req, chatml_think_mode);
+            case ChatTemplate::ChatML: return render_chatml_segments(req, chatml_think_mode, image_token_counts, image_token_text());
             case ChatTemplate::DeepSeekR1: return render_deepseek_r1_segments(req);
-            case ChatTemplate::Llama3: return render_llama3_segments(req);
-            case ChatTemplate::Gemma: return render_gemma_segments(req);
+            case ChatTemplate::Llama3: return render_llama3_segments(req, image_token_counts);
+            case ChatTemplate::Gemma: return render_gemma_segments(req, image_token_counts);
             case ChatTemplate::Gemma4: return render_gemma4_segments(req);
             case ChatTemplate::MuseGlimmer: return render_muse_glimmer_segments(req, image_token_counts);
             case ChatTemplate::Mistral5: return render_mistral5_chat_segments(req, image_grids);

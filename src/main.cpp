@@ -159,6 +159,8 @@ struct GenericRunOptions {
     std::string ssd_cache_dir;        // --ssd-cache <dir>
     double ssd_cache_gb = 8.0;        // --ssd-cache-gb <GB>
     std::string draft_model_path;     // --draft-model <small.gguf>
+    std::string mmproj_path;
+    bool disable_vision = false;
     bool spec_ngram = false;          // --spec-ngram
     int draft_k = 0;                  // --draft-k <N>
     std::string plugin_path;
@@ -195,6 +197,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.ssd_cache_dir = o.ssd_cache_dir;
     model.ssd_cache_gb = o.ssd_cache_gb;
     model.draft_model_path = o.draft_model_path;
+    model.mmproj_path = o.mmproj_path;
+    model.disable_vision = o.disable_vision;
     model.spec_ngram = o.spec_ngram;
     model.draft_k = o.draft_k;
     model.plugin_path = o.plugin_path;
@@ -500,7 +504,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
         return a.lexically_normal().string();
     };
     auto is_path_flag = [](const std::string& f) {
-        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--draft-pca-head" || f == "--dflash2" || f == "--dspine2" || f == "--eagle3" ||
+        return f == "--draft-model" || f == "--mmproj" || f == "--draft-vocab-file" || f == "--draft-pca-head" || f == "--dflash2" || f == "--dspine2" || f == "--eagle3" ||
                f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
@@ -1807,6 +1811,7 @@ int main(int argc, char** argv) {
     int bench_prefill = 0;
     int draft_k = 0;
     std::string draft_model_path;
+    std::string mmproj_path;
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string draft_pca_head_path;
@@ -2040,6 +2045,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
+        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--draft-pca-head" && i + 1 < argc) draft_pca_head_path = argv[++i];
@@ -2762,6 +2768,7 @@ int main(int argc, char** argv) {
                     "                         Qwen4 Apple Metal, where --dflash2 wins if it loads). --draft-k sets the width\n"
                     "                         (default 5, max 7; 3 with concurrent requests). Not token-identical to a run without it\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
+                    "  --mmproj <gguf>        GGUF engine: multimodal projector sidecar GGUF for vision inputs\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
                     "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
                     "  --decode-threads <N>   Dedicated CPU worker threads for T=1 decode (0 = auto; capped for <=2.5 GiB models)\n"
@@ -3163,6 +3170,8 @@ int main(int argc, char** argv) {
             o.ssd_cache_dir = ssd_cache_dir;
             o.ssd_cache_gb = ssd_cache_gb;
             o.draft_model_path = draft_model_path;
+            o.mmproj_path = mmproj_path;
+            o.disable_vision = disable_vision;
             o.spec_ngram = spec_ngram;
             o.draft_k = draft_k;
             o.plugin_path = plugin_path;

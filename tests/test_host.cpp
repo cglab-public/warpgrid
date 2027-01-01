@@ -8768,6 +8768,10 @@ struct GgufBuilder {
         key(k, GGUF_ARRAY); pod<uint32_t>(kv, GGUF_INT32); pod<uint64_t>(kv, v.size());
         for (int32_t x : v) pod(kv, x);
     }
+    void arr_f32(const std::string& k, const std::vector<float>& v) {
+        key(k, GGUF_ARRAY); pod<uint32_t>(kv, GGUF_FLOAT32); pod<uint64_t>(kv, v.size());
+        for (float x : v) pod(kv, x);
+    }
     void tensor_raw(const std::string& name, std::vector<int64_t> ne, uint32_t type, std::vector<uint8_t> data) {
         tensors.push_back({name, std::move(ne), type, std::move(data)});
     }
@@ -52572,6 +52576,667 @@ int main(int argc, char** argv) {
         ink::CacheStorageRankEntry after_drain;
         EXPECT_TRUE(ink::deserialize_tp_cache_storage_telemetry(next_frame.data(), next_frame.size(), after_drain));
         EXPECT_EQ(after_drain.hostname, std::string("worker-ds-1"));
+    });
+    run_test("gguf_mmproj_cli_and_toml_option_parsing", [] {
+        const auto* d1 = ink::find_cli_option("mmproj");
+        const auto* d2 = ink::find_cli_option("--mmproj");
+        EXPECT_TRUE(d1 != nullptr);
+        EXPECT_EQ(d1, d2);
+        EXPECT_EQ(d1->kind, ink::CliOptionKind::Value);
+        EXPECT_TRUE(d1->allow_in_toml);
+        EXPECT_EQ(ink::find_toml_option("mmproj"), d1);
+
+        std::vector<std::string> argv_out;
+        std::string err;
+        EXPECT_TRUE(ink::parse_toml_config_to_argv("mmproj = \"/models/siglip-mmproj.gguf\"\n", argv_out, err));
+        EXPECT_TRUE(err.empty());
+        EXPECT_EQ(argv_out.size(), 2u);
+        EXPECT_EQ(argv_out[0], std::string("--mmproj"));
+        EXPECT_EQ(argv_out[1], std::string("/models/siglip-mmproj.gguf"));
+
+        const char* bad_argv[] = {"warpgrid", "--mmproj"};
+        EXPECT_TRUE(!ink::validate_cli_option_arity(2, bad_argv, 1, err));
+        EXPECT_TRUE(!err.empty());
+    });
+    run_test("gguf_mmproj_error_handling_missing_corrupt_incompatible", [] {
+        using namespace e7;
+        const std::string llm_path = tmp_path("mmproj_err_llm.gguf");
+        TinySpec sp;
+        sp.seed = 4101;
+        build_tiny_gguf(sp, llm_path);
+
+        {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = tmp_path("does_not_exist_mmproj.gguf");
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception& e) {
+                threw = std::string(e.what()).size() > 0;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        const std::string corrupt_path = tmp_path("mmproj_corrupt.gguf");
+        write_bytes(corrupt_path, {'G', 'G', 'U', 'F', 3, 0, 0, 0, 1});
+        {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = corrupt_path;
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        const std::string bad_arch_path = tmp_path("mmproj_bad_arch.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "llama");
+            gb.u32("clip.vision.patch_size", 4);
+            gb.u32("clip.vision.embedding_length", 16);
+            write_bytes(bad_arch_path, gb.build());
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = bad_arch_path;
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        const std::string no_vis_flag_path = tmp_path("mmproj_no_vis_flag.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", false);
+            write_bytes(no_vis_flag_path, gb.build());
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = no_vis_flag_path;
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        const std::string bad_dim_path = tmp_path("mmproj_bad_dim.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.u32("clip.vision.image_size", 8);
+            gb.u32("clip.vision.patch_size", 4);
+            gb.u32("clip.vision.embedding_length", 16);
+            gb.u32("clip.vision.feed_forward_length", 32);
+            gb.u32("clip.vision.block_count", 0);
+            gb.u32("clip.vision.attention.head_count", 4);
+            gb.u32("clip.vision.projection_dim", 128);
+            gb.tensor("v.patch_embd.weight", {4, 4, 3, 16}, GGML_F32, std::vector<float>(4 * 4 * 3 * 16, 0.01f));
+            gb.tensor("mm.0.weight", {16, 128}, GGML_F32, std::vector<float>(16 * 128, 0.01f));
+            write_bytes(bad_dim_path, gb.build());
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = bad_dim_path;
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        const std::string missing_proj_path = tmp_path("mmproj_missing_proj.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.u32("clip.vision.image_size", 8);
+            gb.u32("clip.vision.patch_size", 4);
+            gb.u32("clip.vision.embedding_length", 16);
+            gb.u32("clip.vision.block_count", 0);
+            gb.tensor("v.patch_embd.weight", {4, 4, 3, 16}, GGML_F32, std::vector<float>(4 * 4 * 3 * 16, 0.01f));
+            write_bytes(missing_proj_path, gb.build());
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = missing_proj_path;
+            bool threw = false;
+            try {
+                m.load(llm_path, 128, 32, 2);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.mmproj_path = bad_dim_path;
+            m.disable_vision = true;
+            m.load(llm_path, 128, 32, 2);
+            EXPECT_TRUE(!m.has_vision());
+            bool threw = false;
+            try {
+                m.prepare_slot_vision(0, {}, {1, 2, 3}, 10);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
+
+        std::filesystem::remove(llm_path);
+        std::filesystem::remove(corrupt_path);
+        std::filesystem::remove(bad_arch_path);
+        std::filesystem::remove(no_vis_flag_path);
+        std::filesystem::remove(bad_dim_path);
+        std::filesystem::remove(missing_proj_path);
+    });
+    run_test("gguf_mmproj_siglip_vit_and_mlp_projector_math", [] {
+        using namespace e7;
+        const int P = 4;
+        const int H = 16;
+        const int F = 32;
+        const int NH = 4;
+        const int HD = H / NH;
+        const int LLM_D = 256;
+        const int MID = 24;
+        const float eps = 1e-6f;
+        std::mt19937 rng(4201);
+
+        auto patch_w = randn(rng, (size_t)H * 3 * P * P, 0.05f);
+        auto patch_b = randn(rng, (size_t)H, 0.02f);
+        auto pos_w = randn(rng, (size_t)4 * H, 0.05f);
+        auto ln1_w = randn(rng, (size_t)H, 0.05f);
+        for (float& v : ln1_w) v += 1.0f;
+        auto ln1_b = randn(rng, (size_t)H, 0.02f);
+        auto qkv_w = randn(rng, (size_t)(3 * H) * H, 0.05f);
+        auto qkv_b = randn(rng, (size_t)(3 * H), 0.01f);
+        auto out_w = randn(rng, (size_t)H * H, 0.05f);
+        auto out_b = randn(rng, (size_t)H, 0.01f);
+        auto ln2_w = randn(rng, (size_t)H, 0.05f);
+        for (float& v : ln2_w) v += 1.0f;
+        auto ln2_b = randn(rng, (size_t)H, 0.02f);
+        auto up_w = randn(rng, (size_t)F * H, 0.05f);
+        auto up_b = randn(rng, (size_t)F, 0.01f);
+        auto down_w = randn(rng, (size_t)H * F, 0.05f);
+        auto down_b = randn(rng, (size_t)H, 0.01f);
+        auto post_w = randn(rng, (size_t)H, 0.05f);
+        for (float& v : post_w) v += 1.0f;
+        auto post_b = randn(rng, (size_t)H, 0.01f);
+        auto mm0_w = randn(rng, (size_t)MID * H, 0.05f);
+        auto mm0_b = randn(rng, (size_t)MID, 0.01f);
+        auto mm2_w = randn(rng, (size_t)LLM_D * MID, 0.05f);
+        auto mm2_b = randn(rng, (size_t)LLM_D, 0.01f);
+
+        const std::string mm_path = tmp_path("siglip_mmproj.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.string("clip.projector_type", "mlp");
+            gb.boolean("clip.use_gelu", true);
+            gb.u32("clip.vision.image_size", 8);
+            gb.u32("clip.vision.patch_size", (uint32_t)P);
+            gb.u32("clip.vision.embedding_length", (uint32_t)H);
+            gb.u32("clip.vision.feed_forward_length", (uint32_t)F);
+            gb.u32("clip.vision.block_count", 1);
+            gb.u32("clip.vision.attention.head_count", (uint32_t)NH);
+            gb.f32("clip.vision.attention.layer_norm_epsilon", eps);
+            gb.u32("clip.vision.projection_dim", (uint32_t)LLM_D);
+            gb.arr_f32("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+            gb.arr_f32("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+            gb.tensor("v.patch_embd.weight", {P, P, 3, H}, GGML_F32, patch_w);
+            gb.tensor("v.patch_embd.bias", {H}, GGML_F32, patch_b);
+            gb.tensor("v.position_embd.weight", {H, 4}, GGML_F32, pos_w);
+            gb.tensor("v.blk.0.ln1.weight", {H}, GGML_F32, ln1_w);
+            gb.tensor("v.blk.0.ln1.bias", {H}, GGML_F32, ln1_b);
+            gb.tensor("v.blk.0.attn_qkv.weight", {H, 3 * H}, GGML_F32, qkv_w);
+            gb.tensor("v.blk.0.attn_qkv.bias", {3 * H}, GGML_F32, qkv_b);
+            gb.tensor("v.blk.0.attn_out.weight", {H, H}, GGML_F32, out_w);
+            gb.tensor("v.blk.0.attn_out.bias", {H}, GGML_F32, out_b);
+            gb.tensor("v.blk.0.ln2.weight", {H}, GGML_F32, ln2_w);
+            gb.tensor("v.blk.0.ln2.bias", {H}, GGML_F32, ln2_b);
+            gb.tensor("v.blk.0.ffn_up.weight", {H, F}, GGML_F32, up_w);
+            gb.tensor("v.blk.0.ffn_up.bias", {F}, GGML_F32, up_b);
+            gb.tensor("v.blk.0.ffn_down.weight", {F, H}, GGML_F32, down_w);
+            gb.tensor("v.blk.0.ffn_down.bias", {H}, GGML_F32, down_b);
+            gb.tensor("v.post_ln.weight", {H}, GGML_F32, post_w);
+            gb.tensor("v.post_ln.bias", {H}, GGML_F32, post_b);
+            gb.tensor("mm.0.weight", {H, MID}, GGML_F32, mm0_w);
+            gb.tensor("mm.0.bias", {MID}, GGML_F32, mm0_b);
+            gb.tensor("mm.2.weight", {MID, LLM_D}, GGML_F32, mm2_w);
+            gb.tensor("mm.2.bias", {LLM_D}, GGML_F32, mm2_b);
+            write_bytes(mm_path, gb.build());
+        }
+
+        ink::GgufMmprojVision vis;
+        vis.load(mm_path, LLM_D);
+        EXPECT_TRUE(vis.loaded());
+        EXPECT_EQ(vis.cfg.patch_size, P);
+        EXPECT_EQ(vis.cfg.spatial_merge_size, 1);
+        EXPECT_EQ(vis.cfg.hidden_size, H);
+        EXPECT_EQ(vis.cfg.projection_dim, LLM_D);
+
+        ink::PreprocessedImage img;
+        img.grid_h = 2;
+        img.grid_w = 2;
+        img.vit_grid_h = 2;
+        img.vit_grid_w = 2;
+        img.total_tokens = 4;
+        img.patches_f32 = randn(rng, (size_t)4 * P * P * 3, 0.5f);
+
+        std::vector<float> got;
+        vis.encode_image(img, got);
+        EXPECT_EQ(got.size(), (size_t)(4 * LLM_D));
+
+        auto ln = [&](const std::vector<double>& x, const std::vector<float>& w, const std::vector<float>& b) {
+            std::vector<double> y(x.size());
+            double mean = 0.0;
+            for (double v : x) mean += v;
+            mean /= (double)x.size();
+            double var = 0.0;
+            for (double v : x) { double d = v - mean; var += d * d; }
+            var /= (double)x.size();
+            double inv = 1.0 / std::sqrt(var + (double)eps);
+            for (size_t i = 0; i < x.size(); ++i) y[i] = (x[i] - mean) * inv * (double)w[i] + (double)b[i];
+            return y;
+        };
+        auto lin = [&](const std::vector<double>& x, const std::vector<float>& w, const std::vector<float>& b, int K, int N) {
+            std::vector<double> y((size_t)N, 0.0);
+            for (int n = 0; n < N; ++n) {
+                double s = b.empty() ? 0.0 : (double)b[(size_t)n];
+                for (int k = 0; k < K; ++k) s += x[(size_t)k] * (double)w[(size_t)n * K + k];
+                y[(size_t)n] = s;
+            }
+            return y;
+        };
+        auto gelu = [](double x) {
+            return 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+        };
+
+        std::vector<std::vector<double>> seq(4, std::vector<double>(H, 0.0));
+        for (int n = 0; n < 4; ++n) {
+            std::vector<double> chw((size_t)(3 * P * P), 0.0);
+            const float* src = img.patches_f32.data() + (size_t)n * (3 * P * P);
+            for (int dy = 0; dy < P; ++dy) {
+                for (int dx = 0; dx < P; ++dx) {
+                    for (int c = 0; c < 3; ++c) {
+                        chw[(size_t)((c * P + dy) * P + dx)] = (double)src[(dy * P + dx) * 3 + c];
+                    }
+                }
+            }
+            auto emb = lin(chw, patch_w, patch_b, 3 * P * P, H);
+            for (int d = 0; d < H; ++d) seq[(size_t)n][(size_t)d] = emb[(size_t)d] + (double)pos_w[(size_t)n * H + d];
+        }
+
+        std::vector<std::vector<double>> q(4), k(4), v(4);
+        for (int n = 0; n < 4; ++n) {
+            auto n1 = ln(seq[(size_t)n], ln1_w, ln1_b);
+            auto qkv = lin(n1, qkv_w, qkv_b, H, 3 * H);
+            q[(size_t)n].assign(qkv.begin(), qkv.begin() + H);
+            k[(size_t)n].assign(qkv.begin() + H, qkv.begin() + 2 * H);
+            v[(size_t)n].assign(qkv.begin() + 2 * H, qkv.end());
+        }
+        const double sc = 1.0 / std::sqrt((double)HD);
+        for (int n = 0; n < 4; ++n) {
+            std::vector<double> att(H, 0.0);
+            for (int h = 0; h < NH; ++h) {
+                double scores[4];
+                double mx = -1e30;
+                for (int m = 0; m < 4; ++m) {
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; ++d) dot += q[(size_t)n][(size_t)(h * HD + d)] * k[(size_t)m][(size_t)(h * HD + d)];
+                    scores[m] = dot * sc;
+                    if (scores[m] > mx) mx = scores[m];
+                }
+                double sum = 0.0;
+                for (int m = 0; m < 4; ++m) { scores[m] = std::exp(scores[m] - mx); sum += scores[m]; }
+                for (int m = 0; m < 4; ++m) {
+                    double w = scores[m] / sum;
+                    for (int d = 0; d < HD; ++d) att[(size_t)(h * HD + d)] += w * v[(size_t)m][(size_t)(h * HD + d)];
+                }
+            }
+            auto proj = lin(att, out_w, out_b, H, H);
+            for (int d = 0; d < H; ++d) seq[(size_t)n][(size_t)d] += proj[(size_t)d];
+            auto n2 = ln(seq[(size_t)n], ln2_w, ln2_b);
+            auto up = lin(n2, up_w, up_b, H, F);
+            for (double& u : up) u = gelu(u);
+            auto dn = lin(up, down_w, down_b, F, H);
+            for (int d = 0; d < H; ++d) seq[(size_t)n][(size_t)d] += dn[(size_t)d];
+        }
+
+        double max_diff = 0.0;
+        for (int n = 0; n < 4; ++n) {
+            auto pn = ln(seq[(size_t)n], post_w, post_b);
+            auto h1 = lin(pn, mm0_w, mm0_b, H, MID);
+            for (double& u : h1) u = gelu(u);
+            auto h2 = lin(h1, mm2_w, mm2_b, MID, LLM_D);
+            for (int d = 0; d < LLM_D; ++d) {
+                max_diff = std::max(max_diff, std::abs((double)got[(size_t)n * LLM_D + d] - h2[(size_t)d]));
+            }
+        }
+        EXPECT_TRUE(max_diff < 1e-4);
+        vis.reset();
+        std::filesystem::remove(mm_path);
+    });
+    run_test("gguf_mmproj_qwen_spatial_merger_and_separate_qkv", [] {
+        using namespace e7;
+        const int P = 4;
+        const int M = 2;
+        const int H = 8;
+        const int F = 16;
+        const int NH = 2;
+        const int LLM_D = 256;
+        std::mt19937 rng(4301);
+
+        auto pw0 = randn(rng, (size_t)H * 3 * P * P, 0.04f);
+        auto pw1 = randn(rng, (size_t)H * 3 * P * P, 0.04f);
+        auto ln1 = randn(rng, (size_t)H, 0.05f); for (float& v : ln1) v += 1.0f;
+        auto ln2 = randn(rng, (size_t)H, 0.05f); for (float& v : ln2) v += 1.0f;
+        auto wq = randn(rng, (size_t)H * H, 0.05f);
+        auto wk = randn(rng, (size_t)H * H, 0.05f);
+        auto wv = randn(rng, (size_t)H * H, 0.05f);
+        auto wo = randn(rng, (size_t)H * H, 0.05f);
+        auto wg = randn(rng, (size_t)F * H, 0.05f);
+        auto wu = randn(rng, (size_t)F * H, 0.05f);
+        auto wd = randn(rng, (size_t)H * F, 0.05f);
+        auto mm0 = randn(rng, (size_t)32 * (M * M * H), 0.05f);
+        auto mm2 = randn(rng, (size_t)LLM_D * 32, 0.05f);
+
+        const std::string llm_path = tmp_path("qwen_mm_llm.gguf");
+        TinySpec sp;
+        sp.seed = 4302;
+        build_tiny_gguf(sp, llm_path);
+
+        const std::string mm_path = tmp_path("qwen_mmproj.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.string("clip.projector_type", "qwen2.5vl_merger");
+            gb.boolean("clip.use_silu", true);
+            gb.u32("clip.vision.image_size", 16);
+            gb.u32("clip.vision.patch_size", (uint32_t)P);
+            gb.u32("clip.vision.spatial_merge_size", (uint32_t)M);
+            gb.u32("clip.vision.embedding_length", (uint32_t)H);
+            gb.u32("clip.vision.feed_forward_length", (uint32_t)F);
+            gb.u32("clip.vision.block_count", 1);
+            gb.u32("clip.vision.attention.head_count", (uint32_t)NH);
+            gb.u32("clip.vision.projection_dim", (uint32_t)LLM_D);
+            gb.tensor("v.patch_embd.weight", {P, P, 3, H}, GGML_F32, pw0);
+            gb.tensor("v.patch_embd.weight.1", {P, P, 3, H}, GGML_F32, pw1);
+            gb.tensor("v.blk.0.ln1.weight", {H}, GGML_F32, ln1);
+            gb.tensor("v.blk.0.attn_q.weight", {H, H}, GGML_F32, wq);
+            gb.tensor("v.blk.0.attn_k.weight", {H, H}, GGML_F32, wk);
+            gb.tensor("v.blk.0.attn_v.weight", {H, H}, GGML_F32, wv);
+            gb.tensor("v.blk.0.attn_out.weight", {H, H}, GGML_F32, wo);
+            gb.tensor("v.blk.0.ln2.weight", {H}, GGML_F32, ln2);
+            gb.tensor("v.blk.0.ffn_gate.weight", {H, F}, GGML_F32, wg);
+            gb.tensor("v.blk.0.ffn_up.weight", {H, F}, GGML_F32, wu);
+            gb.tensor("v.blk.0.ffn_down.weight", {F, H}, GGML_F32, wd);
+            gb.tensor("mm.0.weight", {M * M * H, 32}, GGML_F32, mm0);
+            gb.tensor("mm.2.weight", {32, LLM_D}, GGML_F32, mm2);
+            write_bytes(mm_path, gb.build());
+        }
+
+        {
+            ink::GenericTransformerModel model;
+            model.quiet = true;
+            model.mmproj_path = mm_path;
+            model.load(llm_path, 128, 32, 2);
+            EXPECT_TRUE(model.has_vision());
+            EXPECT_EQ(model.vision_patch_size(), P);
+            EXPECT_EQ(model.vision_merge_size(), M);
+
+            const std::string png_1x1_b64 =
+                "data:image/png;base64,"
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+            auto req = json::parse(
+                std::string("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"") +
+                png_1x1_b64 + "\"}}]}]}");
+            std::vector<ink::PreprocessedImage> imgs;
+            EXPECT_TRUE(model.preprocess_images(req, imgs));
+            EXPECT_EQ(imgs.size(), 1u);
+            EXPECT_EQ(imgs[0].grid_h, 1);
+            EXPECT_EQ(imgs[0].grid_w, 1);
+            EXPECT_EQ(imgs[0].vit_grid_h, M);
+            EXPECT_EQ(imgs[0].vit_grid_w, M);
+            EXPECT_EQ(imgs[0].num_tokens(), 1);
+
+            std::vector<int32_t> prompt_ids = {10, 20, 30};
+            model.prepare_slot_vision(0, imgs, prompt_ids, 20);
+            model.clear_slot_vision(0);
+        }
+
+        std::filesystem::remove(llm_path);
+        std::filesystem::remove(mm_path);
+    });
+    run_test("gguf_mmproj_generic_model_end_to_end_slot_vision_prefill", [] {
+        using namespace e7;
+        const int P = 4;
+        const int H = 16;
+        const int LLM_D = 256;
+        std::mt19937 rng(4401);
+
+        const std::string llm_path = tmp_path("e2e_vis_llm.gguf");
+        TinySpec sp;
+        sp.seed = 4402;
+        build_tiny_gguf(sp, llm_path);
+
+        const std::string mm_path = tmp_path("e2e_vis_mmproj.gguf");
+        {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.string("clip.projector_type", "linear");
+            gb.u32("clip.vision.image_size", 8);
+            gb.u32("clip.vision.patch_size", (uint32_t)P);
+            gb.u32("clip.vision.embedding_length", (uint32_t)H);
+            gb.u32("clip.vision.block_count", 0);
+            gb.u32("clip.vision.projection_dim", (uint32_t)LLM_D);
+            gb.tensor("v.patch_embd.weight", {3 * P * P, H}, GGML_F32, randn(rng, (size_t)H * 3 * P * P, 0.2f));
+            gb.tensor("mm.0.weight", {H, LLM_D}, GGML_F32, randn(rng, (size_t)LLM_D * H, 0.2f));
+            write_bytes(mm_path, gb.build());
+        }
+
+        {
+            ink::GenericTransformerModel model;
+            model.quiet = true;
+            model.mmproj_path = mm_path;
+            model.load(llm_path, 128, 32, 2);
+            EXPECT_TRUE(model.has_vision());
+
+            const std::string png_1x1_b64 =
+                "data:image/png;base64,"
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+            ink::PreprocessedImage img1;
+            EXPECT_TRUE(ink::decode_and_preprocess_image(png_1x1_b64, img1, 64, P, 1));
+            EXPECT_EQ(img1.num_tokens(), 1);
+            ink::PreprocessedImage img2 = img1;
+            for (float& v : img2.patches_f32) v = -v;
+
+            const int32_t img_tok = 42;
+            const std::vector<int32_t> prompt = {12, img_tok, 15};
+
+            bool mismatch_threw = false;
+            try {
+                model.prepare_slot_vision(0, {img1}, {12, 13, 15}, img_tok);
+            } catch (const std::exception&) {
+                mismatch_threw = true;
+            }
+            EXPECT_TRUE(mismatch_threw);
+
+            bool bad_slot_threw = false;
+            try {
+                model.prepare_slot_vision(99, {img1}, prompt, img_tok);
+            } catch (const std::exception&) {
+                bad_slot_threw = true;
+            }
+            EXPECT_TRUE(bad_slot_threw);
+
+            std::vector<float> logits_text_only, logits_img1, logits_img2, logits_after_reset;
+
+            model.reset_cache(0);
+            model.forward_all_logits(prompt.data(), (int)prompt.size(), 0, logits_text_only, 0);
+
+            model.reset_cache(0);
+            model.prepare_slot_vision(0, {img1}, prompt, img_tok);
+            model.forward_all_logits(prompt.data(), (int)prompt.size(), 0, logits_img1, 0);
+
+            model.reset_cache(0);
+            model.prepare_slot_vision(0, {img2}, prompt, img_tok);
+            model.forward_all_logits(prompt.data(), (int)prompt.size(), 0, logits_img2, 0);
+
+            model.reset_cache(0);
+            model.forward_all_logits(prompt.data(), (int)prompt.size(), 0, logits_after_reset, 0);
+
+            auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+                if (a.size() != b.size()) return -1.0f;
+                float mx = 0.0f;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (!std::isfinite(a[i]) && !std::isfinite(b[i])) continue;
+                    mx = std::max(mx, std::fabs(a[i] - b[i]));
+                }
+                return mx;
+            };
+
+            EXPECT_TRUE(max_abs_diff(logits_text_only, logits_img1) > 1e-3f);
+            EXPECT_TRUE(max_abs_diff(logits_img1, logits_img2) > 1e-3f);
+            EXPECT_TRUE(max_abs_diff(logits_text_only, logits_after_reset) < 1e-5f);
+        }
+
+        std::filesystem::remove(llm_path);
+        std::filesystem::remove(mm_path);
+    });
+    run_test("gguf_mmproj_review_regressions", [] {
+        using namespace e7;
+        const int P = 4;
+        const int H = 16;
+        const int LLM_D = 256;
+        std::mt19937 rng(4501);
+
+        const std::string llm_path = tmp_path("reg_vis_llm.gguf");
+        TinySpec sp;
+        sp.seed = 4502;
+        build_tiny_gguf(sp, llm_path);
+
+        const std::string mm_clip_a = tmp_path("reg_clip_a.gguf");
+        const std::string mm_clip_b = tmp_path("reg_clip_b.gguf");
+        auto write_clip = [&](const std::string& path, float scale) {
+            GgufBuilder gb;
+            gb.string("general.architecture", "clip");
+            gb.boolean("clip.has_vision_encoder", true);
+            gb.string("clip.projector_type", "mlp");
+            gb.u32("clip.vision.image_size", 8);
+            gb.u32("clip.vision.patch_size", (uint32_t)P);
+            gb.u32("clip.vision.embedding_length", (uint32_t)H);
+            gb.u32("clip.vision.block_count", 0);
+            gb.u32("clip.vision.projection_dim", 64);
+            std::vector<float> pos(4 * H, 0.0f);
+            for (int d = 0; d < H; ++d) {
+                pos[0 * H + d] = 1.0f;
+                pos[1 * H + d] = 2.0f;
+                pos[2 * H + d] = 3.0f;
+                pos[3 * H + d] = 4.0f;
+            }
+            gb.tensor("v.patch_embd.weight", {3 * P * P, H}, GGML_F32, std::vector<float>(H * 3 * P * P, 0.0f));
+            gb.tensor("v.position_embd.weight", {H, 4}, GGML_F32, pos);
+            gb.tensor("mm.0.weight", {H, 32}, GGML_F32, std::vector<float>(32 * H, scale));
+            gb.tensor("mm.2.weight", {32, LLM_D}, GGML_F32, std::vector<float>(LLM_D * 32, scale));
+            write_bytes(path, gb.build());
+        };
+        write_clip(mm_clip_a, 0.05f);
+        write_clip(mm_clip_b, 0.09f);
+
+        const std::string ssd_dir = tmp_path("reg_vis_ssd_dir");
+        std::filesystem::create_directories(ssd_dir);
+        {
+            ink::GenericTransformerModel ma, mb;
+            ma.quiet = true;
+            ma.mmproj_path = mm_clip_a;
+            ma.ssd_cache_dir = ssd_dir;
+            ma.load(llm_path, 128, 32, 2);
+            EXPECT_TRUE(ma.has_vision());
+            EXPECT_EQ(ma.vision_config().projection_dim, LLM_D);
+
+            mb.quiet = true;
+            mb.mmproj_path = mm_clip_b;
+            mb.ssd_cache_dir = ssd_dir;
+            mb.load(llm_path, 128, 32, 2);
+            EXPECT_TRUE(mb.has_vision());
+            EXPECT_TRUE(ma.ssd_model_fingerprint() != 0u);
+            EXPECT_TRUE(mb.ssd_model_fingerprint() != 0u);
+            EXPECT_TRUE(ma.ssd_model_fingerprint() != mb.ssd_model_fingerprint());
+        }
+        std::filesystem::remove_all(ssd_dir);
+
+        {
+            ink::GgufMmprojVision vis;
+            vis.load(mm_clip_a, LLM_D);
+            ink::PreprocessedImage rect;
+            rect.grid_h = 1;
+            rect.grid_w = 4;
+            rect.vit_grid_h = 1;
+            rect.vit_grid_w = 4;
+            rect.total_tokens = 4;
+            rect.patches_f32.assign((size_t)(4 * 3 * P * P), 0.0f);
+            std::vector<float> emb;
+            vis.encode_image(rect, emb);
+            EXPECT_EQ(emb.size(), (size_t)(4 * LLM_D));
+            EXPECT_TRUE(emb[0 * LLM_D] < emb[1 * LLM_D]);
+            EXPECT_TRUE(emb[1 * LLM_D] < emb[2 * LLM_D]);
+            EXPECT_TRUE(emb[2 * LLM_D] < emb[3 * LLM_D]);
+            EXPECT_TRUE(emb[3 * LLM_D] < 3.0f);
+        }
+
+        std::vector<std::string> vocab = gpt2_byte_tokens();
+        vocab.push_back("<|im_start|>");
+        vocab.push_back("<|im_end|>");
+        vocab.push_back("<|image_pad|>");
+        vocab.push_back("<|start_header_id|>");
+        vocab.push_back("<|end_header_id|>");
+        vocab.push_back("<|eot_id|>");
+        vocab.push_back("<start_of_turn>");
+        vocab.push_back("<end_of_turn>");
+        std::vector<double> ttypes(vocab.size(), 1.0);
+        for (size_t i = 256; i < vocab.size(); ++i) ttypes[i] = 3.0;
+
+        ink::Tokenizer tok;
+        tok.load_from_vocab(vocab, &ttypes, {}, true);
+        tok.image_token_id = tok.find_special_or_vocab("<|image_pad|>", -1);
+        EXPECT_TRUE(tok.image_token_id >= 0);
+
+        auto req = json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"text\",\"text\":\"hi \"},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}"
+            "]}]}");
+        std::vector<int> counts = {4};
+        for (auto tpl : {ink::Tokenizer::ChatTemplate::ChatML, ink::Tokenizer::ChatTemplate::Llama3, ink::Tokenizer::ChatTemplate::Gemma}) {
+            tok.set_chat_template(tpl);
+            tok.image_token_id = tok.find_special_or_vocab("<|image_pad|>", -1);
+            EXPECT_TRUE(tok.image_token_id >= 0);
+            auto ids = tok.encode_chat(req, &counts);
+            int n_img = 0;
+            for (int32_t id : ids) n_img += (id == tok.image_token_id);
+            EXPECT_EQ(n_img, 4);
+        }
+
+        std::filesystem::remove(llm_path);
+        std::filesystem::remove(mm_clip_a);
+        std::filesystem::remove(mm_clip_b);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

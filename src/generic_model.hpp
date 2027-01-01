@@ -52,6 +52,7 @@
 #include "ssd_prefix_cache.hpp"
 #include "telemetry.hpp"
 #include "tokenizer.hpp"
+#include "vision_preprocess.hpp"
 #ifdef WARPGRID_VULKAN
 #include "vulkan/vk_device_pool.hpp"
 #include "vulkan/vk_gguf_backend.hpp"
@@ -957,7 +958,735 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     }
     int64_t eos = g.get_int("tokenizer.ggml.eos_token_id", -1);
     if (eos >= 0 && eos < (int64_t)tokens->size() && eos != tok.eos_id && tok.eos_alt_id < 0) tok.eos_alt_id = (int32_t)eos;
+    if (tok.image_token_id < 0) {
+        static const char* kVisionTokens[] = {
+            "<|image_pad|>", "<image_soft_token>", "<|image|>", "<image>", "[IMG]", "<｜deepseek_image｜>"
+        };
+        for (const char* vt : kVisionTokens) {
+            int32_t vid = tok.find_special_or_vocab(vt, -1);
+            if (vid >= 0) {
+                tok.image_token_id = vid;
+                break;
+            }
+        }
+    }
 }
+
+struct GgufMmprojConfig {
+    std::string projector_type = "mlp";
+    int image_size = 384;
+    int patch_size = 14;
+    int hidden_size = 0;
+    int intermediate_size = 0;
+    int num_layers = 0;
+    int num_heads = 0;
+    int head_dim = 0;
+    int projection_dim = 0;
+    int spatial_merge_size = 1;
+    int max_merged_tokens = 576;
+    float eps = 1e-6f;
+    bool use_gelu = true;
+    bool use_silu = false;
+    bool use_vision_2d_rope = false;
+    bool vision_rope_interleaved = false;
+    bool has_class_embd = false;
+    float image_mean[3] = {0.5f, 0.5f, 0.5f};
+    float image_std[3] = {0.5f, 0.5f, 0.5f};
+};
+
+class GgufMmprojVision {
+public:
+    GgufMmprojConfig cfg;
+
+    bool loaded() const { return loaded_; }
+    const gguf::GgufFile& gguf_file() const { return gguf_; }
+
+    void reset() {
+        loaded_ = false;
+        cfg = GgufMmprojConfig{};
+        gguf_.close();
+        patch_embd_w_.clear();
+        patch_embd_b_.clear();
+        class_embd_.clear();
+        pos_embd_.clear();
+        pos_embd_n_ = 0;
+        pre_ln_w_.clear();
+        pre_ln_b_.clear();
+        post_ln_w_.clear();
+        post_ln_b_.clear();
+        mm_norm_w_.clear();
+        mm_norm_b_.clear();
+        layers_.clear();
+        proj_fc1_ = {};
+        proj_fc1_b_.clear();
+        proj_fc2_ = {};
+        proj_fc2_b_.clear();
+        proj_concat_merge_ = false;
+    }
+
+    void load(const std::string& path, int expected_llm_hidden) {
+        reset();
+        if (path.empty()) throw std::runtime_error("mmproj: empty path");
+        if (expected_llm_hidden <= 0) throw std::runtime_error("mmproj: invalid LLM hidden_size");
+        gguf_.open(path);
+
+        const std::string arch = gguf_.get_str("general.architecture");
+        if (!arch.empty() && arch != "clip" && arch != "mmproj" && arch != "vision") {
+            throw std::runtime_error("mmproj: unsupported architecture '" + arch + "' in " + path);
+        }
+        if (gguf_.has("clip.has_vision_encoder") && !gguf_.get_bool("clip.has_vision_encoder", true)) {
+            throw std::runtime_error("mmproj: GGUF does not contain a vision encoder (clip.has_vision_encoder=false)");
+        }
+
+        cfg.projector_type = gguf_.get_str("clip.projector_type", "mlp");
+        cfg.image_size = (int)gguf_.get_int("clip.vision.image_size", 384);
+        cfg.patch_size = (int)gguf_.get_int("clip.vision.patch_size", 0);
+        cfg.hidden_size = (int)gguf_.get_int("clip.vision.embedding_length", 0);
+        cfg.intermediate_size = (int)gguf_.get_int("clip.vision.feed_forward_length", 0);
+        cfg.num_layers = (int)gguf_.get_int("clip.vision.block_count", 0);
+        cfg.num_heads = (int)gguf_.get_int("clip.vision.attention.head_count", 0);
+        cfg.projection_dim = (int)gguf_.get_int("clip.vision.projection_dim", 0);
+        cfg.eps = (float)gguf_.get_f("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        cfg.use_gelu = gguf_.get_bool("clip.use_gelu", true);
+        cfg.use_silu = gguf_.get_bool("clip.use_silu", false);
+
+        if (const auto* mean_arr = gguf_.get_arr_num("clip.vision.image_mean")) {
+            if (mean_arr->size() != 3u) throw std::runtime_error("mmproj: clip.vision.image_mean must have 3 elements");
+            for (int c = 0; c < 3; ++c) {
+                float v = (float)(*mean_arr)[(size_t)c];
+                if (!std::isfinite(v)) throw std::runtime_error("mmproj: non-finite image_mean");
+                cfg.image_mean[c] = v;
+            }
+        }
+        if (const auto* std_arr = gguf_.get_arr_num("clip.vision.image_std")) {
+            if (std_arr->size() != 3u) throw std::runtime_error("mmproj: clip.vision.image_std must have 3 elements");
+            for (int c = 0; c < 3; ++c) {
+                float v = (float)(*std_arr)[(size_t)c];
+                if (!std::isfinite(v) || v <= 0.0f) throw std::runtime_error("mmproj: invalid image_std");
+                cfg.image_std[c] = v;
+            }
+        }
+
+        if (cfg.patch_size <= 0) throw std::runtime_error("mmproj: missing or invalid clip.vision.patch_size");
+        if (cfg.hidden_size <= 0) throw std::runtime_error("mmproj: missing or invalid clip.vision.embedding_length");
+        if (cfg.num_layers < 0) throw std::runtime_error("mmproj: invalid clip.vision.block_count");
+        if (cfg.num_layers > 0) {
+            if (cfg.num_heads <= 0 || cfg.hidden_size % cfg.num_heads != 0) {
+                throw std::runtime_error("mmproj: invalid clip.vision.attention.head_count");
+            }
+            if (cfg.intermediate_size <= 0) {
+                throw std::runtime_error("mmproj: missing or invalid clip.vision.feed_forward_length");
+            }
+            cfg.head_dim = cfg.hidden_size / cfg.num_heads;
+        }
+
+        int merge_meta = (int)gguf_.get_int("clip.vision.spatial_merge_size", 0);
+        if (merge_meta <= 0) merge_meta = (int)gguf_.get_int("clip.vision.merge_size", 0);
+        if (merge_meta <= 0) {
+            if (cfg.projector_type == "qwen2vl_merger" || cfg.projector_type == "qwen2.5vl_merger" ||
+                cfg.projector_type == "qwen3vl_merger" || cfg.projector_type == "pixtral") {
+                merge_meta = 2;
+            } else {
+                merge_meta = 1;
+            }
+        }
+        cfg.spatial_merge_size = merge_meta;
+
+        const int H = cfg.hidden_size;
+        const int F = cfg.intermediate_size;
+        const int P = cfg.patch_size;
+        const int64_t patch_feat = (int64_t)3 * P * P;
+
+        load_patch_embd(H, P, patch_feat);
+        patch_embd_b_ = vec_opt("v.patch_embd.bias", H);
+        class_embd_ = vec_opt("v.class_embd", H);
+        cfg.has_class_embd = !class_embd_.empty();
+
+        if (const gguf::GgufTensor* pe = gguf_.tensor("v.position_embd.weight")) {
+            if (!gguf::type_supported_compute(pe->type)) {
+                throw std::runtime_error("mmproj: unsupported type for v.position_embd.weight");
+            }
+            if (pe->ne[0] != H || pe->ne[1] <= 0) {
+                throw std::runtime_error("mmproj: unexpected shape for v.position_embd.weight");
+            }
+            pos_embd_n_ = (int)pe->ne[1];
+            pos_embd_.resize((size_t)pos_embd_n_ * (size_t)H);
+            const size_t rb = pe->row_size();
+            for (int r = 0; r < pos_embd_n_; ++r) {
+                gguf::dequant_row(pe->type, pe->data + (size_t)r * rb, pos_embd_.data() + (size_t)r * H, H);
+            }
+        }
+
+        pre_ln_w_ = vec_opt("v.pre_ln.weight", H);
+        pre_ln_b_ = vec_opt("v.pre_ln.bias", H);
+        post_ln_w_ = vec_opt("v.post_ln.weight", H);
+        post_ln_b_ = vec_opt("v.post_ln.bias", H);
+
+        layers_.resize((size_t)cfg.num_layers);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            VitLayer& L = layers_[(size_t)l];
+            L.ln1_w = vec_req(p + "ln1.weight", H);
+            L.ln1_b = vec_opt(p + "ln1.bias", H);
+            if (gguf_.tensor(p + "attn_qkv.weight")) {
+                L.wqkv = mat_req(p + "attn_qkv.weight", H, 3 * H);
+                L.bqkv = vec_opt(p + "attn_qkv.bias", 3 * H);
+            } else {
+                L.wq = mat_req(p + "attn_q.weight", H, H);
+                L.wk = mat_req(p + "attn_k.weight", H, H);
+                L.wv = mat_req(p + "attn_v.weight", H, H);
+                L.bq = vec_opt(p + "attn_q.bias", H);
+                L.bk = vec_opt(p + "attn_k.bias", H);
+                L.bv = vec_opt(p + "attn_v.bias", H);
+            }
+            L.wo = mat_req(p + "attn_out.weight", H, H);
+            L.bo = vec_opt(p + "attn_out.bias", H);
+            L.ln2_w = vec_req(p + "ln2.weight", H);
+            L.ln2_b = vec_opt(p + "ln2.bias", H);
+            L.w_up = mat_req(p + "ffn_up.weight", H, F);
+            L.b_up = vec_opt(p + "ffn_up.bias", F);
+            L.w_down = mat_req(p + "ffn_down.weight", F, H);
+            L.b_down = vec_opt(p + "ffn_down.bias", H);
+            if (gguf_.tensor(p + "ffn_gate.weight")) {
+                L.w_gate = mat_req(p + "ffn_gate.weight", H, F);
+                L.b_gate = vec_opt(p + "ffn_gate.bias", F);
+            }
+        }
+
+        if (gguf_.tensor("mm.soft_emb_norm.weight")) {
+            mm_norm_w_ = vec_req("mm.soft_emb_norm.weight", H);
+            mm_norm_b_ = vec_opt("mm.soft_emb_norm.bias", H);
+        } else if (gguf_.tensor("mm.input_norm.weight")) {
+            mm_norm_w_ = vec_req("mm.input_norm.weight", H);
+            mm_norm_b_ = vec_opt("mm.input_norm.bias", H);
+        }
+
+        load_projector(H, expected_llm_hidden);
+
+        cfg.use_vision_2d_rope =
+            (cfg.projector_type == "qwen2vl_merger" || cfg.projector_type == "qwen2.5vl_merger" ||
+             cfg.projector_type == "qwen3vl_merger" || cfg.projector_type == "pixtral") &&
+            pos_embd_n_ == 0 && cfg.num_layers > 0;
+        cfg.vision_rope_interleaved = (cfg.projector_type == "pixtral");
+        if (cfg.use_vision_2d_rope && (cfg.head_dim % 4 != 0)) {
+            throw std::runtime_error("mmproj: 2D vision RoPE requires head_dim divisible by 4");
+        }
+
+        const int side = std::max(1, cfg.patch_size * cfg.spatial_merge_size);
+        if (cfg.image_size > 0) {
+            const int g = std::max(1, cfg.image_size / side);
+            cfg.max_merged_tokens = std::clamp(g * g, 1, 4096);
+        } else {
+            cfg.max_merged_tokens = 576;
+        }
+        cfg.projection_dim = expected_llm_hidden;
+        loaded_ = true;
+    }
+
+    void encode_image(const PreprocessedImage& img, std::vector<float>& out_embeddings) const {
+        if (!loaded_) throw std::runtime_error("mmproj: vision encoder not loaded");
+        const int H = cfg.hidden_size;
+        const int P = cfg.patch_size;
+        const int M = cfg.spatial_merge_size;
+        const int vit_h = img.vit_grid_h > 0 ? img.vit_grid_h : (img.grid_h * M);
+        const int vit_w = img.vit_grid_w > 0 ? img.vit_grid_w : (img.grid_w * M);
+        if (vit_h <= 0 || vit_w <= 0 || img.grid_h <= 0 || img.grid_w <= 0) {
+            throw std::runtime_error("mmproj: invalid image grid dimensions");
+        }
+        if (vit_h != img.grid_h * M || vit_w != img.grid_w * M) {
+            throw std::runtime_error("mmproj: image vit_grid does not match grid * spatial_merge_size");
+        }
+        const int n_patches = vit_h * vit_w;
+        const size_t patch_feat = (size_t)3 * (size_t)P * (size_t)P;
+        if (img.patches_f32.size() != (size_t)n_patches * patch_feat) {
+            throw std::runtime_error("mmproj: preprocessed patch buffer size mismatch");
+        }
+
+        const bool renorm =
+            std::fabs(cfg.image_mean[0] - 0.5f) > 1e-6f || std::fabs(cfg.image_mean[1] - 0.5f) > 1e-6f ||
+            std::fabs(cfg.image_mean[2] - 0.5f) > 1e-6f || std::fabs(cfg.image_std[0] - 0.5f) > 1e-6f ||
+            std::fabs(cfg.image_std[1] - 0.5f) > 1e-6f || std::fabs(cfg.image_std[2] - 0.5f) > 1e-6f;
+
+        const int seq_offset = cfg.has_class_embd ? 1 : 0;
+        const int seq_len = n_patches + seq_offset;
+        std::vector<float> seq((size_t)seq_len * (size_t)H, 0.0f);
+        if (cfg.has_class_embd) {
+            std::memcpy(seq.data(), class_embd_.data(), (size_t)H * sizeof(float));
+        }
+
+        std::vector<float> chw(patch_feat);
+        for (int n = 0; n < n_patches; ++n) {
+            const float* src = img.patches_f32.data() + (size_t)n * patch_feat;
+            for (int dy = 0; dy < P; ++dy) {
+                for (int dx = 0; dx < P; ++dx) {
+                    const float* px = src + (size_t)(dy * P + dx) * 3u;
+                    for (int c = 0; c < 3; ++c) {
+                        float v = px[c];
+                        if (renorm) {
+                            const float u = 0.5f * (v + 1.0f);
+                            v = (u - cfg.image_mean[c]) / cfg.image_std[c];
+                        }
+                        chw[(size_t)((c * P + dy) * P + dx)] = v;
+                    }
+                }
+            }
+            float* dst = seq.data() + (size_t)(n + seq_offset) * (size_t)H;
+            for (int o = 0; o < H; ++o) {
+                const float* wrow = patch_embd_w_.data() + (size_t)o * patch_feat;
+                float s = patch_embd_b_.empty() ? 0.0f : patch_embd_b_[(size_t)o];
+                for (size_t k = 0; k < patch_feat; ++k) s += chw[k] * wrow[k];
+                dst[o] = s;
+            }
+        }
+
+        if (pos_embd_n_ > 0) {
+            add_position_embeddings(seq, seq_offset, vit_h, vit_w);
+        }
+        if (!pre_ln_w_.empty()) {
+            for (int t = 0; t < seq_len; ++t) {
+                apply_norm(seq.data() + (size_t)t * H, pre_ln_w_, pre_ln_b_, seq.data() + (size_t)t * H, H, cfg.eps);
+            }
+        }
+
+        std::vector<float> xn((size_t)seq_len * (size_t)H);
+        std::vector<float> q((size_t)seq_len * (size_t)H);
+        std::vector<float> k((size_t)seq_len * (size_t)H);
+        std::vector<float> v((size_t)seq_len * (size_t)H);
+        std::vector<float> att((size_t)seq_len * (size_t)H);
+        std::vector<float> tmp_h((size_t)seq_len * (size_t)H);
+        std::vector<float> ffn_u((size_t)seq_len * (size_t)std::max(1, cfg.intermediate_size));
+        std::vector<float> ffn_g;
+        std::vector<float> scores((size_t)seq_len);
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const VitLayer& L = layers_[(size_t)l];
+            for (int t = 0; t < seq_len; ++t) {
+                apply_norm(seq.data() + (size_t)t * H, L.ln1_w, L.ln1_b, xn.data() + (size_t)t * H, H, cfg.eps);
+            }
+            if (L.wqkv.data) {
+                std::vector<float> qkv((size_t)seq_len * (size_t)(3 * H));
+                linear_rows(L.wqkv, L.bqkv, xn.data(), seq_len, qkv.data());
+                for (int t = 0; t < seq_len; ++t) {
+                    const float* row = qkv.data() + (size_t)t * (size_t)(3 * H);
+                    std::memcpy(q.data() + (size_t)t * H, row, (size_t)H * sizeof(float));
+                    std::memcpy(k.data() + (size_t)t * H, row + H, (size_t)H * sizeof(float));
+                    std::memcpy(v.data() + (size_t)t * H, row + 2 * H, (size_t)H * sizeof(float));
+                }
+            } else {
+                linear_rows(L.wq, L.bq, xn.data(), seq_len, q.data());
+                linear_rows(L.wk, L.bk, xn.data(), seq_len, k.data());
+                linear_rows(L.wv, L.bv, xn.data(), seq_len, v.data());
+            }
+
+            if (cfg.use_vision_2d_rope) {
+                apply_vision_2d_rope(q, seq_offset, vit_h, vit_w);
+                apply_vision_2d_rope(k, seq_offset, vit_h, vit_w);
+            }
+
+            const float scale = 1.0f / std::sqrt((float)cfg.head_dim);
+            std::fill(att.begin(), att.end(), 0.0f);
+            for (int t = 0; t < seq_len; ++t) {
+                for (int h = 0; h < cfg.num_heads; ++h) {
+                    const float* qh = q.data() + (size_t)t * H + (size_t)h * cfg.head_dim;
+                    float mx = -std::numeric_limits<float>::infinity();
+                    for (int s = 0; s < seq_len; ++s) {
+                        const float* kh = k.data() + (size_t)s * H + (size_t)h * cfg.head_dim;
+                        float dot = 0.0f;
+                        for (int d = 0; d < cfg.head_dim; ++d) dot += qh[d] * kh[d];
+                        scores[(size_t)s] = dot * scale;
+                        if (scores[(size_t)s] > mx) mx = scores[(size_t)s];
+                    }
+                    float sum = 0.0f;
+                    for (int s = 0; s < seq_len; ++s) {
+                        scores[(size_t)s] = std::exp(scores[(size_t)s] - mx);
+                        sum += scores[(size_t)s];
+                    }
+                    const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                    float* oh = att.data() + (size_t)t * H + (size_t)h * cfg.head_dim;
+                    for (int s = 0; s < seq_len; ++s) {
+                        const float w = scores[(size_t)s] * inv_sum;
+                        const float* vh = v.data() + (size_t)s * H + (size_t)h * cfg.head_dim;
+                        for (int d = 0; d < cfg.head_dim; ++d) oh[d] += w * vh[d];
+                    }
+                }
+            }
+
+            linear_rows(L.wo, L.bo, att.data(), seq_len, tmp_h.data());
+            for (size_t i = 0; i < seq.size(); ++i) seq[i] += tmp_h[i];
+
+            for (int t = 0; t < seq_len; ++t) {
+                apply_norm(seq.data() + (size_t)t * H, L.ln2_w, L.ln2_b, xn.data() + (size_t)t * H, H, cfg.eps);
+            }
+            linear_rows(L.w_up, L.b_up, xn.data(), seq_len, ffn_u.data());
+            if (L.w_gate.data) {
+                ffn_g.resize((size_t)seq_len * (size_t)cfg.intermediate_size);
+                linear_rows(L.w_gate, L.b_gate, xn.data(), seq_len, ffn_g.data());
+                for (size_t i = 0; i < ffn_u.size(); ++i) {
+                    const float g = ffn_g[i];
+                    ffn_u[i] *= (g / (1.0f + std::exp(-g)));
+                }
+            } else {
+                for (float& u : ffn_u) u = apply_activation(u);
+            }
+            linear_rows(L.w_down, L.b_down, ffn_u.data(), seq_len, tmp_h.data());
+            for (size_t i = 0; i < seq.size(); ++i) seq[i] += tmp_h[i];
+        }
+
+        std::vector<float> patches((size_t)n_patches * (size_t)H);
+        std::memcpy(patches.data(), seq.data() + (size_t)seq_offset * H, (size_t)n_patches * (size_t)H * sizeof(float));
+
+        if (!post_ln_w_.empty()) {
+            for (int n = 0; n < n_patches; ++n) {
+                apply_norm(patches.data() + (size_t)n * H, post_ln_w_, post_ln_b_, patches.data() + (size_t)n * H, H, cfg.eps);
+            }
+        }
+        if (!mm_norm_w_.empty()) {
+            for (int n = 0; n < n_patches; ++n) {
+                apply_norm(patches.data() + (size_t)n * H, mm_norm_w_, mm_norm_b_, patches.data() + (size_t)n * H, H, cfg.eps);
+            }
+        }
+
+        const int n_out = img.grid_h * img.grid_w;
+        const int proj_in = (int)proj_fc1_.K;
+        std::vector<float> merged((size_t)n_out * (size_t)proj_in, 0.0f);
+        if (M == 1) {
+            std::memcpy(merged.data(), patches.data(), (size_t)n_out * (size_t)H * sizeof(float));
+        } else if (proj_concat_merge_) {
+            for (int gy = 0; gy < img.grid_h; ++gy) {
+                for (int gx = 0; gx < img.grid_w; ++gx) {
+                    float* dst = merged.data() + (size_t)(gy * img.grid_w + gx) * (size_t)proj_in;
+                    int slot = 0;
+                    for (int my = 0; my < M; ++my) {
+                        for (int mx = 0; mx < M; ++mx) {
+                            const int py = gy * M + my;
+                            const int px = gx * M + mx;
+                            const float* src = patches.data() + (size_t)(py * vit_w + px) * (size_t)H;
+                            std::memcpy(dst + (size_t)slot * H, src, (size_t)H * sizeof(float));
+                            ++slot;
+                        }
+                    }
+                }
+            }
+        } else {
+            const float inv_area = 1.0f / (float)(M * M);
+            for (int gy = 0; gy < img.grid_h; ++gy) {
+                for (int gx = 0; gx < img.grid_w; ++gx) {
+                    float* dst = merged.data() + (size_t)(gy * img.grid_w + gx) * (size_t)H;
+                    for (int my = 0; my < M; ++my) {
+                        for (int mx = 0; mx < M; ++mx) {
+                            const int py = gy * M + my;
+                            const int px = gx * M + mx;
+                            const float* src = patches.data() + (size_t)(py * vit_w + px) * (size_t)H;
+                            for (int d = 0; d < H; ++d) dst[d] += src[d] * inv_area;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (proj_fc2_.data) {
+            std::vector<float> mid((size_t)n_out * (size_t)proj_fc1_.N);
+            linear_rows(proj_fc1_, proj_fc1_b_, merged.data(), n_out, mid.data());
+            for (float& u : mid) u = apply_projector_activation(u);
+            out_embeddings.resize((size_t)n_out * (size_t)proj_fc2_.N);
+            linear_rows(proj_fc2_, proj_fc2_b_, mid.data(), n_out, out_embeddings.data());
+        } else {
+            out_embeddings.resize((size_t)n_out * (size_t)proj_fc1_.N);
+            linear_rows(proj_fc1_, proj_fc1_b_, merged.data(), n_out, out_embeddings.data());
+        }
+    }
+
+private:
+    struct VitLayer {
+        std::vector<float> ln1_w, ln1_b, ln2_w, ln2_b;
+        GgufMatrix wqkv, wq, wk, wv, wo;
+        std::vector<float> bqkv, bq, bk, bv, bo;
+        GgufMatrix w_gate, w_up, w_down;
+        std::vector<float> b_gate, b_up, b_down;
+    };
+
+    bool loaded_ = false;
+    gguf::GgufFile gguf_;
+    std::vector<float> patch_embd_w_;
+    std::vector<float> patch_embd_b_;
+    std::vector<float> class_embd_;
+    std::vector<float> pos_embd_;
+    int pos_embd_n_ = 0;
+    std::vector<float> pre_ln_w_, pre_ln_b_;
+    std::vector<float> post_ln_w_, post_ln_b_;
+    std::vector<float> mm_norm_w_, mm_norm_b_;
+    std::vector<VitLayer> layers_;
+    GgufMatrix proj_fc1_, proj_fc2_;
+    std::vector<float> proj_fc1_b_, proj_fc2_b_;
+    bool proj_concat_merge_ = false;
+
+    float apply_activation(float x) const {
+        if (cfg.use_silu) return x / (1.0f + std::exp(-x));
+        if (cfg.use_gelu) {
+            return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+        }
+        return x / (1.0f + std::exp(-1.702f * x));
+    }
+
+    static float apply_projector_activation(float x) {
+        return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    }
+
+    void apply_vision_2d_rope(std::vector<float>& buf, int seq_offset, int vit_h, int vit_w) const {
+        const int H = cfg.hidden_size;
+        const int hd = cfg.head_dim;
+        const int half = hd / 2;
+        const int quarter = hd / 4;
+        const float freq_base = 10000.0f;
+        for (int py = 0; py < vit_h; ++py) {
+            for (int px = 0; px < vit_w; ++px) {
+                const int t = seq_offset + py * vit_w + px;
+                for (int h = 0; h < cfg.num_heads; ++h) {
+                    float* v = buf.data() + (size_t)t * H + (size_t)h * hd;
+                    for (int axis = 0; axis < 2; ++axis) {
+                        const float pos = (axis == 0) ? (float)py : (float)px;
+                        float* seg = v + axis * half;
+                        for (int i = 0; i < quarter; ++i) {
+                            const float inv_freq = std::pow(freq_base, -2.0f * (float)i / (float)half);
+                            const float ang = pos * inv_freq;
+                            const float c = std::cos(ang);
+                            const float s = std::sin(ang);
+                            if (cfg.vision_rope_interleaved) {
+                                const float x0 = seg[2 * i];
+                                const float x1 = seg[2 * i + 1];
+                                seg[2 * i] = x0 * c - x1 * s;
+                                seg[2 * i + 1] = x0 * s + x1 * c;
+                            } else {
+                                const float x0 = seg[i];
+                                const float x1 = seg[i + quarter];
+                                seg[i] = x0 * c - x1 * s;
+                                seg[i + quarter] = x0 * s + x1 * c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void apply_norm(const float* x, const std::vector<float>& w, const std::vector<float>& b,
+                           float* y, int n, float eps) {
+        if (!b.empty()) {
+            double mean = 0.0;
+            for (int i = 0; i < n; ++i) mean += (double)x[i];
+            mean /= (double)n;
+            double var = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double d = (double)x[i] - mean;
+                var += d * d;
+            }
+            const float inv = (float)(1.0 / std::sqrt(var / (double)n + (double)eps));
+            const float mf = (float)mean;
+            for (int i = 0; i < n; ++i) y[i] = (x[i] - mf) * inv * w[(size_t)i] + b[(size_t)i];
+        } else {
+            double ss = 0.0;
+            for (int i = 0; i < n; ++i) ss += (double)x[i] * (double)x[i];
+            const float inv = (float)(1.0 / std::sqrt(ss / (double)n + (double)eps));
+            for (int i = 0; i < n; ++i) y[i] = x[i] * inv * w[(size_t)i];
+        }
+    }
+
+    static void linear_rows(const GgufMatrix& W, const std::vector<float>& bias,
+                            const float* X, int T, float* Y) {
+        const int64_t K = W.K;
+        const int64_t N = W.N;
+        for (int t = 0; t < T; ++t) {
+            const float* xt = X + (size_t)t * (size_t)K;
+            float* yt = Y + (size_t)t * (size_t)N;
+            for (int64_t n = 0; n < N; ++n) {
+                float v = gguf::vec_dot(W.type, W.row(n), xt, K);
+                if (!bias.empty()) v += bias[(size_t)n];
+                yt[n] = v;
+            }
+        }
+    }
+
+    GgufMatrix mat_req(const std::string& name, int64_t K, int64_t N) const {
+        const gguf::GgufTensor* t = gguf_.tensor(name);
+        if (!t) throw std::runtime_error("mmproj: missing tensor " + name);
+        if (!gguf::type_supported_compute(t->type)) {
+            throw std::runtime_error("mmproj: unsupported tensor type for " + name);
+        }
+        if ((K > 0 && t->ne[0] != K) || (N > 0 && t->ne[1] != N) || t->ne[2] != 1 || t->ne[3] != 1) {
+            throw std::runtime_error("mmproj: tensor " + name + " has shape [" + std::to_string(t->ne[0]) + "," +
+                                     std::to_string(t->ne[1]) + "], expected [" + std::to_string(K) + "," +
+                                     std::to_string(N) + "]");
+        }
+        GgufMatrix m;
+        m.type = t->type;
+        m.data = t->data;
+        m.K = t->ne[0];
+        m.N = t->ne[1];
+        m.row_bytes = t->row_size();
+        return m;
+    }
+
+    std::vector<float> vec_req(const std::string& name, int64_t n) const {
+        const gguf::GgufTensor* t = gguf_.tensor(name);
+        if (!t) throw std::runtime_error("mmproj: missing tensor " + name);
+        if (t->nelements() != n) {
+            throw std::runtime_error("mmproj: tensor " + name + " has " + std::to_string(t->nelements()) +
+                                     " elements, expected " + std::to_string(n));
+        }
+        if (!gguf::type_supported_compute(t->type)) {
+            throw std::runtime_error("mmproj: unsupported tensor type for " + name);
+        }
+        std::vector<float> out((size_t)n);
+        gguf::dequant_row(t->type, t->data, out.data(), n);
+        return out;
+    }
+
+    std::vector<float> vec_opt(const std::string& name, int64_t n) const {
+        if (!gguf_.tensor(name)) return {};
+        return vec_req(name, n);
+    }
+
+    void dequant_patch_tensor(const gguf::GgufTensor* t, int H, int P, int64_t patch_feat, std::vector<float>& dst) const {
+        if (!gguf::type_supported_compute(t->type)) {
+            throw std::runtime_error("mmproj: unsupported type for " + t->name);
+        }
+        const bool is_4d = (t->ne[0] == P && t->ne[1] == P && t->ne[2] == 3 && t->ne[3] == H);
+        const bool is_2d = (t->ne[0] == patch_feat && t->ne[1] == H && t->ne[2] == 1 && t->ne[3] == 1);
+        if (!is_4d && !is_2d) {
+            throw std::runtime_error("mmproj: unexpected shape for " + t->name);
+        }
+        dst.resize((size_t)H * (size_t)patch_feat);
+        if (is_2d) {
+            const size_t rb = t->row_size();
+            for (int o = 0; o < H; ++o) {
+                gguf::dequant_row(t->type, t->data + (size_t)o * rb, dst.data() + (size_t)o * (size_t)patch_feat, patch_feat);
+            }
+        } else {
+            const size_t rb = gguf::row_bytes(t->type, P);
+            const size_t slice_bytes = rb * (size_t)P * 3u;
+            for (int o = 0; o < H; ++o) {
+                const uint8_t* base = t->data + (size_t)o * slice_bytes;
+                for (int c = 0; c < 3; ++c) {
+                    for (int dy = 0; dy < P; ++dy) {
+                        const uint8_t* row_ptr = base + (size_t)(c * P + dy) * rb;
+                        float* out_ptr = dst.data() + (size_t)o * (size_t)patch_feat + (size_t)((c * P + dy) * P);
+                        gguf::dequant_row(t->type, row_ptr, out_ptr, P);
+                    }
+                }
+            }
+        }
+    }
+
+    void load_patch_embd(int H, int P, int64_t patch_feat) {
+        const gguf::GgufTensor* t0 = gguf_.tensor("v.patch_embd.weight");
+        if (!t0) throw std::runtime_error("mmproj: missing v.patch_embd.weight");
+        dequant_patch_tensor(t0, H, P, patch_feat, patch_embd_w_);
+        if (const gguf::GgufTensor* t1 = gguf_.tensor("v.patch_embd.weight.1")) {
+            std::vector<float> w1;
+            dequant_patch_tensor(t1, H, P, patch_feat, w1);
+            for (size_t i = 0; i < patch_embd_w_.size(); ++i) patch_embd_w_[i] += w1[i];
+        }
+    }
+
+    void load_projector(int H, int expected_llm_hidden) {
+        if (gguf_.tensor("mm.0.weight") && gguf_.tensor("mm.2.weight")) {
+            proj_fc1_ = mat_req("mm.0.weight", 0, 0);
+            proj_fc1_b_ = vec_opt("mm.0.bias", proj_fc1_.N);
+            proj_fc2_ = mat_req("mm.2.weight", proj_fc1_.N, expected_llm_hidden);
+            proj_fc2_b_ = vec_opt("mm.2.bias", expected_llm_hidden);
+        } else if (gguf_.tensor("mm.fc1.weight") && gguf_.tensor("mm.fc2.weight")) {
+            proj_fc1_ = mat_req("mm.fc1.weight", 0, 0);
+            proj_fc1_b_ = vec_opt("mm.fc1.bias", proj_fc1_.N);
+            proj_fc2_ = mat_req("mm.fc2.weight", proj_fc1_.N, expected_llm_hidden);
+            proj_fc2_b_ = vec_opt("mm.fc2.bias", expected_llm_hidden);
+        } else if (gguf_.tensor("mm.0.weight")) {
+            proj_fc1_ = mat_req("mm.0.weight", 0, expected_llm_hidden);
+            proj_fc1_b_ = vec_opt("mm.0.bias", expected_llm_hidden);
+        } else if (gguf_.tensor("mm.input_projection.weight")) {
+            proj_fc1_ = mat_req("mm.input_projection.weight", 0, expected_llm_hidden);
+            proj_fc1_b_ = vec_opt("mm.input_projection.bias", expected_llm_hidden);
+        } else if (gguf_.tensor("mm.fc1.weight")) {
+            proj_fc1_ = mat_req("mm.fc1.weight", 0, expected_llm_hidden);
+            proj_fc1_b_ = vec_opt("mm.fc1.bias", expected_llm_hidden);
+        } else {
+            throw std::runtime_error("mmproj: missing multimodal projector tensors (expected mm.0.weight or mm.input_projection.weight)");
+        }
+
+        const int64_t pin = proj_fc1_.K;
+        const int M = cfg.spatial_merge_size;
+        if (pin == H) {
+            proj_concat_merge_ = false;
+        } else if (M > 1 && pin == (int64_t)H * M * M) {
+            proj_concat_merge_ = true;
+        } else if (M == 1 && pin > H && pin % H == 0) {
+            const int ratio = (int)(pin / H);
+            const int r = (int)std::lround(std::sqrt((double)ratio));
+            if (r >= 2 && r * r == ratio) {
+                cfg.spatial_merge_size = r;
+                proj_concat_merge_ = true;
+            } else {
+                throw std::runtime_error("mmproj: incompatible projector input dim " + std::to_string(pin) +
+                                         " for vision hidden_size " + std::to_string(H));
+            }
+        } else {
+            throw std::runtime_error("mmproj: incompatible projector input dim " + std::to_string(pin) +
+                                     " for vision hidden_size " + std::to_string(H) + " and spatial_merge_size " + std::to_string(M));
+        }
+    }
+
+    void add_position_embeddings(std::vector<float>& seq, int seq_offset, int vit_h, int vit_w) const {
+        const int H = cfg.hidden_size;
+        const int n_patches = vit_h * vit_w;
+        int pe_off = 0;
+        if (seq_offset == 1) {
+            const float* pe0 = pos_embd_.data();
+            for (int d = 0; d < H; ++d) seq[(size_t)d] += pe0[d];
+            pe_off = 1;
+        }
+        const int src_n = pos_embd_n_ - pe_off;
+        if (src_n <= 0) return;
+        const int src_side = (int)std::lround(std::sqrt((double)src_n));
+        if (src_side * src_side == src_n && vit_h == src_side && vit_w == src_side) {
+            for (int n = 0; n < n_patches; ++n) {
+                float* dst = seq.data() + (size_t)(n + seq_offset) * H;
+                const float* pe = pos_embd_.data() + (size_t)(n + pe_off) * H;
+                for (int d = 0; d < H; ++d) dst[d] += pe[d];
+            }
+            return;
+        }
+        if (src_side * src_side != src_n) {
+            const int lim = std::min(n_patches, src_n);
+            for (int n = 0; n < lim; ++n) {
+                float* dst = seq.data() + (size_t)(n + seq_offset) * H;
+                const float* pe = pos_embd_.data() + (size_t)(n + pe_off) * H;
+                for (int d = 0; d < H; ++d) dst[d] += pe[d];
+            }
+            return;
+        }
+        for (int py = 0; py < vit_h; ++py) {
+            const float sy = (vit_h > 1) ? ((float)py * (float)(src_side - 1) / (float)(vit_h - 1)) : 0.0f;
+            const int y0 = std::clamp((int)std::floor(sy), 0, src_side - 1);
+            const int y1 = std::min(y0 + 1, src_side - 1);
+            const float wy1 = sy - (float)y0;
+            const float wy0 = 1.0f - wy1;
+            for (int px = 0; px < vit_w; ++px) {
+                const float sx = (vit_w > 1) ? ((float)px * (float)(src_side - 1) / (float)(vit_w - 1)) : 0.0f;
+                const int x0 = std::clamp((int)std::floor(sx), 0, src_side - 1);
+                const int x1 = std::min(x0 + 1, src_side - 1);
+                const float wx1 = sx - (float)x0;
+                const float wx0 = 1.0f - wx1;
+                const float* p00 = pos_embd_.data() + (size_t)(pe_off + y0 * src_side + x0) * H;
+                const float* p01 = pos_embd_.data() + (size_t)(pe_off + y0 * src_side + x1) * H;
+                const float* p10 = pos_embd_.data() + (size_t)(pe_off + y1 * src_side + x0) * H;
+                const float* p11 = pos_embd_.data() + (size_t)(pe_off + y1 * src_side + x1) * H;
+                float* dst = seq.data() + (size_t)(seq_offset + py * vit_w + px) * H;
+                for (int d = 0; d < H; ++d) {
+                    dst[d] += wy0 * (wx0 * p00[d] + wx1 * p01[d]) + wy1 * (wx0 * p10[d] + wx1 * p11[d]);
+                }
+            }
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Model
@@ -985,6 +1714,8 @@ public:
     int tp_size = 1;
     int tp_rank = 0;
     std::string dflash2_dir;
+    std::string mmproj_path;
+    bool disable_vision = false;
     bool profile_stages = false;
 
     // Engine options (set before load())
@@ -1272,6 +2003,16 @@ public:
             rope_swa.build(swa_cfg, nullptr);
         }
         setup_cold_moe();
+        mmproj_.reset();
+        if (!mmproj_path.empty() && !disable_vision) {
+            mmproj_.load(mmproj_path, cfg.hidden_size);
+            if (!quiet) {
+                fprintf(stderr, "[generic-vision] loaded mmproj '%s' | projector=%s patch=%d merge=%d layers=%d hidden=%d -> %d\n",
+                        mmproj_path.c_str(), mmproj_.cfg.projector_type.c_str(), mmproj_.cfg.patch_size,
+                        mmproj_.cfg.spatial_merge_size, mmproj_.cfg.num_layers, mmproj_.cfg.hidden_size,
+                        mmproj_.cfg.projection_dim);
+            }
+        }
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
@@ -1531,6 +2272,7 @@ public:
         slot_history_.assign((size_t)max_slots, {});
         draft_pos_.assign((size_t)max_slots, 0);
         ngram_gate_.assign((size_t)max_slots, NgramGateState{});
+        slot_vision_.assign((size_t)max_slots, SlotVision{});
 
         pp_comm.reset();
         pp_layer_start = 0;
@@ -1722,6 +2464,7 @@ public:
     void reset_cache(int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         reset_cache_unlocked(slot_id);
+        if (slot_id >= 0 && slot_id < (int)slot_vision_.size()) slot_vision_[(size_t)slot_id].clear();
         if (slot_id >= 0 && slot_id < (int)pp_slot_history_.size()) pp_slot_history_[(size_t)slot_id].clear();
         if (slot_id >= 0 && slot_id < (int)pp_slot_needs_replay_.size()) pp_slot_needs_replay_[(size_t)slot_id] = false;
         pp_spec_gate.reset_slot(slot_id);
@@ -1746,6 +2489,7 @@ public:
         s.external = false;
         s.table.clear();
         reset_cache_unlocked(slot_id);
+        if (slot_id >= 0 && slot_id < (int)slot_vision_.size()) slot_vision_[(size_t)slot_id].clear();
         bool any_external = false;
         for (const auto& sl : slots_) {
             if (sl.external) {
@@ -1804,6 +2548,7 @@ public:
         std::vector<std::vector<int32_t>> new_history((size_t)target);
         std::vector<int> new_draft_pos((size_t)target, 0);
         std::vector<NgramGateState> new_ngram((size_t)target, NgramGateState{});
+        std::vector<SlotVision> new_vision((size_t)target);
         std::vector<std::unique_ptr<uint8_t[]>> new_pool_blocks((size_t)new_num_blocks);
         std::vector<std::unique_ptr<uint8_t[]>> new_pool_sinks(sink_tokens_ > 0 ? (size_t)new_num_blocks : 0);
 
@@ -1815,6 +2560,7 @@ public:
         slot_history_.swap(new_history);
         draft_pos_.swap(new_draft_pos);
         ngram_gate_.swap(new_ngram);
+        slot_vision_.swap(new_vision);
         pool_blocks_.swap(new_pool_blocks);
         pool_sinks_.swap(new_pool_sinks);
         swa_snapshots_.clear();
@@ -1964,6 +2710,7 @@ public:
         s.external = false;
         s.table.clear();
         reset_cache_unlocked(slot_id);
+        if (slot_id >= 0 && slot_id < (int)slot_vision_.size()) slot_vision_[(size_t)slot_id].clear();
         if (!snap.sink.empty()) {
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
@@ -2530,7 +3277,14 @@ public:
         return "none";
 #endif
     }
-    bool has_vision() const { return false; }
+    bool has_vision() const { return mmproj_.loaded(); }
+    int vision_patch_size() const { return mmproj_.loaded() ? mmproj_.cfg.patch_size : 14; }
+    int vision_merge_size() const { return mmproj_.loaded() ? mmproj_.cfg.spatial_merge_size : 1; }
+    const GgufMmprojConfig& vision_config() const { return mmproj_.cfg; }
+    bool preprocess_images(const json::Value& req, std::vector<PreprocessedImage>& images) const {
+        const int max_tok = mmproj_.loaded() ? mmproj_.cfg.max_merged_tokens : 576;
+        return extract_and_preprocess_images(req, images, max_tok, vision_patch_size(), vision_merge_size());
+    }
     bool ssd_cache_enabled() const { return ssd_store_.enabled(); }
     uint64_t ssd_model_fingerprint() const { return ssd_store_.model_fingerprint(); }
     bool supports_ragged_prefill() const { return false; }
@@ -2544,8 +3298,57 @@ public:
             elastic_decode_policy(), batch_size, requested_k, any_stochastic, max_batch_tokens);
     }
     bool has_draft_model() const { return draft_model_ != nullptr; }
-    template <typename... Args> void clear_slot_vision(Args&&...) {}
-    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    void clear_slot_vision(int slot_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id >= 0 && slot_id < (int)slot_vision_.size()) {
+            slot_vision_[(size_t)slot_id].clear();
+        }
+    }
+    void prepare_slot_vision(int slot_id, const std::vector<PreprocessedImage>& images,
+                             const std::vector<int32_t>& prompt_ids, int32_t image_token_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!mmproj_.loaded()) {
+            throw std::runtime_error("prepare_slot_vision: vision encoder not loaded");
+        }
+        if (slot_id < 0 || slot_id >= (int)slot_vision_.size()) {
+            throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+        }
+        SlotVision& sv = slot_vision_[(size_t)slot_id];
+        sv.clear();
+        if (images.empty()) return;
+
+        std::vector<int32_t> img_positions;
+        for (size_t p = 0; p < prompt_ids.size(); ++p) {
+            if (prompt_ids[p] == image_token_id) img_positions.push_back((int32_t)p);
+        }
+        size_t expected_tokens = 0;
+        for (const auto& img : images) {
+            expected_tokens += (size_t)std::max(0, img.num_tokens());
+        }
+        if (img_positions.size() != expected_tokens) {
+            throw std::runtime_error("prepare_slot_vision: image token count mismatch (prompt has " +
+                                     std::to_string(img_positions.size()) + ", images require " +
+                                     std::to_string(expected_tokens) + ")");
+        }
+
+        const size_t D = (size_t)cfg.hidden_size;
+        sv.embeddings.reserve(expected_tokens * D);
+        std::vector<float> emb;
+        size_t tok_cursor = 0;
+        for (const auto& img : images) {
+            mmproj_.encode_image(img, emb);
+            const size_t n_tok = (size_t)img.num_tokens();
+            if (emb.size() != n_tok * D) {
+                sv.clear();
+                throw std::runtime_error("prepare_slot_vision: encoded image embedding size mismatch");
+            }
+            sv.embeddings.insert(sv.embeddings.end(), emb.begin(), emb.end());
+            for (size_t i = 0; i < n_tok; ++i) {
+                sv.pos_to_idx[img_positions[tok_cursor]] = tok_cursor;
+                ++tok_cursor;
+            }
+        }
+    }
     void set_common_prefix_pages(int) {}
 
     // Persist published RadixPrefixCache blocks (plus F16 sink rows for INT4 KV) to NVMe SSD.
@@ -3319,6 +4122,26 @@ public:
     void shutdown_tp_workers() {}
 
 private:
+    struct SlotVision {
+        std::unordered_map<int32_t, size_t> pos_to_idx;
+        std::vector<float> embeddings;
+        void clear() {
+            pos_to_idx.clear();
+            embeddings.clear();
+        }
+    };
+    GgufMmprojVision mmproj_;
+    std::vector<SlotVision> slot_vision_;
+
+    const float* lookup_slot_vision_unlocked(int slot_id, int32_t pos) const {
+        if (slot_id < 0 || slot_id >= (int)slot_vision_.size()) return nullptr;
+        const SlotVision& sv = slot_vision_[(size_t)slot_id];
+        if (sv.pos_to_idx.empty()) return nullptr;
+        auto it = sv.pos_to_idx.find(pos);
+        if (it == sv.pos_to_idx.end()) return nullptr;
+        return sv.embeddings.data() + it->second * (size_t)cfg.hidden_size;
+    }
+
     struct SlotKv {
         // Private mode: lazily allocated pages of kv_page_tokens positions.
         std::vector<std::unique_ptr<uint8_t[]>> pages;
@@ -4304,6 +5127,28 @@ private:
                     for (size_t s = 1; s <= kSlices; ++s) {
                         const size_t off = (span * s) / (kSlices + 1);
                         h.update(t.data + off, kChunk);
+                    }
+                }
+            }
+        }
+        if (mmproj_.loaded()) {
+            const gguf::GgufFile& mg = mmproj_.gguf_file();
+            add_str("warpgrid-gguf-mmproj-v1");
+            add_u64((uint64_t)mg.file_size());
+            if (mg.file_size() <= kFullHashCap && mg.raw_data() != nullptr) {
+                h.update(mg.raw_data(), mg.file_size());
+            } else {
+                for (const auto& t : mg.tensors()) {
+                    add_str(t.name);
+                    add_u64((uint64_t)t.type);
+                    for (int d = 0; d < 4; ++d) add_u64((uint64_t)t.ne[d]);
+                    add_u64((uint64_t)t.nbytes);
+                    if (!t.data || t.nbytes == 0) continue;
+                    if (t.nbytes <= 65536) {
+                        h.update(t.data, t.nbytes);
+                    } else {
+                        h.update(t.data, 16384);
+                        h.update(t.data + t.nbytes - 16384, 16384);
                     }
                 }
             }
@@ -7160,13 +8005,18 @@ private:
         if (do_embed) {
             for (int t = 0; t < T; ++t) {
                 float* xt = x_.data() + (size_t)t * D;
-                if (tok_embd.fitq) {
-                    dequant_fitq_row(*tok_embd.fitq, toks[t], xt);
+                const float* vis_emb = lookup_slot_vision_unlocked(slots[t], pos[t]);
+                if (vis_emb) {
+                    std::memcpy(xt, vis_emb, (size_t)D * sizeof(float));
                 } else {
-                    gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
-                }
-                if (eff_embed_scale != 1.0f) {
-                    for (int d = 0; d < D; ++d) xt[d] *= eff_embed_scale;
+                    if (tok_embd.fitq) {
+                        dequant_fitq_row(*tok_embd.fitq, toks[t], xt);
+                    } else {
+                        gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), xt, D);
+                    }
+                    if (eff_embed_scale != 1.0f) {
+                        for (int d = 0; d < D; ++d) xt[d] *= eff_embed_scale;
+                    }
                 }
                 rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
                 if (has_local_rope_) rope_local.angles(pos[t], cs_local_.data() + (size_t)t * cfg.rope_dim);

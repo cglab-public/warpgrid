@@ -32,6 +32,7 @@ inline constexpr CliOptionDescriptor kCliOptionDescriptors[] = {
 
     {"model", CliOptionKind::Value, true},
     {"recipe", CliOptionKind::Value, true},
+    {"mmproj", CliOptionKind::Value, true},
     {"chat-template-file", CliOptionKind::Value, true},
     {"served-model-name", CliOptionKind::Value, true},
     {"host", CliOptionKind::Value, true},
