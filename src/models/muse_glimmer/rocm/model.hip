@@ -2143,7 +2143,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
             rocm_prefill_opts_.fused_qkvg &&
             lw.qkvg_proj.fp4 != nullptr &&
             N_qkvg <= I && HD == 128 && !use_pf && !use_fp8 && !use_skv &&
-            !(kvqsa_loaded_ && lw.has_kvqsa) && !(bsa_loaded_ && lw.has_bsa);
+            !(kvqsa_loaded_ && lw.has_kvqsa) && !(bsa_loaded_ && lw.has_bsa && T <= 16);
 
         prof_start();
         if (muse_glimmer_rocm_use_fused_nvfp4_gemv(T)) {
@@ -2211,6 +2211,17 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 d_mlp_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
                 pos_ptr, start_pos, T, Hq, Hkv, HD, lw.kv_cap, lw.rope_theta,
                 cfg.rms_norm_eps, cfg.qk_scale_factor, stream);
+            if (bsa_loaded_ && lw.has_bsa &&
+                l < (int)slots[slot_id].bsa_blk_k.size() && slots[slot_id].bsa_blk_k[l]) {
+                const int bs = block_sparse_cfg.effective_block_size();
+                int b0 = 0, b1 = 0;
+                block_sparse_cfg.completed_block_range(start_pos, T, b0, b1);
+                if (b0 < b1) {
+                    launch_mg_bsa_update_k_summary(
+                        slots[slot_id].k_caches[l], slots[slot_id].bsa_blk_k[l],
+                        b0, b1, Hkv, HD, bs, bsa_max_blocks_, stream);
+                }
+            }
             launch_mg_attn_gated(
                 d_mlp_gate, d_mlp_gate + (Qdim + 2 * KVdim),
                 slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
@@ -2246,7 +2257,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_bsa_scores, d_bsa_sel, T, start_pos, max_pin0, bs, n_sink, n_topk, n_loc, stream);
                 launch_mg_attn_gated_sparse(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
-                    d_bsa_sel, d_attn_out, T, start_pos, Hq, Hkv, HD, bs, n_sel, n_loc, stream);
+                    d_bsa_sel, d_attn_out, T, start_pos, Hq, Hkv, HD, bs, n_sel, n_loc, stream, &attn_splitk);
             } else {
                 launch_mg_attn_gated(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
@@ -2302,7 +2313,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                     d_kvqsa_scores, d_kvqsa_sel, T, start_pos, max_pin0, r, n_sel, n_pin, stream);
                 launch_mg_attn_gated_sparse(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
-                    d_kvqsa_sel, d_attn_out, T, start_pos, Hq, Hkv, HD, r, n_sel, n_pin, stream);
+                    d_kvqsa_sel, d_attn_out, T, start_pos, Hq, Hkv, HD, r, n_sel, n_pin, stream, &attn_splitk);
             } else {
                 launch_mg_attn_gated(
                     d_q, d_gate, slots[slot_id].k_caches[l], slots[slot_id].v_caches[l],
