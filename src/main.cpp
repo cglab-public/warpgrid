@@ -4727,6 +4727,7 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_ROCM)
             mgmodel.use_hip_graph = mg_opts.use_hip_graph;
             mgmodel.kv_int2 = kv_int2;
+            mgmodel.max_chunk_explicit = max_chunk_explicit;
 #elif !defined(WARPGRID_METAL)
             mgmodel.use_cuda_graph = mg_opts.use_cuda_graph;
 #endif

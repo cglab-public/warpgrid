@@ -394,6 +394,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     MG_CHECK_HIP(hipGetDevice(&dev));
     hipDeviceProp_t prop{};
     MG_CHECK_HIP(hipGetDeviceProperties(&prop, dev));
+    if (!max_chunk_explicit && max_batch_tokens == 2048 &&
+        std::strncmp(prop.gcnArchName, "gfx950", 6) == 0 &&
+        prop.totalGlobalMem >= (96ull << 30)) {
+        max_batch_tokens = 4096;
+    }
     gpu_name_ = prop.name;
     vram_total_mib_ = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
     unified_memory_ = (prop.integrated != 0);
@@ -685,7 +690,22 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         (size_t)std::max(I, D) * (size_t)std::max(I, D),
         std::max((size_t)(2 * Qdim + 2 * KVdim) * (size_t)D, (size_t)(2 * I) * (size_t)D));
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
-    splitk_scratch_floats = (unified_memory_ ? 64u : 256u) * (size_t)std::max(I, D);
+    if (hipblas && d_dequant_scratch && d_norm && d_mlp_gate) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        (void)hipblasGemmEx(
+            hipblas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            16, 16, 16,
+            &alpha,
+            d_dequant_scratch, HIP_R_16BF, 16,
+            d_norm, HIP_R_16BF, 16,
+            &beta,
+            d_mlp_gate, HIP_R_16BF, 16,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    }
+    const size_t min_sk_mult = unified_memory_ ? 64u : 256u;
+    const size_t slot_sk_mult = (size_t)std::max(1, max_slots) * 16u;
+    splitk_scratch_floats = std::max(min_sk_mult, slot_sk_mult) * (size_t)std::max(I, D);
     d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
     attn_splitk.max_T = std::max(kMgAttnSplitkMaxT, max_slots);
     attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;

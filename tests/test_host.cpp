@@ -36886,6 +36886,15 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(16, 202048, 6656, 256), 1);
         EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(6656, 19968, 8, 256), 2);
         EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(6656, 4096, 8, 256), 1);
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_cdna_mfma_nvfp4(32, 6656, 6656, true));
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_cdna_mfma_nvfp4(64, 19968, 6656, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_cdna_mfma_nvfp4(65, 6656, 6656, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_cdna_mfma_nvfp4(32, 6656, 6656, false));
+        EXPECT_EQ(ink::muse_glimmer_rocm_cdna_mfma_split_k(16, 6656, 19968, 256), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_cdna_mfma_split_k(32, 6656, 19968, 256), 8);
+        EXPECT_EQ(ink::muse_glimmer_rocm_cdna_mfma_split_k(64, 6656, 19968, 256), 4);
+        EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_cdna_batch_attn(64, 32, 2, 128, true));
+        EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_cdna_batch_attn(65, 32, 2, 128, true));
     });
     run_test("muse_glimmer_gqa_splitk_batch_and_single_dispatch", []() {
         EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(1, 32, 2, 128));
