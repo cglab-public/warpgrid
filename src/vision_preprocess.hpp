@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -1172,24 +1174,32 @@ inline void deepseek_plan_image_grid(
     }
 }
 
-inline bool decode_and_preprocess_deepseek_image(
-    const std::string& data_url,
+inline void preprocess_deepseek_rgb(
+    const uint8_t* rgb,
+    int src_w,
+    int src_h,
+    uint64_t content_hash,
     PreprocessedImage& out,
     const DeepSeekVisionPreprocessSpec& spec = {})
 {
-    std::vector<uint8_t> encoded;
-    std::vector<uint8_t> rgb;
-    int src_w = 0, src_h = 0;
-    if (!decode_data_url_rgb(data_url, encoded, rgb, src_w, src_h)) return false;
-
     int n_llm_h = 0, n_llm_w = 0, dst_h = 0, dst_w = 0;
     deepseek_plan_image_grid(src_w, src_h, spec, n_llm_h, n_llm_w, dst_h, dst_w);
 
     const int p = std::max(1, spec.patch_size);
     const int n_vit_h = dst_h / p;
     const int n_vit_w = dst_w / p;
-    const float pad_val = (127.0f * (2.0f / 255.0f)) - 1.0f;
-    std::vector<float> canvas(static_cast<size_t>(dst_h) * dst_w * 3, pad_val);
+    const int pp = p * p;
+    const int feat = 3 * pp;
+    const float kNormScale = 2.0f / 255.0f;
+    const float pad_val = (127.0f * kNormScale) - 1.0f;
+
+    out.grid_h = n_llm_h;
+    out.grid_w = n_llm_w;
+    out.vit_grid_h = n_vit_h;
+    out.vit_grid_w = n_vit_w;
+    out.total_tokens = deepseek_num_image_tokens(n_llm_h, n_llm_w);
+    out.content_hash = content_hash;
+    out.patches_f32.assign(static_cast<size_t>(n_vit_h) * n_vit_w * feat, pad_val);
 
     bool stretch = (spec.max_wh_ratio > 0 && src_w >= spec.max_wh_ratio * src_h);
     int fit_w = dst_w;
@@ -1204,58 +1214,83 @@ inline bool decode_and_preprocess_deepseek_image(
         off_y = (dst_h - fit_h) / 2;
     }
 
-    float scale_y = static_cast<float>(src_h) / static_cast<float>(fit_h);
-    float scale_x = static_cast<float>(src_w) / static_cast<float>(fit_w);
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(fit_h);
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(fit_w);
+    const float max_sx = static_cast<float>(src_w - 1);
+    const float max_sy = static_cast<float>(src_h - 1);
+
+    std::vector<int> x0_tbl(static_cast<size_t>(fit_w));
+    std::vector<int> x1_tbl(static_cast<size_t>(fit_w));
+    std::vector<float> wx0_tbl(static_cast<size_t>(fit_w));
+    std::vector<float> wx1_tbl(static_cast<size_t>(fit_w));
+    std::vector<size_t> col_off_tbl(static_cast<size_t>(fit_w));
+    for (int x = 0; x < fit_w; ++x) {
+        float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+        sx = std::max(0.0f, std::min(sx, max_sx));
+        int x0 = static_cast<int>(std::floor(sx));
+        int x1 = std::min(x0 + 1, src_w - 1);
+        float wx1 = sx - static_cast<float>(x0);
+        x0_tbl[static_cast<size_t>(x)] = x0 * 3;
+        x1_tbl[static_cast<size_t>(x)] = x1 * 3;
+        wx0_tbl[static_cast<size_t>(x)] = 1.0f - wx1;
+        wx1_tbl[static_cast<size_t>(x)] = wx1;
+        int ix = x + off_x;
+        int px = ix / p;
+        int dx = ix - px * p;
+        col_off_tbl[static_cast<size_t>(x)] = static_cast<size_t>(px) * feat + static_cast<size_t>(dx);
+    }
+
+    float* patches_base = out.patches_f32.data();
+    const size_t src_row_stride = static_cast<size_t>(src_w) * 3;
     for (int y = 0; y < fit_h; ++y) {
         float sy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
-        sy = std::max(0.0f, std::min(sy, static_cast<float>(src_h - 1)));
+        sy = std::max(0.0f, std::min(sy, max_sy));
         int y0 = static_cast<int>(std::floor(sy));
         int y1 = std::min(y0 + 1, src_h - 1);
         float wy1 = sy - static_cast<float>(y0);
         float wy0 = 1.0f - wy1;
+
+        const unsigned char* row0 = rgb + static_cast<size_t>(y0) * src_row_stride;
+        const unsigned char* row1 = rgb + static_cast<size_t>(y1) * src_row_stride;
+        int iy = y + off_y;
+        int py = iy / p;
+        int dy = iy - py * p;
+        float* patch_row_base = patches_base + (static_cast<size_t>(py) * n_vit_w) * feat + static_cast<size_t>(dy) * p;
+
         for (int x = 0; x < fit_w; ++x) {
-            float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
-            sx = std::max(0.0f, std::min(sx, static_cast<float>(src_w - 1)));
-            int x0 = static_cast<int>(std::floor(sx));
-            int x1 = std::min(x0 + 1, src_w - 1);
-            float wx1 = sx - static_cast<float>(x0);
-            float wx0 = 1.0f - wx1;
-
-            const unsigned char* p00 = rgb.data() + (static_cast<size_t>(y0) * src_w + x0) * 3;
-            const unsigned char* p01 = rgb.data() + (static_cast<size_t>(y0) * src_w + x1) * 3;
-            const unsigned char* p10 = rgb.data() + (static_cast<size_t>(y1) * src_w + x0) * 3;
-            const unsigned char* p11 = rgb.data() + (static_cast<size_t>(y1) * src_w + x1) * 3;
-            float* dst = canvas.data() + (static_cast<size_t>(y + off_y) * dst_w + (x + off_x)) * 3;
-            for (int c = 0; c < 3; ++c) {
-                float v = wy0 * (wx0 * p00[c] + wx1 * p01[c]) + wy1 * (wx0 * p10[c] + wx1 * p11[c]);
-                dst[c] = (v * (2.0f / 255.0f)) - 1.0f;
-            }
+            const int o0 = x0_tbl[static_cast<size_t>(x)];
+            const int o1 = x1_tbl[static_cast<size_t>(x)];
+            const float wx0 = wx0_tbl[static_cast<size_t>(x)];
+            const float wx1 = wx1_tbl[static_cast<size_t>(x)];
+            const unsigned char* p00 = row0 + o0;
+            const unsigned char* p01 = row0 + o1;
+            const unsigned char* p10 = row1 + o0;
+            const unsigned char* p11 = row1 + o1;
+            float* dst = patch_row_base + col_off_tbl[static_cast<size_t>(x)];
+            const float v0 = wy0 * (wx0 * p00[0] + wx1 * p01[0]) + wy1 * (wx0 * p10[0] + wx1 * p11[0]);
+            const float v1 = wy0 * (wx0 * p00[1] + wx1 * p01[1]) + wy1 * (wx0 * p10[1] + wx1 * p11[1]);
+            const float v2 = wy0 * (wx0 * p00[2] + wx1 * p01[2]) + wy1 * (wx0 * p10[2] + wx1 * p11[2]);
+            dst[0] = (v0 * kNormScale) - 1.0f;
+            dst[pp] = (v1 * kNormScale) - 1.0f;
+            dst[2 * pp] = (v2 * kNormScale) - 1.0f;
         }
     }
+}
 
-    const int feat = 3 * p * p;
-    out.grid_h = n_llm_h;
-    out.grid_w = n_llm_w;
-    out.vit_grid_h = n_vit_h;
-    out.vit_grid_w = n_vit_w;
-    out.total_tokens = deepseek_num_image_tokens(n_llm_h, n_llm_w);
-    out.content_hash = hash_image_content(n_llm_h, n_llm_w, encoded);
-    out.patches_f32.resize(static_cast<size_t>(n_vit_h) * n_vit_w * feat);
-    for (int py = 0; py < n_vit_h; ++py) {
-        for (int px = 0; px < n_vit_w; ++px) {
-            float* dst = out.patches_f32.data() + (static_cast<size_t>(py) * n_vit_w + px) * feat;
-            for (int c = 0; c < 3; ++c) {
-                float* dst_c = dst + static_cast<size_t>(c) * p * p;
-                for (int dy = 0; dy < p; ++dy) {
-                    int iy = py * p + dy;
-                    for (int dx = 0; dx < p; ++dx) {
-                        int ix = px * p + dx;
-                        dst_c[dy * p + dx] = canvas[(static_cast<size_t>(iy) * dst_w + ix) * 3 + c];
-                    }
-                }
-            }
-        }
-    }
+inline bool decode_and_preprocess_deepseek_image(
+    const std::string& data_url,
+    PreprocessedImage& out,
+    const DeepSeekVisionPreprocessSpec& spec = {})
+{
+    std::vector<uint8_t> encoded;
+    std::vector<uint8_t> rgb;
+    int src_w = 0, src_h = 0;
+    if (!decode_data_url_rgb(data_url, encoded, rgb, src_w, src_h)) return false;
+
+    int n_llm_h = 0, n_llm_w = 0, dst_h = 0, dst_w = 0;
+    deepseek_plan_image_grid(src_w, src_h, spec, n_llm_h, n_llm_w, dst_h, dst_w);
+    const uint64_t chash = hash_image_content(n_llm_h, n_llm_w, encoded);
+    preprocess_deepseek_rgb(rgb.data(), src_w, src_h, chash, out, spec);
     return true;
 }
 
@@ -1497,13 +1532,38 @@ inline bool extract_and_preprocess_deepseek_images(
     images.clear();
     std::vector<std::string> urls;
     if (!extract_openai_image_urls(req, urls)) return false;
-    images.reserve(urls.size());
-    for (const auto& url : urls) {
-        PreprocessedImage img;
-        if (!decode_and_preprocess_deepseek_image(url, img, spec)) return false;
-        images.push_back(std::move(img));
+    const size_t n = urls.size();
+    if (n <= 1) {
+        images.reserve(n);
+        for (const auto& url : urls) {
+            PreprocessedImage img;
+            if (!decode_and_preprocess_deepseek_image(url, img, spec)) return false;
+            images.push_back(std::move(img));
+        }
+        return true;
     }
-    return true;
+
+    images.resize(n);
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t n_workers = std::min(n, hw);
+    std::vector<std::future<bool>> futs;
+    futs.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+        futs.push_back(std::async(std::launch::async, [&, w, n_workers, n]() {
+            for (size_t i = w; i < n; i += n_workers) {
+                if (!decode_and_preprocess_deepseek_image(urls[i], images[i], spec)) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+    }
+    bool ok = true;
+    for (auto& f : futs) {
+        if (!f.get()) ok = false;
+    }
+    if (!ok) images.clear();
+    return ok;
 }
 
 }

@@ -26459,6 +26459,142 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(img.patches_f32[2 * 14 * 14] < -0.9f);
     });
 
+    run_test("deepseek_vision_1280x720_preprocess_and_multi_image_parity", [] {
+        ink::DeepSeekVisionPreprocessSpec spec{};
+        int nh = 0, nw = 0, bh = 0, bw = 0;
+        ink::deepseek_plan_image_grid(1280, 720, spec, nh, nw, bh, bw);
+        EXPECT_EQ(bw, 1288);
+        EXPECT_EQ(bh, 728);
+        EXPECT_EQ(nw, 31);
+        EXPECT_EQ(nh, 18);
+        EXPECT_EQ(bw / spec.patch_size, 92);
+        EXPECT_EQ(bh / spec.patch_size, 52);
+        EXPECT_EQ(ink::deepseek_num_image_tokens(nh, nw), 578);
+        EXPECT_EQ(3 * ink::deepseek_num_image_tokens(nh, nw), 1734);
+
+        auto reference_preprocess_rgb = [](const uint8_t* rgb, int src_w, int src_h,
+                                           const ink::DeepSeekVisionPreprocessSpec& sp) {
+            int n_llm_h = 0, n_llm_w = 0, dst_h = 0, dst_w = 0;
+            ink::deepseek_plan_image_grid(src_w, src_h, sp, n_llm_h, n_llm_w, dst_h, dst_w);
+            const int p = std::max(1, sp.patch_size);
+            const int n_vit_h = dst_h / p;
+            const int n_vit_w = dst_w / p;
+            const float pad_val = (127.0f * (2.0f / 255.0f)) - 1.0f;
+            std::vector<float> canvas(static_cast<size_t>(dst_h) * dst_w * 3, pad_val);
+            bool stretch = (sp.max_wh_ratio > 0 && src_w >= sp.max_wh_ratio * src_h);
+            int fit_w = dst_w, fit_h = dst_h, off_x = 0, off_y = 0;
+            if (!stretch) {
+                double scale = std::min(static_cast<double>(dst_w) / src_w, static_cast<double>(dst_h) / src_h);
+                fit_w = std::max(1, std::min(dst_w, static_cast<int>(std::lround(src_w * scale))));
+                fit_h = std::max(1, std::min(dst_h, static_cast<int>(std::lround(src_h * scale))));
+                off_x = (dst_w - fit_w) / 2;
+                off_y = (dst_h - fit_h) / 2;
+            }
+            float scale_y = static_cast<float>(src_h) / static_cast<float>(fit_h);
+            float scale_x = static_cast<float>(src_w) / static_cast<float>(fit_w);
+            for (int y = 0; y < fit_h; ++y) {
+                float sy = std::max(0.0f, std::min((static_cast<float>(y) + 0.5f) * scale_y - 0.5f, static_cast<float>(src_h - 1)));
+                int y0 = static_cast<int>(std::floor(sy));
+                int y1 = std::min(y0 + 1, src_h - 1);
+                float wy1 = sy - static_cast<float>(y0);
+                float wy0 = 1.0f - wy1;
+                for (int x = 0; x < fit_w; ++x) {
+                    float sx = std::max(0.0f, std::min((static_cast<float>(x) + 0.5f) * scale_x - 0.5f, static_cast<float>(src_w - 1)));
+                    int x0 = static_cast<int>(std::floor(sx));
+                    int x1 = std::min(x0 + 1, src_w - 1);
+                    float wx1 = sx - static_cast<float>(x0);
+                    float wx0 = 1.0f - wx1;
+                    const uint8_t* p00 = rgb + (static_cast<size_t>(y0) * src_w + x0) * 3;
+                    const uint8_t* p01 = rgb + (static_cast<size_t>(y0) * src_w + x1) * 3;
+                    const uint8_t* p10 = rgb + (static_cast<size_t>(y1) * src_w + x0) * 3;
+                    const uint8_t* p11 = rgb + (static_cast<size_t>(y1) * src_w + x1) * 3;
+                    float* dst = canvas.data() + (static_cast<size_t>(y + off_y) * dst_w + (x + off_x)) * 3;
+                    for (int c = 0; c < 3; ++c) {
+                        float v = wy0 * (wx0 * p00[c] + wx1 * p01[c]) + wy1 * (wx0 * p10[c] + wx1 * p11[c]);
+                        dst[c] = (v * (2.0f / 255.0f)) - 1.0f;
+                    }
+                }
+            }
+            const int feat = 3 * p * p;
+            std::vector<float> patches(static_cast<size_t>(n_vit_h) * n_vit_w * feat);
+            for (int py = 0; py < n_vit_h; ++py) {
+                for (int px = 0; px < n_vit_w; ++px) {
+                    float* dst = patches.data() + (static_cast<size_t>(py) * n_vit_w + px) * feat;
+                    for (int c = 0; c < 3; ++c) {
+                        float* dst_c = dst + static_cast<size_t>(c) * p * p;
+                        for (int dy = 0; dy < p; ++dy) {
+                            int iy = py * p + dy;
+                            for (int dx = 0; dx < p; ++dx) {
+                                int ix = px * p + dx;
+                                dst_c[dy * p + dx] = canvas[(static_cast<size_t>(iy) * dst_w + ix) * 3 + c];
+                            }
+                        }
+                    }
+                }
+            }
+            return patches;
+        };
+
+        struct Case { int w; int h; int max_wh; };
+        const Case cases[] = {
+            {1280, 720, 0},
+            {544, 544, 0},
+            {100, 300, 0},
+            {300, 100, 0},
+            {800, 100, 4}
+        };
+        for (const auto& cs : cases) {
+            ink::DeepSeekVisionPreprocessSpec sp{};
+            sp.max_wh_ratio = cs.max_wh;
+            std::vector<uint8_t> rgb(static_cast<size_t>(cs.w) * cs.h * 3);
+            for (int y = 0; y < cs.h; ++y) {
+                for (int x = 0; x < cs.w; ++x) {
+                    size_t idx = (static_cast<size_t>(y) * cs.w + x) * 3;
+                    rgb[idx + 0] = static_cast<uint8_t>((x * 7 + y * 3) & 255);
+                    rgb[idx + 1] = static_cast<uint8_t>((x * 11 + y * 5 + 41) & 255);
+                    rgb[idx + 2] = static_cast<uint8_t>((x * 13 + y * 17 + 97) & 255);
+                }
+            }
+            ink::PreprocessedImage fast_img;
+            ink::preprocess_deepseek_rgb(rgb.data(), cs.w, cs.h, 0x1234ULL, fast_img, sp);
+            auto ref_patches = reference_preprocess_rgb(rgb.data(), cs.w, cs.h, sp);
+            EXPECT_EQ(fast_img.patches_f32.size(), ref_patches.size());
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < ref_patches.size(); ++i) {
+                float d = std::fabs(fast_img.patches_f32[i] - ref_patches[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            EXPECT_TRUE(max_diff <= 1e-6f);
+        }
+
+        const std::string png_red =
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        const std::string png_green =
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC";
+        const std::string png_blue =
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPjPAAEDAQB8c0r/AAAAAElFTkSuQmCC";
+        auto multi_req = json::parse(std::string(R"({"messages":[{"role":"user","content":[)") +
+            R"({"type":"image_url","image_url":{"url":")" + png_red + R"("}},)" +
+            R"({"type":"image_url","image_url":{"url":")" + png_green + R"("}},)" +
+            R"({"type":"image_url","image_url":{"url":")" + png_blue + R"("}})" +
+            R"(]}]})");
+        std::vector<ink::PreprocessedImage> batch_imgs;
+        EXPECT_TRUE(ink::extract_and_preprocess_deepseek_images(multi_req, batch_imgs, spec));
+        EXPECT_EQ(batch_imgs.size(), 3u);
+        const std::string urls[3] = {png_red, png_green, png_blue};
+        for (int k = 0; k < 3; ++k) {
+            ink::PreprocessedImage seq_img;
+            EXPECT_TRUE(ink::decode_and_preprocess_deepseek_image(urls[k], seq_img, spec));
+            EXPECT_EQ(batch_imgs[(size_t)k].grid_h, seq_img.grid_h);
+            EXPECT_EQ(batch_imgs[(size_t)k].grid_w, seq_img.grid_w);
+            EXPECT_EQ(batch_imgs[(size_t)k].content_hash, seq_img.content_hash);
+            EXPECT_EQ(batch_imgs[(size_t)k].patches_f32, seq_img.patches_f32);
+        }
+    });
+
     run_test("deepseek_vision_chat_token_expansion", [] {
         ink::Tokenizer tok;
         std::vector<std::string> vocab;

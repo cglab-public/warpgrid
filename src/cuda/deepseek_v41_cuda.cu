@@ -479,6 +479,98 @@ struct DeepSeekV41Model::Impl {
             b_hidden, sv.d_embeds_bf16, sv.d_positions, sv.n_tokens, start_pos, T, text_D);
     }
 
+    struct CudaVisionScratch {
+        float* d_patches = nullptr;
+        float* d_x = nullptr;
+        float* d_norm = nullptr;
+        float* d_q = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_qkv = nullptr;
+        float* d_attn = nullptr;
+        float* d_proj = nullptr;
+        float* d_gate = nullptr;
+        float* d_up = nullptr;
+        float* d_w1 = nullptr;
+        float* d_act = nullptr;
+        float* d_unfold = nullptr;
+        float* d_al1 = nullptr;
+        float* d_al2 = nullptr;
+        float* d_xh = nullptr;
+        size_t cap_patches = 0;
+        size_t cap_sd = 0;
+        size_t cap_qkv = 0;
+        size_t cap_si = 0;
+        size_t cap_w1 = 0;
+        size_t cap_unfold = 0;
+        size_t cap_al = 0;
+        size_t cap_xh = 0;
+
+        static void ensure_buf(float*& ptr, size_t& cap, size_t need) {
+            if (need <= cap) return;
+            if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
+            cuda_check(cudaMalloc(&ptr, need * sizeof(float)), "ds_vision_scratch");
+            cap = need;
+        }
+
+        void ensure(int S, int M_llm, int D, int inter, int text_D, int feat, int unfold_dim,
+                    size_t xh_elems, bool need_qkv, bool need_w1) {
+            const size_t sd = (size_t)S * (size_t)D;
+            const size_t si = (size_t)S * (size_t)inter;
+            const size_t al = (size_t)M_llm * (size_t)text_D;
+            ensure_buf(d_patches, cap_patches, (size_t)S * (size_t)feat);
+            if (sd > cap_sd) {
+                cap_sd = 0;
+                auto realloc_sd = [&](float*& p) {
+                    if (p) { cudaFree(p); p = nullptr; }
+                    cuda_check(cudaMalloc(&p, sd * sizeof(float)), "ds_vision_scratch_sd");
+                };
+                realloc_sd(d_x);
+                realloc_sd(d_norm);
+                realloc_sd(d_q);
+                realloc_sd(d_k);
+                realloc_sd(d_v);
+                realloc_sd(d_attn);
+                realloc_sd(d_proj);
+                cap_sd = sd;
+            }
+            if (si > cap_si) {
+                cap_si = 0;
+                auto realloc_si = [&](float*& p) {
+                    if (p) { cudaFree(p); p = nullptr; }
+                    cuda_check(cudaMalloc(&p, si * sizeof(float)), "ds_vision_scratch_si");
+                };
+                realloc_si(d_gate);
+                realloc_si(d_up);
+                realloc_si(d_act);
+                cap_si = si;
+            }
+            ensure_buf(d_unfold, cap_unfold, (size_t)M_llm * (size_t)unfold_dim);
+            if (al > cap_al) {
+                cap_al = 0;
+                auto realloc_al = [&](float*& p) {
+                    if (p) { cudaFree(p); p = nullptr; }
+                    cuda_check(cudaMalloc(&p, al * sizeof(float)), "ds_vision_scratch_al");
+                };
+                realloc_al(d_al1);
+                realloc_al(d_al2);
+                cap_al = al;
+            }
+            ensure_buf(d_xh, cap_xh, xh_elems);
+            if (need_qkv) ensure_buf(d_qkv, cap_qkv, (size_t)S * (size_t)(3 * D));
+            if (need_w1) ensure_buf(d_w1, cap_w1, (size_t)S * (size_t)(2 * inter));
+        }
+
+        void release() {
+            auto f = [](float*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            f(d_patches); f(d_x); f(d_norm); f(d_q); f(d_k); f(d_v); f(d_qkv);
+            f(d_attn); f(d_proj); f(d_gate); f(d_up); f(d_w1); f(d_act);
+            f(d_unfold); f(d_al1); f(d_al2); f(d_xh);
+            cap_patches = cap_sd = cap_qkv = cap_si = cap_w1 = cap_unfold = cap_al = cap_xh = 0;
+        }
+    };
+    CudaVisionScratch vision_scratch;
+
     void encode_vision_image(const PreprocessedImage& img, uint16_t* d_out_bf16) {
         if (!vision.loaded) throw std::runtime_error("DeepSeek vision encoder not loaded");
         const int n_vit_h = img.vit_grid_h > 0 ? img.vit_grid_h : (img.grid_h * vision.downsample_ratio);
@@ -500,40 +592,17 @@ struct DeepSeekV41Model::Impl {
             (size_t)M_llm * (size_t)text_D
         });
 
-        struct TempBuf {
-            float* ptr = nullptr;
-            void alloc(size_t n) { cuda_check(cudaMalloc(&ptr, n * sizeof(float)), "ds_vision_tmp"); }
-            ~TempBuf() { if (ptr) cudaFree(ptr); }
-        };
-        TempBuf d_patches, d_x, d_norm, d_q, d_k, d_v, d_qkv, d_attn, d_proj;
-        TempBuf d_gate, d_up, d_w1, d_act, d_unfold, d_al1, d_al2, d_xh;
-        d_patches.alloc((size_t)S * (size_t)feat);
-        d_x.alloc((size_t)S * (size_t)D);
-        d_norm.alloc((size_t)S * (size_t)D);
-        d_q.alloc((size_t)S * (size_t)D);
-        d_k.alloc((size_t)S * (size_t)D);
-        d_v.alloc((size_t)S * (size_t)D);
-        d_attn.alloc((size_t)S * (size_t)D);
-        d_proj.alloc((size_t)S * (size_t)D);
-        d_gate.alloc((size_t)S * (size_t)inter);
-        d_up.alloc((size_t)S * (size_t)inter);
-        d_act.alloc((size_t)S * (size_t)inter);
-        d_unfold.alloc((size_t)M_llm * (size_t)unfold_dim);
-        d_al1.alloc((size_t)M_llm * (size_t)text_D);
-        d_al2.alloc((size_t)M_llm * (size_t)text_D);
-        d_xh.alloc(xh_elems);
-
         bool need_qkv = false, need_w1 = false;
         for (const auto& blk : vision.blocks) {
             if (!blk.split_qkv) need_qkv = true;
             if (!blk.split_mlp) need_w1 = true;
         }
-        if (need_qkv) d_qkv.alloc((size_t)S * (size_t)(3 * D));
-        if (need_w1) d_w1.alloc((size_t)S * (size_t)(2 * inter));
+        vision_scratch.ensure(S, M_llm, D, inter, text_D, feat, unfold_dim, xh_elems, need_qkv, need_w1);
+        auto& vs = vision_scratch;
 
         auto vis_linear = [&](const CudaWeightBuf& w, const float* x, float* y, uint32_t M) {
             if (w.is_exl3()) {
-                cuda_exl3::launch_exl3_gemv(x, w.ptr, w.exl3_suh, w.exl3_svh, d_xh.ptr, y,
+                cuda_exl3::launch_exl3_gemv(x, w.ptr, w.exl3_suh, w.exl3_svh, vs.d_xh, y,
                                             M, w.rows, w.cols, w.exl3_bits, stream, w.exl3_n_major);
             } else {
                 run_linear(w, x, y, M);
@@ -546,77 +615,70 @@ struct DeepSeekV41Model::Impl {
             cuda_ds_vision::ds_vision_add_bias_kernel<<<blocks, 256, 0, stream>>>(x, b, M, N);
         };
 
-        cuda_check(cudaMemcpyAsync(d_patches.ptr, img.patches_f32.data(),
+        cuda_check(cudaMemcpyAsync(vs.d_patches, img.patches_f32.data(),
                                    (size_t)S * (size_t)feat * sizeof(float),
                                    cudaMemcpyHostToDevice, stream), "ds_vision_patches_h2d");
-        vis_linear(vision.patch_embed_w, d_patches.ptr, d_x.ptr, (uint32_t)S);
-        add_bias(d_x.ptr, vision.patch_embed_b, S, D);
+        vis_linear(vision.patch_embed_w, vs.d_patches, vs.d_x, (uint32_t)S);
+        add_bias(vs.d_x, vision.patch_embed_b, S, D);
 
         const int sd_blocks = (int)(((int64_t)S * D + 255) / 256);
         const int si_blocks = (int)(((int64_t)S * inter + 255) / 256);
         for (int i = 0; i < vision.num_layers; ++i) {
             const auto& blk = vision.blocks[(size_t)i];
             cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
-                d_x.ptr, blk.norm1_w, d_norm.ptr, S, D, 1e-6f);
+                vs.d_x, blk.norm1_w, vs.d_norm, S, D, 1e-6f);
             if (blk.split_qkv) {
-                vis_linear(blk.q_proj, d_norm.ptr, d_q.ptr, (uint32_t)S);
-                vis_linear(blk.k_proj, d_norm.ptr, d_k.ptr, (uint32_t)S);
-                vis_linear(blk.v_proj, d_norm.ptr, d_v.ptr, (uint32_t)S);
-                add_bias(d_q.ptr, blk.q_bias, S, D);
-                add_bias(d_k.ptr, blk.k_bias, S, D);
-                add_bias(d_v.ptr, blk.v_bias, S, D);
+                vis_linear(blk.q_proj, vs.d_norm, vs.d_q, (uint32_t)S);
+                vis_linear(blk.k_proj, vs.d_norm, vs.d_k, (uint32_t)S);
+                vis_linear(blk.v_proj, vs.d_norm, vs.d_v, (uint32_t)S);
+                add_bias(vs.d_q, blk.q_bias, S, D);
+                add_bias(vs.d_k, blk.k_bias, S, D);
+                add_bias(vs.d_v, blk.v_bias, S, D);
             } else {
-                vis_linear(blk.wqkv, d_norm.ptr, d_qkv.ptr, (uint32_t)S);
+                vis_linear(blk.wqkv, vs.d_norm, vs.d_qkv, (uint32_t)S);
                 cuda_ds_vision::ds_vision_split_qkv_add_bias_kernel<<<sd_blocks, 256, 0, stream>>>(
-                    d_qkv.ptr, blk.wqkv_bias, d_q.ptr, d_k.ptr, d_v.ptr, S, D);
+                    vs.d_qkv, blk.wqkv_bias, vs.d_q, vs.d_k, vs.d_v, S, D);
             }
             cuda_ds_vision::ds_vision_2d_rope_kernel<<<dim3(vision.num_heads, S), vision.head_dim >> 1, 0, stream>>>(
-                d_q.ptr, d_k.ptr, n_vit_h, n_vit_w, vision.num_heads, vision.head_dim, vision.rope_theta);
-            if (vision.head_dim == 64) {
-                const int q_tiles = (S + 63) / 64;
-                cuda_ds_vision::ds_vision_bidir_attn_tiled_kernel<<<dim3(vision.num_heads, q_tiles), 256, 0, stream>>>(
-                    d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
-            } else {
-                cuda_ds_vision::ds_vision_bidir_attn_kernel<<<dim3(vision.num_heads, S), vision.head_dim, 0, stream>>>(
-                    d_q.ptr, d_k.ptr, d_v.ptr, d_attn.ptr, S, vision.num_heads, vision.head_dim);
-            }
-            vis_linear(blk.wo, d_attn.ptr, d_proj.ptr, (uint32_t)S);
+                vs.d_q, vs.d_k, n_vit_h, n_vit_w, vision.num_heads, vision.head_dim, vision.rope_theta);
+            cuda_ds_vision::launch_ds_vision_bidir_attn(
+                vs.d_q, vs.d_k, vs.d_v, vs.d_attn, S, vision.num_heads, vision.head_dim, stream);
+            vis_linear(blk.wo, vs.d_attn, vs.d_proj, (uint32_t)S);
             cuda_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
-                d_x.ptr, d_proj.ptr, blk.wo_bias, S, D);
+                vs.d_x, vs.d_proj, blk.wo_bias, S, D);
 
             cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
-                d_x.ptr, blk.norm2_w, d_norm.ptr, S, D, 1e-6f);
+                vs.d_x, blk.norm2_w, vs.d_norm, S, D, 1e-6f);
             if (blk.split_mlp) {
-                vis_linear(blk.gate_proj, d_norm.ptr, d_gate.ptr, (uint32_t)S);
-                vis_linear(blk.up_proj, d_norm.ptr, d_up.ptr, (uint32_t)S);
+                vis_linear(blk.gate_proj, vs.d_norm, vs.d_gate, (uint32_t)S);
+                vis_linear(blk.up_proj, vs.d_norm, vs.d_up, (uint32_t)S);
                 cuda_ds_vision::ds_vision_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
-                    d_gate.ptr, d_up.ptr, d_act.ptr, (int64_t)S * inter);
+                    vs.d_gate, vs.d_up, vs.d_act, (int64_t)S * inter);
             } else {
-                vis_linear(blk.w1, d_norm.ptr, d_w1.ptr, (uint32_t)S);
+                vis_linear(blk.w1, vs.d_norm, vs.d_w1, (uint32_t)S);
                 cuda_ds_vision::ds_vision_fused_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
-                    d_w1.ptr, d_act.ptr, S, inter);
+                    vs.d_w1, vs.d_act, S, inter);
             }
-            vis_linear(blk.w2, d_act.ptr, d_proj.ptr, (uint32_t)S);
+            vis_linear(blk.w2, vs.d_act, vs.d_proj, (uint32_t)S);
             cuda_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
-                d_x.ptr, d_proj.ptr, nullptr, S, D);
+                vs.d_x, vs.d_proj, nullptr, S, D);
         }
 
         cuda_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
-            d_x.ptr, vision.norm_w, d_norm.ptr, S, D, 1e-6f);
+            vs.d_x, vision.norm_w, vs.d_norm, S, D, 1e-6f);
         cuda_ds_vision::ds_vision_aligner_unfold_kernel<<<M_llm, 256, 0, stream>>>(
-            d_norm.ptr, d_unfold.ptr, n_vit_h, n_vit_w, n_llm_h, n_llm_w, r, D);
-        vis_linear(vision.aligner_w1, d_unfold.ptr, d_al1.ptr, (uint32_t)M_llm);
+            vs.d_norm, vs.d_unfold, n_vit_h, n_vit_w, n_llm_h, n_llm_w, r, D);
+        vis_linear(vision.aligner_w1, vs.d_unfold, vs.d_al1, (uint32_t)M_llm);
         int al_blocks = (int)(((int64_t)M_llm * text_D + 255) / 256);
         cuda_ds_vision::ds_vision_bias_gelu_kernel<<<al_blocks, 256, 0, stream>>>(
-            d_al1.ptr, vision.aligner_b1, M_llm, text_D);
-        vis_linear(vision.aligner_w2, d_al1.ptr, d_al2.ptr, (uint32_t)M_llm);
-        add_bias(d_al2.ptr, vision.aligner_b2, M_llm, text_D);
+            vs.d_al1, vision.aligner_b1, M_llm, text_D);
+        vis_linear(vision.aligner_w2, vs.d_al1, vs.d_al2, (uint32_t)M_llm);
+        add_bias(vs.d_al2, vision.aligner_b2, M_llm, text_D);
 
         int span_rows = deepseek_num_image_tokens(n_llm_h, n_llm_w);
         cuda_ds_vision::ds_vision_assemble_span_bf16_kernel<<<span_rows, 256, 0, stream>>>(
-            d_al2.ptr, vision.image_start, vision.image_newline, vision.image_end,
+            vs.d_al2, vision.image_start, vision.image_newline, vision.image_end,
             d_out_bf16, n_llm_h, n_llm_w, text_D);
-        cuda_check(cudaStreamSynchronize(stream), "ds_vision_encode_sync");
     }
 
     CudaWeightBuf lm_head;
@@ -1410,6 +1472,7 @@ struct DeepSeekV41Model::Impl {
             [this]() { destroy_cuda_graphs(); },
             [this]() { comm.shutdown(); },
             [this]() { comm.abort(); });
+        vision_scratch.release();
         for (auto& sv : slot_vision) {
             sv.release();
         }
@@ -8344,8 +8407,9 @@ void DeepSeekV41Model::prepare_slot_vision(
 
     if (tp_size > 1 && tp_rank == 0) {
         std::vector<uint16_t> h_embeds((size_t)total_tokens * (size_t)text_D);
-        cuda_check(cudaMemcpy(h_embeds.data(), sv.d_embeds_bf16,
-                              h_embeds.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "slot_vision_d2h");
+        cuda_check(cudaMemcpyAsync(h_embeds.data(), sv.d_embeds_bf16,
+                                   h_embeds.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, impl_->stream), "slot_vision_d2h");
+        cuda_check(cudaStreamSynchronize(impl_->stream), "slot_vision_d2h_sync");
         DsTpStepCmd cmd{};
         cmd.op = DsTpOp::PrepareSlotVision;
         cmd.slot_id = slot_id;
