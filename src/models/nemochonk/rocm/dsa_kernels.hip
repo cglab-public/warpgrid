@@ -807,7 +807,7 @@ __global__ void nemochonk_sparse_mqa_attn_prefill_8h_kernel(
     const int32_t* __restrict__ d_slots) {
     constexpr int kTileK = 16;
     constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
-    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    alignas(16) __shared__ uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
     __shared__ int32_t s_idx[kTileK];
 
     int tid = threadIdx.x;
@@ -931,7 +931,7 @@ __global__ void nemochonk_sparse_mqa_attn_8h_splitk_kernel(
     const int32_t* __restrict__ d_slots) {
     constexpr int kTileK = 16;
     constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
-    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    alignas(16) __shared__ uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
     __shared__ int32_t s_idx[kTileK];
 
     int tid = threadIdx.x;
@@ -1118,7 +1118,7 @@ __global__ void nemochonk_sparse_mqa_attn_prefill_wmma_gfx11_kernel(
     constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
     __shared__ float s_lut[256];
     __shared__ __align__(32) short s_q[16][264];
-    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    alignas(16) __shared__ uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
     __shared__ int32_t s_idx[kTileK];
     __shared__ float s_partial[8][16][16];
     __shared__ __align__(32) short s_p[16][24];
@@ -1326,7 +1326,7 @@ __global__ __launch_bounds__(256) void nemochonk_causal_mqa_attn_prefill_q4_wmma
     constexpr int kQBlk = 4;
     constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
     __shared__ float s_lut[256];
-    __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
+    alignas(16) __shared__ uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
     __shared__ float s_partial[8][kQBlk][16][16];
     __shared__ __align__(32) short s_p[kQBlk][16][24];
     __shared__ float s_m[kQBlk][16];

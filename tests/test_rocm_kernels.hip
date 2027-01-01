@@ -7114,6 +7114,134 @@ static void test_muse_glimmer_rocm_kernels_parity() {
         CHECK_HIP(hipFree(d_ao_f)); CHECK_HIP(hipFree(d_ao_r));
     }
 
+    {
+        const int T = 130, start_pos = 40, Hq = 32, Hkv = 2, HD = 128, kv_cap = 256;
+        std::vector<__hip_bfloat16> hq((size_t)T * Hq * HD), hg((size_t)T * Hq * HD);
+        std::vector<__hip_bfloat16> hkc((size_t)kv_cap * Hkv * HD), hvc((size_t)kv_cap * Hkv * HD);
+        for (auto& v : hq) v = h_f2bf(dist(rng) * 0.4f);
+        for (auto& v : hg) v = h_f2bf(dist(rng));
+        for (auto& v : hkc) v = h_f2bf(dist(rng) * 0.4f);
+        for (auto& v : hvc) v = h_f2bf(dist(rng) * 0.4f);
+
+        __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dkc = nullptr, *dvc = nullptr, *dout = nullptr;
+        CHECK_HIP(hipMalloc(&dq, hq.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dg, hg.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dkc, hkc.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dvc, hvc.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMalloc(&dout, hq.size() * sizeof(__hip_bfloat16)));
+        CHECK_HIP(hipMemcpy(dq, hq.data(), hq.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg, hg.data(), hg.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkc, hkc.data(), hkc.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvc, hvc.data(), hvc.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+        const float scale = 1.0f / std::sqrt((float)HD);
+        for (int sw : {0, 32}) {
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, sw, stream);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> ho(hq.size());
+            CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            std::vector<float> got(hq.size()), ref(hq.size(), 0.0f);
+            for (size_t i = 0; i < hq.size(); ++i) got[i] = h_bf2f(ho[i]);
+            for (int t = 0; t < T; ++t) {
+                const int pos = start_pos + t;
+                const int k0 = (sw > 0 && pos >= sw) ? (pos - sw + 1) : 0;
+                for (int h = 0; h < Hq; ++h) {
+                    const int kvh = h / (Hq / Hkv);
+                    std::vector<float> sc(pos - k0 + 1);
+                    float mx = -1e30f;
+                    for (int kp = k0; kp <= pos; ++kp) {
+                        const int slot = kp % kv_cap;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD; ++d) {
+                            dot += h_bf2f(hq[((size_t)t * Hq + h) * HD + d]) *
+                                   h_bf2f(hkc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        sc[kp - k0] = dot * scale;
+                        if (sc[kp - k0] > mx) mx = sc[kp - k0];
+                    }
+                    float denom = 0.0f;
+                    for (float& s : sc) { s = std::exp(s - mx); denom += s; }
+                    for (int d = 0; d < HD; ++d) {
+                        float acc = 0.0f;
+                        for (int kp = k0; kp <= pos; ++kp) {
+                            const int slot = kp % kv_cap;
+                            acc += sc[kp - k0] * h_bf2f(hvc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        const size_t idx = ((size_t)t * Hq + h) * HD + d;
+                        const float gv = h_bf2f(hg[idx]);
+                        ref[idx] = (acc / denom) * (1.0f / (1.0f + std::exp(-gv)));
+                    }
+                }
+            }
+            check_close(sw == 0 ? "mg_attn_gated_prefill_t130_full" : "mg_attn_gated_prefill_t130_swa",
+                        got, ref, 3e-2f, 3e-2f);
+        }
+        CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg)); CHECK_HIP(hipFree(dkc));
+        CHECK_HIP(hipFree(dvc)); CHECK_HIP(hipFree(dout));
+    }
+
+    {
+        const int N = 70, K = 256;
+        const float gs = 0.5f, mult = 1.2f, cap = 30.0f;
+        std::vector<uint8_t> hw((size_t)N * (K / 2)), hsc((size_t)N * (K / 16));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+        for (size_t i = 0; i < hsc.size(); ++i) hsc[i] = (uint8_t)(0x30u + (i % 11u));
+        uint8_t *dw = nullptr, *dsc = nullptr;
+        CHECK_HIP(hipMalloc(&dw, hw.size()));
+        CHECK_HIP(hipMalloc(&dsc, hsc.size()));
+        CHECK_HIP(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dsc, hsc.data(), hsc.size(), hipMemcpyHostToDevice));
+
+        auto e2m1_lut = [](uint32_t nib) -> float {
+            static constexpr float kL[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            return kL[nib & 0xFu];
+        };
+
+        for (int M : {2, 4, 8, 16}) {
+            std::vector<__hip_bfloat16> hx((size_t)M * K);
+            for (auto& v : hx) v = h_f2bf(dist(rng) * 0.5f);
+            std::vector<float> ref_y((size_t)M * N, 0.0f), ref_log((size_t)M * N, 0.0f);
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const uint8_t b = hw[(size_t)n * (K / 2) + (k >> 1)];
+                        const uint32_t nib = (k & 1) ? (b >> 4) : (b & 0xFu);
+                        const float sc = ink::muse_glimmer_e4m3_branchless(hsc[(size_t)n * (K / 16) + (k >> 4)]);
+                        acc += h_bf2f(hx[(size_t)m * K + k]) * (e2m1_lut(nib) * sc);
+                    }
+                    const float yv = acc * gs;
+                    ref_y[(size_t)m * N + n] = yv;
+                    ref_log[(size_t)m * N + n] = cap * std::tanh((yv * mult) / cap);
+                }
+            }
+            __hip_bfloat16 *dx = nullptr, *dy = nullptr;
+            float *dlog = nullptr, *dsk = nullptr;
+            CHECK_HIP(hipMalloc(&dx, hx.size() * 2));
+            CHECK_HIP(hipMalloc(&dy, (size_t)M * N * 2));
+            CHECK_HIP(hipMalloc(&dlog, (size_t)M * N * sizeof(float)));
+            CHECK_HIP(hipMalloc(&dsk, (size_t)16 * M * N * sizeof(float)));
+            CHECK_HIP(hipMemcpy(dx, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
+            ink::launch_mg_nvfp4_gemv(dx, dw, dsc, gs, dy, M, N, K, stream, dsk, (size_t)16 * M * N);
+            ink::launch_mg_nvfp4_lm_head_softcap(dx, dw, dsc, gs, mult, cap, dlog, M, N, K, stream);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> hy((size_t)M * N);
+            std::vector<float> got_y((size_t)M * N), got_log((size_t)M * N);
+            CHECK_HIP(hipMemcpy(hy.data(), dy, hy.size() * 2, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(got_log.data(), dlog, got_log.size() * sizeof(float), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < hy.size(); ++i) got_y[i] = h_bf2f(hy[i]);
+            check_close("mg_nvfp4_gemv_non64_multi_m", got_y, ref_y, 2e-2f, 2e-2f);
+            check_close("mg_nvfp4_lm_head_non64_multi_m", got_log, ref_log, 3e-2f, 3e-2f);
+            CHECK_HIP(hipFree(dx)); CHECK_HIP(hipFree(dy));
+            CHECK_HIP(hipFree(dlog)); CHECK_HIP(hipFree(dsk));
+        }
+        CHECK_HIP(hipFree(dw)); CHECK_HIP(hipFree(dsc));
+    }
+
     CHECK_HIP(hipStreamDestroy(stream));
 }
 

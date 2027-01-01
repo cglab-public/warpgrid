@@ -178,7 +178,7 @@ void MuseGlimmerDFlash2Rocm::load(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, lw.k_proj.N, K,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 0.0f, 0, nullptr,
-                M, lw.q_proj.K, st);
+                M, lw.q_proj.K, st, d_splitk_scratch, splitk_scratch_floats);
             return;
         }
         nvfp4_linear(X, lw.q_proj, Q, M, st);
@@ -194,7 +194,7 @@ void MuseGlimmerDFlash2Rocm::load(
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, lw.v_proj.N, V,
                 nullptr, nullptr, 0.0f, 0, nullptr,
                 nullptr, nullptr, 0.0f, 0, nullptr,
-                M, lw.k_proj.K, st);
+                M, lw.k_proj.K, st, d_splitk_scratch, splitk_scratch_floats);
             return;
         }
         nvfp4_linear(X, lw.k_proj, K, M, st);
@@ -210,7 +210,7 @@ void MuseGlimmerDFlash2Rocm::load(
                 X,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale,
                 lw.up_proj.fp4, lw.up_proj.sc, lw.up_proj.global_scale,
-                d_mlp_act, B, inter_size, hidden_size, st);
+                d_mlp_act, B, inter_size, hidden_size, st, d_splitk_scratch, splitk_scratch_floats);
         } else {
             nvfp4_linear(X, lw.gate_proj, d_mlp_act, B, st);
             nvfp4_linear(X, lw.up_proj, d_mlp_up, B, st);
@@ -309,7 +309,7 @@ void MuseGlimmerDFlash2Rocm::load(
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * max_w_elems));
     d_mlp_act = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
     d_mlp_up = reinterpret_cast<__hip_bfloat16*>(engine.gpu_alloc(sizeof(__hip_bfloat16) * (size_t)block_size * (size_t)inter_size));
-    splitk_scratch_floats = 64u * (size_t)std::max(inter_size, D);
+    splitk_scratch_floats = 256u * (size_t)std::max(inter_size, D);
     d_splitk_scratch = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * splitk_scratch_floats));
     d_logits_f32 = reinterpret_cast<float*>(engine.gpu_alloc(sizeof(float) * (size_t)block_size * (size_t)draft_vocab_size));
 
