@@ -1,3 +1,4 @@
+#include "config_file.hpp"
 #include "models/muse_glimmer/kvqsa.hpp"
 #include <algorithm>
 #include <cmath>
@@ -248,6 +249,254 @@ static void test_sparse_needle_selection_cpu() {
         max_err = std::max(max_err, std::fabs(out_sparse[d] - out_dense[d]));
     }
     EXPECT_TRUE(max_err < 1e-3f);
+}
+
+static void test_bsa_config_thresholds_and_ranges() {
+    ink::BlockSparseConfig def{};
+    EXPECT_TRUE(!def.enabled);
+    EXPECT_TRUE(!def.should_use_sparse(100000));
+    EXPECT_TRUE(def.effective_block_size() == 64);
+    EXPECT_TRUE(def.effective_sink_blocks() == 2);
+    EXPECT_TRUE(def.effective_local_blocks() == 16);
+    EXPECT_TRUE(def.effective_top_k_blocks() == 32);
+    EXPECT_TRUE(def.n_sel_blocks() == 34);
+
+    ink::BlockSparseConfig bcfg{};
+    bcfg.enabled = true;
+    bcfg.block_size = 16;
+    bcfg.sink_blocks = 2;
+    bcfg.top_k_blocks = 4;
+    bcfg.local_blocks = 3;
+    EXPECT_TRUE(bcfg.n_sel_blocks() == 6);
+    EXPECT_TRUE(!bcfg.should_use_sparse(0));
+    EXPECT_TRUE(!bcfg.should_use_sparse(9 * 16 + 15));
+    EXPECT_TRUE(bcfg.should_use_sparse(10 * 16));
+    EXPECT_TRUE(bcfg.pin0_for_pos(10 * 16) == 7);
+    EXPECT_TRUE(bcfg.pin0_for_pos(16) == 0);
+
+    int b0 = -1, b1 = -1;
+    bcfg.completed_block_range(0, 1, b0, b1);
+    EXPECT_TRUE(b0 == 0 && b1 == 0);
+    bcfg.completed_block_range(15, 1, b0, b1);
+    EXPECT_TRUE(b0 == 0 && b1 == 1);
+    bcfg.completed_block_range(0, 35, b0, b1);
+    EXPECT_TRUE(b0 == 0 && b1 == 2);
+    bcfg.completed_block_range(35, 13, b0, b1);
+    EXPECT_TRUE(b0 == 2 && b1 == 3);
+    bcfg.completed_block_range(35, 12, b0, b1);
+    EXPECT_TRUE(b0 == 2 && b1 == 2);
+}
+
+static void test_bsa_summary_and_selection_cpu() {
+    const int Hq = 32;
+    const int Hkv = 2;
+    const int HD = 16;
+    const int bs = 8;
+    const int n_blocks = 24;
+    const int total_tokens = n_blocks * bs;
+
+    ink::BlockSparseConfig bcfg{};
+    bcfg.enabled = true;
+    bcfg.block_size = bs;
+    bcfg.sink_blocks = 2;
+    bcfg.top_k_blocks = 4;
+    bcfg.local_blocks = 4;
+
+    std::mt19937 rng(901);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<float> k_cache((size_t)total_tokens * Hkv * HD);
+    std::vector<float> q((size_t)Hq * HD);
+    for (auto& v : k_cache) v = dist(rng);
+    for (auto& v : q) v = dist(rng);
+
+    const int needle_blk = 11;
+    const int retrieval_head = 19;
+    const int retrieval_kv = retrieval_head / (Hq / Hkv);
+    for (int d = 0; d < HD; ++d) {
+        q[(size_t)retrieval_head * HD + d] = (d % 2 == 0) ? 2.0f : -2.0f;
+        for (int j = 0; j < bs; ++j) {
+            const int tok = needle_blk * bs + j;
+            k_cache[((size_t)tok * Hkv + retrieval_kv) * HD + d] = q[(size_t)retrieval_head * HD + d] * 4.0f;
+        }
+    }
+
+    std::vector<float> blk_sum((size_t)n_blocks * Hkv * HD, 0.0f);
+    ink::bsa_update_k_summary_cpu(k_cache.data(), blk_sum.data(), 0, 100, Hkv, HD, bs, n_blocks);
+    ink::bsa_update_k_summary_cpu(k_cache.data(), blk_sum.data(), 100, total_tokens - 100, Hkv, HD, bs, n_blocks);
+
+    for (int b = 0; b < n_blocks; ++b) {
+        for (int kh = 0; kh < Hkv; ++kh) {
+            for (int d = 0; d < HD; ++d) {
+                float ref = 0.0f;
+                for (int j = 0; j < bs; ++j) {
+                    ref += k_cache[((size_t)(b * bs + j) * Hkv + kh) * HD + d];
+                }
+                ref /= static_cast<float>(bs);
+                const float got = blk_sum[((size_t)b * Hkv + kh) * HD + d];
+                EXPECT_TRUE(std::fabs(got - ref) < 1e-6f);
+            }
+        }
+    }
+
+    const int pos = total_tokens - 1;
+    const int pin0 = bcfg.pin0_for_pos(pos);
+    std::vector<float> scores((size_t)pin0, 0.0f);
+    ink::bsa_score_blocks_cpu(q.data(), blk_sum.data(), scores.data(), pos, Hq, Hkv, HD, bcfg);
+
+    std::vector<int32_t> sel;
+    ink::bsa_select_blocks_cpu(scores.data(), pos, bcfg, sel);
+    EXPECT_TRUE(static_cast<int>(sel.size()) == bcfg.n_sel_blocks());
+    std::set<int32_t> uniq(sel.begin(), sel.end());
+    EXPECT_TRUE(static_cast<int>(uniq.size()) == bcfg.n_sel_blocks());
+    EXPECT_TRUE(uniq.count(0) == 1u);
+    EXPECT_TRUE(uniq.count(1) == 1u);
+    EXPECT_TRUE(uniq.count(needle_blk) == 1u);
+    for (int32_t b : sel) {
+        EXPECT_TRUE(b >= 0 && b < pin0);
+    }
+}
+
+static void test_bsa_exact_dense_equivalence_cpu() {
+    const int Hq = 8;
+    const int Hkv = 2;
+    const int HD = 16;
+    const int bs = 8;
+    std::mt19937 rng(902);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+
+    for (int pos : {40, 45, 63, 64, 71}) {
+        ink::BlockSparseConfig bcfg{};
+        bcfg.enabled = true;
+        bcfg.block_size = bs;
+        bcfg.sink_blocks = 2;
+        bcfg.top_k_blocks = 64;
+        bcfg.local_blocks = 2;
+
+        const int own = pos / bs;
+        const int pin0 = bcfg.pin0_for_pos(pos);
+        const int n_blocks = (pos + 1) / bs;
+
+        std::vector<float> q((size_t)Hq * HD), gate((size_t)Hq * HD);
+        std::vector<float> k_all((size_t)(pos + 1) * Hkv * HD), v_all((size_t)(pos + 1) * Hkv * HD);
+        for (auto& x : q) x = dist(rng);
+        for (auto& x : gate) x = dist(rng);
+        for (auto& x : k_all) x = dist(rng);
+        for (auto& x : v_all) x = dist(rng);
+
+        std::vector<float> blk_sum((size_t)std::max(1, n_blocks) * Hkv * HD, 0.0f);
+        ink::bsa_update_k_summary_cpu(k_all.data(), blk_sum.data(), 0, pos + 1, Hkv, HD, bs, std::max(1, n_blocks));
+        std::vector<float> scores((size_t)std::max(1, pin0), 0.0f);
+        ink::bsa_score_blocks_cpu(q.data(), blk_sum.data(), scores.data(), pos, Hq, Hkv, HD, bcfg);
+        std::vector<int32_t> sel;
+        ink::bsa_select_blocks_cpu(scores.data(), pos, bcfg, sel);
+        EXPECT_TRUE(static_cast<int>(sel.size()) == pin0);
+
+        for (int h = 0; h < Hq; ++h) {
+            const int kh = h / (Hq / Hkv);
+            std::vector<float> k_head((size_t)(pos + 1) * HD), v_head((size_t)(pos + 1) * HD);
+            for (int t = 0; t <= pos; ++t) {
+                for (int d = 0; d < HD; ++d) {
+                    k_head[(size_t)t * HD + d] = k_all[((size_t)t * Hkv + kh) * HD + d];
+                    v_head[(size_t)t * HD + d] = v_all[((size_t)t * Hkv + kh) * HD + d];
+                }
+            }
+            std::vector<float> out_sparse(HD, 0.0f), out_dense(HD, 0.0f);
+            ink::kvqsa_sparse_attn_head_cpu(
+                q.data() + (size_t)h * HD, gate.data() + (size_t)h * HD,
+                k_head.data(), v_head.data(),
+                sel.data(), static_cast<int>(sel.size()), pin0, own, pos, bs, HD, out_sparse.data());
+            ink::kvqsa_dense_attn_head_cpu(
+                q.data() + (size_t)h * HD, gate.data() + (size_t)h * HD,
+                k_head.data(), v_head.data(), pos, HD, out_dense.data());
+            float max_err = 0.0f;
+            for (int d = 0; d < HD; ++d) {
+                max_err = std::max(max_err, std::fabs(out_sparse[d] - out_dense[d]));
+            }
+            EXPECT_TRUE(max_err < 1e-5f);
+        }
+    }
+}
+
+static void test_bsa_needle_retrieval_cpu() {
+    const int Hq = 16;
+    const int Hkv = 2;
+    const int HD = 32;
+    const int bs = 16;
+    const int n_blocks = 128;
+    const int pos = n_blocks * bs - 1;
+    const int needle_blk = 43;
+
+    ink::BlockSparseConfig bcfg{};
+    bcfg.enabled = true;
+    bcfg.block_size = bs;
+    bcfg.sink_blocks = 2;
+    bcfg.top_k_blocks = 6;
+    bcfg.local_blocks = 4;
+
+    std::mt19937 rng(903);
+    std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+    std::vector<float> q((size_t)Hq * HD), gate((size_t)Hq * HD, 0.4f);
+    std::vector<float> k_all((size_t)(pos + 1) * Hkv * HD), v_all((size_t)(pos + 1) * Hkv * HD);
+    for (auto& x : q) x = dist(rng);
+    for (auto& x : k_all) x = dist(rng);
+    for (auto& x : v_all) x = dist(rng);
+
+    for (int d = 0; d < HD; ++d) {
+        q[d] = (d % 2 == 0) ? 2.5f : -2.5f;
+        for (int j = 0; j < bs; ++j) {
+            const int tok = needle_blk * bs + j;
+            k_all[((size_t)tok * Hkv + 0) * HD + d] = q[d] * 3.0f;
+            v_all[((size_t)tok * Hkv + 0) * HD + d] = 0.5f + 0.05f * static_cast<float>(d);
+        }
+    }
+
+    std::vector<float> blk_sum((size_t)n_blocks * Hkv * HD, 0.0f);
+    ink::bsa_update_k_summary_cpu(k_all.data(), blk_sum.data(), 0, pos + 1, Hkv, HD, bs, n_blocks);
+    const int own = pos / bs;
+    const int pin0 = bcfg.pin0_for_pos(pos);
+    std::vector<float> scores((size_t)pin0, 0.0f);
+    ink::bsa_score_blocks_cpu(q.data(), blk_sum.data(), scores.data(), pos, Hq, Hkv, HD, bcfg);
+    std::vector<int32_t> sel;
+    ink::bsa_select_blocks_cpu(scores.data(), pos, bcfg, sel);
+
+    std::vector<float> k_h0((size_t)(pos + 1) * HD), v_h0((size_t)(pos + 1) * HD);
+    for (int t = 0; t <= pos; ++t) {
+        for (int d = 0; d < HD; ++d) {
+            k_h0[(size_t)t * HD + d] = k_all[((size_t)t * Hkv + 0) * HD + d];
+            v_h0[(size_t)t * HD + d] = v_all[((size_t)t * Hkv + 0) * HD + d];
+        }
+    }
+    std::vector<float> out_sparse(HD, 0.0f), out_dense(HD, 0.0f);
+    ink::kvqsa_sparse_attn_head_cpu(
+        q.data(), gate.data(), k_h0.data(), v_h0.data(),
+        sel.data(), static_cast<int>(sel.size()), pin0, own, pos, bs, HD, out_sparse.data());
+    ink::kvqsa_dense_attn_head_cpu(
+        q.data(), gate.data(), k_h0.data(), v_h0.data(), pos, HD, out_dense.data());
+
+    float max_err = 0.0f;
+    for (int d = 0; d < HD; ++d) {
+        max_err = std::max(max_err, std::fabs(out_sparse[d] - out_dense[d]));
+    }
+    EXPECT_TRUE(max_err < 1e-3f);
+}
+
+static void test_bsa_cli_toml_options() {
+    const std::string toml =
+        "[server]\n"
+        "block_sparse = true\n"
+        "block_sparse_block_size = 64\n"
+        "block_sparse_topk = 32\n"
+        "block_sparse_sink = 2\n"
+        "block_sparse_local = 16\n";
+    std::vector<std::string> out_argv;
+    std::string err;
+    EXPECT_TRUE(ink::parse_toml_config_to_argv(toml, out_argv, err));
+    EXPECT_TRUE(err.empty());
+    EXPECT_TRUE(std::find(out_argv.begin(), out_argv.end(), "--block-sparse") != out_argv.end());
+    EXPECT_TRUE(std::find(out_argv.begin(), out_argv.end(), "--block-sparse-block-size") != out_argv.end());
+    EXPECT_TRUE(std::find(out_argv.begin(), out_argv.end(), "--block-sparse-topk") != out_argv.end());
+    EXPECT_TRUE(std::find(out_argv.begin(), out_argv.end(), "--block-sparse-sink") != out_argv.end());
+    EXPECT_TRUE(std::find(out_argv.begin(), out_argv.end(), "--block-sparse-local") != out_argv.end());
 }
 
 }

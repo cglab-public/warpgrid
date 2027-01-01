@@ -287,4 +287,142 @@ inline void kvqsa_sparse_attn_head_cpu(
     }
 }
 
+struct BlockSparseConfig {
+    bool enabled = false;
+    int block_size = 64;
+    int top_k_blocks = 32;
+    int sink_blocks = 2;
+    int local_blocks = 16;
+
+    int effective_block_size() const {
+        return std::max(1, block_size);
+    }
+
+    int effective_sink_blocks() const {
+        return std::max(0, sink_blocks);
+    }
+
+    int effective_local_blocks() const {
+        return std::max(0, local_blocks);
+    }
+
+    int effective_top_k_blocks() const {
+        return std::max(1, top_k_blocks);
+    }
+
+    int n_sel_blocks() const {
+        return effective_sink_blocks() + effective_top_k_blocks();
+    }
+
+    int pin0_for_pos(int pos) const {
+        if (pos < 0) return 0;
+        const int own = pos / effective_block_size();
+        const int n_loc = effective_local_blocks();
+        return (own > n_loc) ? (own - n_loc) : 0;
+    }
+
+    bool should_use_sparse(int pos) const {
+        if (!enabled || pos < 0) return false;
+        return pin0_for_pos(pos) > n_sel_blocks();
+    }
+
+    void completed_block_range(int start_pos, int T, int& out_begin, int& out_end) const {
+        if (T <= 0 || start_pos < 0) {
+            out_begin = 0;
+            out_end = 0;
+            return;
+        }
+        const int bs = effective_block_size();
+        out_begin = start_pos / bs;
+        out_end = (start_pos + T) / bs;
+        if (out_end < out_begin) out_end = out_begin;
+    }
+};
+
+inline void bsa_update_k_summary_cpu(
+    const float* k_cache, float* blk_k_summary,
+    int start_pos, int T, int Hkv, int HD, int block_size, int max_blocks) {
+    if (!k_cache || !blk_k_summary || T <= 0 || start_pos < 0 || Hkv <= 0 || HD <= 0 || block_size <= 0) {
+        return;
+    }
+    const int b_begin = start_pos / block_size;
+    const int b_end = std::min(max_blocks, (start_pos + T) / block_size);
+    const float inv_bs = 1.0f / static_cast<float>(block_size);
+    for (int b = b_begin; b < b_end; ++b) {
+        for (int kh = 0; kh < Hkv; ++kh) {
+            float* dst = blk_k_summary + (static_cast<size_t>(b) * Hkv + kh) * HD;
+            for (int d = 0; d < HD; ++d) {
+                float sum = 0.0f;
+                for (int j = 0; j < block_size; ++j) {
+                    const int tok = b * block_size + j;
+                    sum += k_cache[(static_cast<size_t>(tok) * Hkv + kh) * HD + d];
+                }
+                dst[d] = sum * inv_bs;
+            }
+        }
+    }
+}
+
+inline void bsa_score_blocks_cpu(
+    const float* q, const float* blk_k_summary, float* scores,
+    int pos, int Hq, int Hkv, int HD, const BlockSparseConfig& bcfg) {
+    const int pin0 = bcfg.pin0_for_pos(pos);
+    if (pin0 <= 0 || !q || !blk_k_summary || !scores || Hq <= 0 || Hkv <= 0 || HD <= 0) return;
+    const int eff_sink = std::min(bcfg.effective_sink_blocks(), pin0);
+    const int g = std::max(1, Hq / Hkv);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    for (int b = 0; b < eff_sink; ++b) {
+        scores[b] = 0.0f;
+    }
+    for (int b = eff_sink; b < pin0; ++b) {
+        float best = -std::numeric_limits<float>::infinity();
+        for (int kh = 0; kh < Hkv; ++kh) {
+            const float* bk = blk_k_summary + (static_cast<size_t>(b) * Hkv + kh) * HD;
+            const int h_begin = kh * g;
+            const int h_end = std::min(Hq, h_begin + g);
+            for (int h = h_begin; h < h_end; ++h) {
+                const float* qh = q + static_cast<size_t>(h) * HD;
+                float dot = 0.0f;
+                for (int d = 0; d < HD; ++d) {
+                    dot += qh[d] * bk[d];
+                }
+                const float s = dot * scale;
+                if (s > best) best = s;
+            }
+        }
+        scores[b] = best;
+    }
+}
+
+inline void bsa_select_blocks_cpu(
+    const float* scores, int pos, const BlockSparseConfig& bcfg, std::vector<int32_t>& out_blocks) {
+    const int pin0 = bcfg.pin0_for_pos(pos);
+    const int n_sel = bcfg.n_sel_blocks();
+    out_blocks.clear();
+    if (pin0 <= 0 || n_sel <= 0) return;
+    if (pin0 <= n_sel) {
+        out_blocks.resize(static_cast<size_t>(pin0));
+        std::iota(out_blocks.begin(), out_blocks.end(), 0);
+        return;
+    }
+    const int eff_sink = std::min(bcfg.effective_sink_blocks(), pin0);
+    const int n_topk = std::min(pin0 - eff_sink, n_sel - eff_sink);
+    out_blocks.reserve(static_cast<size_t>(eff_sink + n_topk));
+    for (int b = 0; b < eff_sink; ++b) {
+        out_blocks.push_back(b);
+    }
+    std::vector<int32_t> cand(static_cast<size_t>(pin0 - eff_sink));
+    std::iota(cand.begin(), cand.end(), eff_sink);
+    auto cmp = [&](int32_t a, int32_t b) {
+        if (scores[a] != scores[b]) return scores[a] > scores[b];
+        return a < b;
+    };
+    if (n_topk < static_cast<int>(cand.size())) {
+        std::nth_element(cand.begin(), cand.begin() + n_topk, cand.end(), cmp);
+        cand.resize(static_cast<size_t>(n_topk));
+    }
+    std::sort(cand.begin(), cand.end(), cmp);
+    for (int32_t b : cand) out_blocks.push_back(b);
+}
+
 }

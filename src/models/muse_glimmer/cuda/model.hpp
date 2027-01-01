@@ -71,6 +71,7 @@ struct MuseGlimmerLayerWeightsCuda {
     MuseGlimmerNvfp4Weight mlp_down_proj;
 
     bool has_kvqsa = false;
+    bool has_bsa = false;
     __nv_bfloat16* kvqsa_q_proj = nullptr;
     __nv_bfloat16* kvqsa_k_proj = nullptr;
     __nv_bfloat16* kvqsa_q_norm = nullptr;
@@ -90,6 +91,7 @@ struct MuseGlimmerSlotCacheCuda {
     std::vector<__nv_bfloat16*> kvqsa_k_tails;
     std::vector<__nv_bfloat16*> kvqsa_blk_caches;
     std::vector<__nv_bfloat16*> kvqsa_tail_snaps;
+    std::vector<__nv_bfloat16*> bsa_blk_k;
 };
 
 struct MuseGlimmerVisionLinearCuda {
@@ -248,13 +250,18 @@ public:
     double ssd_cache_gb = 8.0;
     std::string model_dir_;
     KvqsaConfig kvqsa_cfg;
+    BlockSparseConfig block_sparse_cfg;
     bool kvqsa_loaded_ = false;
+    bool bsa_loaded_ = false;
     int kvqsa_max_blocks_ = 0;
+    int bsa_max_blocks_ = 0;
     std::vector<bool> kvqsa_snap_valid_;
     __nv_bfloat16* d_kvqsa_q = nullptr;
     __nv_bfloat16* d_kvqsa_k = nullptr;
     float* d_kvqsa_scores = nullptr;
     int32_t* d_kvqsa_sel = nullptr;
+    float* d_bsa_scores = nullptr;
+    int32_t* d_bsa_sel = nullptr;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;
@@ -434,7 +441,7 @@ public:
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) override;
     bool batch_prefill_enabled() const {
         return use_batch_prefill && tp_size == 1 && !pp_cfg.enabled() && max_slots >= 2 && !df2.loaded &&
-               decode_lt_lm_head_min_b != 1 && mg_prefill_cache_supported(kv_int2, kvqsa_loaded_);
+               decode_lt_lm_head_min_b != 1 && mg_prefill_cache_supported(kv_int2, kvqsa_loaded_ || bsa_loaded_);
     }
     bool batch_prefill_slice_supported(int rows) const {
         return mg_prefill_slice_supported_mode(rows, batch_prefill_mode);

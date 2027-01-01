@@ -214,6 +214,41 @@ struct MgKvqsaTopkParams {
     uint32_t n_pin;
 };
 
+struct MgBsaSummaryParams {
+    uint32_t b_begin;
+    uint32_t b_end;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t block_size;
+    uint32_t slot_id;
+    uint64_t slot_stride;
+    uint32_t max_blocks;
+};
+
+struct MgBsaScoreParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t max_pin0;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t block_size;
+    uint32_t sink_blocks;
+    uint32_t local_blocks;
+    uint32_t slot_id;
+    uint32_t max_blocks;
+};
+
+struct MgBsaTopkParams {
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t max_pin0;
+    uint32_t block_size;
+    uint32_t sink_blocks;
+    uint32_t top_k_blocks;
+    uint32_t local_blocks;
+};
+
 struct MgAttnSparseSplitKParams {
     uint32_t T;
     uint32_t start_pos;
@@ -341,6 +376,7 @@ struct MetalLayerWeights {
     id<MTLBuffer> v_mu_scale_i4 = nil;
 
     bool has_kvqsa = false;
+    bool has_bsa = false;
     id<MTLBuffer> kvqsa_q_proj = nil;
     id<MTLBuffer> kvqsa_k_proj = nil;
     id<MTLBuffer> kvqsa_q_norm = nil;
@@ -348,6 +384,7 @@ struct MetalLayerWeights {
     id<MTLBuffer> kvqsa_k_tail = nil;
     id<MTLBuffer> kvqsa_blk_cache = nil;
     id<MTLBuffer> kvqsa_tail_snaps = nil;
+    id<MTLBuffer> bsa_blk_k = nil;
 };
 
 struct MetalDf2Layer {
@@ -409,6 +446,9 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_kvqsa_k_compress = nil;
     id<MTLComputePipelineState> p_kvqsa_score = nil;
     id<MTLComputePipelineState> p_kvqsa_topk = nil;
+    id<MTLComputePipelineState> p_bsa_k_summary = nil;
+    id<MTLComputePipelineState> p_bsa_score = nil;
+    id<MTLComputePipelineState> p_bsa_topk = nil;
     id<MTLComputePipelineState> p_attn_sparse_sk = nil;
     id<MTLComputePipelineState> p_lm1 = nil;
     id<MTLComputePipelineState> p_lmm[9] = {};
@@ -586,13 +626,18 @@ struct MuseGlimmerModel::Impl {
 
     static constexpr uint32_t kKvqsaMaxSparseT = 16u;
     bool kvqsa_loaded = false;
+    bool bsa_loaded = false;
     KvqsaConfig kvqsa_cfg_active;
+    BlockSparseConfig bsa_cfg_active;
     uint32_t kvqsa_max_blocks = 0;
+    uint32_t bsa_max_blocks = 0;
     std::vector<bool> kvqsa_snap_valid;
     id<MTLBuffer> d_kvqsa_q = nil;
     id<MTLBuffer> d_kvqsa_k = nil;
     id<MTLBuffer> d_kvqsa_scores = nil;
     id<MTLBuffer> d_kvqsa_sel = nil;
+    id<MTLBuffer> d_bsa_scores = nil;
+    id<MTLBuffer> d_bsa_sel = nil;
 
     struct StageProfile {
         double embed_ms = 0.0;
@@ -1836,6 +1881,87 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
         const MetalLayerWeights& lw, uint32_t T, uint32_t start_pos,
         uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, bool save_snaps) {
+        if (bsa_loaded && lw.has_bsa) {
+            const uint32_t bs = (uint32_t)bsa_cfg_active.effective_block_size();
+            int b0 = 0, b1 = 0;
+            bsa_cfg_active.completed_block_range((int)start_pos, (int)T, b0, b1);
+            const uint32_t ub0 = (uint32_t)b0;
+            const uint32_t ub1 = std::min<uint32_t>((uint32_t)b1, bsa_max_blocks);
+            if (ub0 < ub1) {
+                MgBsaSummaryParams sump{ub0, ub1, Hkv, HD, bs, slot_id, lw.slot_stride, bsa_max_blocks};
+                [enc setComputePipelineState:p_bsa_k_summary];
+                [enc setBuffer:lw.k_cache offset:0 atIndex:0];
+                [enc setBuffer:lw.bsa_blk_k offset:0 atIndex:1];
+                [enc setBytes:&sump length:sizeof(sump) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(ub1 - ub0, Hkv, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            const bool use_sparse =
+                (T <= kKvqsaMaxSparseT) &&
+                (HD == 128u) &&
+                bsa_cfg_active.should_use_sparse((int)start_pos);
+            if (!use_sparse) {
+                encode_single_slot_attn(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
+                return;
+            }
+            const uint32_t n_sink = (uint32_t)bsa_cfg_active.effective_sink_blocks();
+            const uint32_t n_topk = (uint32_t)bsa_cfg_active.effective_top_k_blocks();
+            const uint32_t n_sel = n_sink + n_topk;
+            const uint32_t n_loc = (uint32_t)bsa_cfg_active.effective_local_blocks();
+            const uint32_t max_pos = start_pos + T - 1u;
+            const uint32_t max_pin0 = (uint32_t)bsa_cfg_active.pin0_for_pos((int)max_pos);
+
+            MgBsaScoreParams scp{
+                T, start_pos, max_pin0, Hq, Hkv, HD, bs, n_sink, n_loc, slot_id, bsa_max_blocks
+            };
+            [enc setComputePipelineState:p_bsa_score];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.bsa_blk_k offset:0 atIndex:1];
+            [enc setBuffer:d_bsa_scores offset:0 atIndex:2];
+            [enc setBytes:&scp length:sizeof(scp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((max_pin0 + 127u) / 128u, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            MgBsaTopkParams tkp{T, start_pos, max_pin0, bs, n_sink, n_topk, n_loc};
+            [enc setComputePipelineState:p_bsa_topk];
+            [enc setBuffer:d_bsa_scores offset:0 atIndex:0];
+            [enc setBuffer:d_bsa_sel offset:0 atIndex:1];
+            [enc setBytes:&tkp length:sizeof(tkp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            const uint32_t total_blocks = n_sel + n_loc + 1u;
+            const uint32_t n_splits = std::min<uint32_t>(
+                kAttnMaxSplits,
+                std::max<uint32_t>(2u, std::min<uint32_t>(total_blocks, (total_blocks * bs + 255u) / 256u)));
+            MgAttnSparseSplitKParams ssp{
+                T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
+                n_splits, bs, n_sel, n_loc
+            };
+            [enc setComputePipelineState:p_attn_sparse_sk];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache offset:0 atIndex:2];
+            [enc setBuffer:d_bsa_sel offset:0 atIndex:3];
+            [enc setBuffer:d_attn_sk_m offset:0 atIndex:4];
+            [enc setBuffer:d_attn_sk_l offset:0 atIndex:5];
+            [enc setBuffer:d_attn_sk_o offset:0 atIndex:6];
+            [enc setBytes:&ssp length:sizeof(ssp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, n_splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            MgAttnSplitKParams redp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, 0u, slot_id, lw.slot_stride, n_splits};
+            [enc setComputePipelineState:p_attn_d_sk_red];
+            [enc setBuffer:d_gate offset:0 atIndex:0];
+            [enc setBuffer:d_attn_sk_m offset:0 atIndex:1];
+            [enc setBuffer:d_attn_sk_l offset:0 atIndex:2];
+            [enc setBuffer:d_attn_sk_o offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&redp length:sizeof(redp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return;
+        }
         if (!kvqsa_loaded || !lw.has_kvqsa) {
             encode_single_slot_attn(enc, cfg, lw, T, start_pos, slot_id, Hq, Hkv, HD);
             return;
@@ -2756,6 +2882,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_kvqsa_k_compress = impl_->make_pso_optional("mg_kvqsa_k_compress");
     impl_->p_kvqsa_score = impl_->make_pso_optional("mg_kvqsa_score_blocks");
     impl_->p_kvqsa_topk = impl_->make_pso_optional("mg_kvqsa_topk_blocks");
+    impl_->p_bsa_k_summary = impl_->make_pso_optional("mg_bsa_update_k_summary");
+    impl_->p_bsa_score = impl_->make_pso_optional("mg_bsa_score_blocks");
+    impl_->p_bsa_topk = impl_->make_pso_optional("mg_bsa_topk_blocks");
     impl_->p_attn_sparse_sk = impl_->make_pso_optional("mg_attn_gated_sparse_decode_splitk");
     impl_->p_lm_mpp16 = impl_->make_pso_optional("mg_nvfp4_lm_head_mpp16");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
@@ -2770,12 +2899,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         fprintf(stderr, "[warpgrid] Note: --kv-int2 requires GQA ratio divisible by 4; using BF16 KV\n");
         kv_int2 = false;
     }
-    if (kv_int2 && kvqsa_cfg.enabled()) {
-        fprintf(stderr, "[warpgrid] Note: --kv-int2 cannot be combined with --kvqsa; using BF16 KV\n");
+    if (kvqsa_cfg.enabled() && block_sparse_cfg.enabled) {
+        fprintf(stderr, "[warpgrid] Note: --kvqsa-dir takes precedence over --block-sparse; disabling --block-sparse\n");
+        block_sparse_cfg.enabled = false;
+    }
+    if (kv_int2 && (kvqsa_cfg.enabled() || block_sparse_cfg.enabled)) {
+        fprintf(stderr, "[warpgrid] Note: --kv-int2 cannot be combined with sparse attention; using BF16 KV\n");
         kv_int2 = false;
     }
-    if (kv_dtype != GqaKvDtype::BF16 && kvqsa_cfg.enabled()) {
-        fprintf(stderr, "[warpgrid] Note: --kv-dtype %s cannot be combined with --kvqsa; using BF16 KV\n",
+    if (kv_dtype != GqaKvDtype::BF16 && (kvqsa_cfg.enabled() || block_sparse_cfg.enabled)) {
+        fprintf(stderr, "[warpgrid] Note: --kv-dtype %s cannot be combined with sparse attention; using BF16 KV\n",
                 gqa_kv_dtype_name(kv_dtype));
         kv_dtype = GqaKvDtype::BF16;
     }
@@ -3057,6 +3190,32 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->kvqsa_loaded = true;
         fprintf(stderr, "[MuseGlimmer-Metal] KVQSA enabled: %zu global NoPE layers, top_k=%d, pin_recent=%d, r=%u\n",
                 qsa_layers.size(), kvqsa_cfg.top_k, kvqsa_cfg.pin_recent, r);
+    } else if (block_sparse_cfg.enabled) {
+        if (impl_->p_bsa_k_summary == nil || impl_->p_bsa_score == nil ||
+            impl_->p_bsa_topk == nil || impl_->p_attn_sparse_sk == nil) {
+            throw std::runtime_error("Missing block-sparse attention Metal compute pipelines");
+        }
+        const uint32_t bs = (uint32_t)block_sparse_cfg.effective_block_size();
+        const uint32_t max_blocks = ((uint32_t)max_seq_len + bs - 1u) / bs;
+        impl_->bsa_cfg_active = block_sparse_cfg;
+        impl_->bsa_max_blocks = max_blocks;
+        impl_->d_bsa_scores = impl_->alloc_private((size_t)Impl::kKvqsaMaxSparseT * (size_t)max_blocks * sizeof(float));
+        impl_->d_bsa_sel = impl_->alloc_private((size_t)Impl::kKvqsaMaxSparseT * (size_t)block_sparse_cfg.n_sel_blocks() * sizeof(int32_t));
+        size_t n_bsa_layers = 0;
+        const size_t blk_bytes = (size_t)max_slots * (size_t)max_blocks * (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * 2u;
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_sliding(l) || !cfg.is_nope(l)) continue;
+            auto& lw = impl_->layers[(size_t)l];
+            if (lw.input_layernorm == nil) continue;
+            lw.bsa_blk_k = impl_->alloc_private(blk_bytes);
+            lw.has_bsa = true;
+            impl_->kv_bytes_total += blk_bytes;
+            ++n_bsa_layers;
+        }
+        impl_->bsa_loaded = (n_bsa_layers > 0);
+        fprintf(stderr, "[MuseGlimmer-Metal] Training-free block-sparse attention enabled: %zu global NoPE layers, block_size=%u, topk=%d, sink=%d, local=%d\n",
+                n_bsa_layers, bs, block_sparse_cfg.effective_top_k_blocks(),
+                block_sparse_cfg.effective_sink_blocks(), block_sparse_cfg.effective_local_blocks());
     }
 
     if (!dflash2_dir.empty()) {
@@ -3326,7 +3485,7 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
         p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
                                ((double)cfg.head_dim * 4.0 / p.kv_compression_ratio);
     } else {
-        p.kv_format = impl_->kvqsa_loaded ? "BF16+KVQSA" : "BF16";
+        p.kv_format = impl_->kvqsa_loaded ? "BF16+KVQSA" : (impl_->bsa_loaded ? "BF16+BSA" : "BF16");
         p.kv_compression_ratio = 1.0;
         p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
                                ((double)cfg.head_dim * 2.0 * 2.0);
@@ -3370,6 +3529,17 @@ uint64_t MuseGlimmerModel::slot_state_fingerprint() const {
         (uint64_t)(impl_ ? impl_->kvqsa_cfg_active.pin_recent : 0),
     };
     sha.update(meta, sizeof(meta));
+    if (impl_ && impl_->bsa_loaded) {
+        const char* bsa_tag = "bsa_v1";
+        sha.update(bsa_tag, std::strlen(bsa_tag));
+        const uint64_t bsa_meta[] = {
+            (uint64_t)impl_->bsa_cfg_active.effective_block_size(),
+            (uint64_t)impl_->bsa_cfg_active.effective_top_k_blocks(),
+            (uint64_t)impl_->bsa_cfg_active.effective_sink_blocks(),
+            (uint64_t)impl_->bsa_cfg_active.effective_local_blocks(),
+        };
+        sha.update(bsa_meta, sizeof(bsa_meta));
+    }
     return sha.finalize_u64();
 }
 
@@ -3457,6 +3627,32 @@ bool MuseGlimmerModel::import_slot_state(int slot_id, int valid_len, const std::
     std::vector<MuseGlimmerSlotLayerMetalView> views;
     mg_build_slot_state_metal_views(cfg, *impl_, max_seq_len, slot_id, lay, views);
     if (!mg_import_slot_state_metal(impl_->dev, impl_->queue, lay, views, valid_len, in)) return false;
+    if (impl_->bsa_loaded && valid_len > 0) {
+        const uint32_t bs = (uint32_t)impl_->bsa_cfg_active.effective_block_size();
+        const uint32_t n_blks = std::min<uint32_t>(impl_->bsa_max_blocks, (uint32_t)valid_len / bs);
+        if (n_blks > 0u) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (const auto& lw : impl_->layers) {
+                    if (!lw.has_bsa || lw.k_cache == nil || lw.bsa_blk_k == nil) continue;
+                    MgBsaSummaryParams sump{
+                        0u, n_blks, (uint32_t)cfg.num_key_value_heads, (uint32_t)cfg.head_dim,
+                        bs, (uint32_t)slot_id, lw.slot_stride, impl_->bsa_max_blocks
+                    };
+                    [enc setComputePipelineState:impl_->p_bsa_k_summary];
+                    [enc setBuffer:lw.k_cache offset:0 atIndex:0];
+                    [enc setBuffer:lw.bsa_blk_k offset:0 atIndex:1];
+                    [enc setBytes:&sump length:sizeof(sump) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_blks, (uint32_t)cfg.num_key_value_heads, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+        }
+    }
     clear_slot_vision(slot_id);
     if (slot_id < (int)impl_->slot_ngram_hist.size()) impl_->slot_ngram_hist[(size_t)slot_id].clear();
     if (slot_id < (int)impl_->slot_ngram_gate.size()) impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
@@ -3530,6 +3726,10 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
                 const size_t bb = (size_t)impl_->kvqsa_max_blocks * idx_dim * 2u;
                 [bl fillBuffer:lw.kvqsa_k_tail range:NSMakeRange((size_t)slot_id * tb, tb) value:0];
                 [bl fillBuffer:lw.kvqsa_blk_cache range:NSMakeRange((size_t)slot_id * bb, bb) value:0];
+            }
+            if (lw.has_bsa && lw.bsa_blk_k != nil) {
+                const size_t bb = (size_t)impl_->bsa_max_blocks * (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * 2u;
+                [bl fillBuffer:lw.bsa_blk_k range:NSMakeRange((size_t)slot_id * bb, bb) value:0];
             }
         }
         if (impl_->df2_loaded) {
@@ -3784,6 +3984,10 @@ void MuseGlimmerModel::reset_cache_kv_only(int slot_id) {
                 const size_t bb = (size_t)impl_->kvqsa_max_blocks * idx_dim * 2u;
                 [bl fillBuffer:lw.kvqsa_k_tail range:NSMakeRange((size_t)slot_id * tb, tb) value:0];
                 [bl fillBuffer:lw.kvqsa_blk_cache range:NSMakeRange((size_t)slot_id * bb, bb) value:0];
+            }
+            if (lw.has_bsa && lw.bsa_blk_k != nil) {
+                const size_t bb = (size_t)impl_->bsa_max_blocks * (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim * 2u;
+                [bl fillBuffer:lw.bsa_blk_k range:NSMakeRange((size_t)slot_id * bb, bb) value:0];
             }
         }
         if (impl_->df2_loaded) {
@@ -4521,7 +4725,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
     if (B <= 0) return;
-    if (B == 1 || impl_->kvqsa_loaded) {
+    if (B == 1 || impl_->kvqsa_loaded || impl_->bsa_loaded) {
         for (int b = 0; b < B; ++b) {
             h_out_tokens[b] = forward_and_greedy(&h_tokens[b], 1, h_positions[b], h_slots[b]);
         }
@@ -4699,7 +4903,7 @@ void MuseGlimmerModel::forward_batch_decode_logits(
         forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
         return;
     }
-    if (impl_->kvqsa_loaded) {
+    if (impl_->kvqsa_loaded || impl_->bsa_loaded) {
         const size_t V = (size_t)cfg.vocab_size;
         h_logits_flat.resize((size_t)B * V);
         std::vector<float> single_logits;
@@ -4890,7 +5094,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
     const int* top_ks, const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
     if (B <= 0) return;
-    if (!impl_->kvqsa_loaded && pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
+    if (!impl_->kvqsa_loaded && !impl_->bsa_loaded && pp_comm && pp_cfg.role == PpRole::Head && !pp_comm->is_failed_over()) {
         bool can_tail_sample = true;
         for (int b = 0; b < B; ++b) {
             if (think_trackers && think_trackers[b] && think_trackers[b]->end_message_bias() > 0.0f) {
@@ -5529,7 +5733,7 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens) {
     if (B <= 0 || L <= 0 || !h_tokens || !h_out_tokens) return;
-    if (impl_->kvqsa_loaded) {
+    if (impl_->kvqsa_loaded || impl_->bsa_loaded) {
         for (int b = 0; b < B; ++b) {
             forward_verify_greedy(
                 h_tokens + (size_t)b * (size_t)L, L, h_positions[b],
@@ -5904,7 +6108,7 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
     if (B <= 0 || L <= 0 || !h_tokens || !h_out_results) return;
-    if (impl_->kvqsa_loaded) {
+    if (impl_->kvqsa_loaded || impl_->bsa_loaded) {
         for (int b = 0; b < B; ++b) {
             h_out_results[b] = forward_verify_sampled(
                 h_tokens + (size_t)b * (size_t)L, L, h_positions[b],

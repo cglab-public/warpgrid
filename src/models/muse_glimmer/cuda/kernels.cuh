@@ -683,6 +683,44 @@ void launch_mg_kvqsa_topk_blocks(
     int n_pin,
     cudaStream_t stream);
 
+void launch_mg_bsa_update_k_summary(
+    const __nv_bfloat16* k_cache,
+    __nv_bfloat16* blk_k_summary,
+    int b_begin,
+    int b_end,
+    int Hkv,
+    int HD,
+    int block_size,
+    int max_blocks,
+    cudaStream_t stream);
+
+void launch_mg_bsa_score_blocks(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* blk_k_summary,
+    float* scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int Hq,
+    int Hkv,
+    int HD,
+    int block_size,
+    int sink_blocks,
+    int local_blocks,
+    cudaStream_t stream);
+
+void launch_mg_bsa_topk_blocks(
+    const float* scores,
+    int32_t* selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int block_size,
+    int sink_blocks,
+    int top_k_blocks,
+    int local_blocks,
+    cudaStream_t stream);
+
 void launch_mg_attn_gated_sparse(
     const __nv_bfloat16* q,
     const __nv_bfloat16* gate,

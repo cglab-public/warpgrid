@@ -1708,6 +1708,11 @@ int main(int argc, char** argv) {
     std::string kvqsa_dir;
     int kvqsa_topk = 2048;
     int kvqsa_pin_recent = 0;
+    bool block_sparse = false;
+    int block_sparse_block_size = 64;
+    int block_sparse_topk = 32;
+    int block_sparse_sink = 2;
+    int block_sparse_local = 16;
     std::string eagle3_path;
     int mtp_draft_vocab = -1;
     if (const char* ev = std::getenv("WARPGRID_MTP_DRAFT_VOCAB")) {
@@ -1922,6 +1927,11 @@ int main(int argc, char** argv) {
         else if (a == "--kvqsa-dir" && i + 1 < argc) kvqsa_dir = argv[++i];
         else if (a == "--kvqsa-topk" && i + 1 < argc) kvqsa_topk = std::max(4, std::atoi(argv[++i]));
         else if (a == "--kvqsa-pin-recent" && i + 1 < argc) kvqsa_pin_recent = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--block-sparse") block_sparse = true;
+        else if (a == "--block-sparse-block-size" && i + 1 < argc) block_sparse_block_size = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--block-sparse-topk" && i + 1 < argc) block_sparse_topk = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--block-sparse-sink" && i + 1 < argc) block_sparse_sink = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--block-sparse-local" && i + 1 < argc) block_sparse_local = std::max(0, std::atoi(argv[++i]));
         else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
         else if (a == "--mtp-draft-vocab" && i + 1 < argc) mtp_draft_vocab = std::max(0, std::stoi(argv[++i]));
         else if (a == "--dflash2-tree") dflash2_tree = true;
@@ -4458,6 +4468,11 @@ int main(int argc, char** argv) {
             mgmodel.kvqsa_cfg.dir = kvqsa_dir;
             mgmodel.kvqsa_cfg.top_k = kvqsa_topk;
             mgmodel.kvqsa_cfg.pin_recent = kvqsa_pin_recent;
+            mgmodel.block_sparse_cfg.enabled = block_sparse;
+            mgmodel.block_sparse_cfg.block_size = block_sparse_block_size;
+            mgmodel.block_sparse_cfg.top_k_blocks = block_sparse_topk;
+            mgmodel.block_sparse_cfg.sink_blocks = block_sparse_sink;
+            mgmodel.block_sparse_cfg.local_blocks = block_sparse_local;
             const auto mg_opts = ink::resolve_muse_glimmer_dispatch(
                 ink::active_dispatch_backend(), max_chunk, max_chunk_explicit,
                 bench_mode, bench_prefill, draft_k, dflash2_dir, spec_ngram, no_graph,

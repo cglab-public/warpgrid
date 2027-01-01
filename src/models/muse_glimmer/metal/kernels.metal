@@ -3961,6 +3961,211 @@ kernel void mg_kvqsa_topk_blocks(
     }
 }
 
+struct MgBsaSummaryParams {
+    uint b_begin;
+    uint b_end;
+    uint Hkv;
+    uint HD;
+    uint block_size;
+    uint slot_id;
+    ulong slot_stride;
+    uint max_blocks;
+};
+
+struct MgBsaScoreParams {
+    uint T;
+    uint start_pos;
+    uint max_pin0;
+    uint Hq;
+    uint Hkv;
+    uint HD;
+    uint block_size;
+    uint sink_blocks;
+    uint local_blocks;
+    uint slot_id;
+    uint max_blocks;
+};
+
+struct MgBsaTopkParams {
+    uint T;
+    uint start_pos;
+    uint max_pin0;
+    uint block_size;
+    uint sink_blocks;
+    uint top_k_blocks;
+    uint local_blocks;
+};
+
+kernel void mg_bsa_update_k_summary(
+    device const bfloat* k_cache      [[buffer(0)]],
+    device bfloat* blk_k_summary      [[buffer(1)]],
+    constant MgBsaSummaryParams& p    [[buffer(2)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint2 tg_size                     [[threads_per_threadgroup]])
+{
+    uint b = p.b_begin + tgid.x;
+    uint kh = tgid.y;
+    if (b >= p.b_end || b >= p.max_blocks || kh >= p.Hkv) return;
+    device const bfloat* kc = k_cache + ulong(p.slot_id) * p.slot_stride;
+    ulong dst_base = ((ulong(p.slot_id) * ulong(p.max_blocks) + ulong(b)) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+    float inv_bs = 1.0f / float(p.block_size);
+    uint tok0 = b * p.block_size;
+    for (uint d = tid; d < p.HD; d += tg_size.x) {
+        float sum = 0.0f;
+        for (uint j = 0u; j < p.block_size; ++j) {
+            ulong off = (ulong(tok0 + j) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD) + ulong(d);
+            sum += float(kc[off]);
+        }
+        blk_k_summary[dst_base + ulong(d)] = bfloat(sum * inv_bs);
+    }
+}
+
+kernel void mg_bsa_score_blocks(
+    device const bfloat* q            [[buffer(0)]],
+    device const bfloat* blk_k_summary [[buffer(1)]],
+    device float* scores              [[buffer(2)]],
+    constant MgBsaScoreParams& p      [[buffer(3)]],
+    uint2 gid                         [[thread_position_in_grid]])
+{
+    uint b = gid.x;
+    uint t = gid.y;
+    if (t >= p.T || b >= p.max_pin0) return;
+    uint pos = p.start_pos + t;
+    uint own = pos / p.block_size;
+    uint pin0 = (own > p.local_blocks) ? (own - p.local_blocks) : 0u;
+    uint eff_sink = min(p.sink_blocks, pin0);
+    if (b < eff_sink || b >= pin0) {
+        scores[ulong(t) * ulong(p.max_pin0) + ulong(b)] = -FLT_MAX;
+        return;
+    }
+    uint g = max(1u, p.Hq / p.Hkv);
+    uint d4 = p.HD >> 2u;
+    float scale = rsqrt(float(p.HD));
+    float best = -FLT_MAX;
+    for (uint kh = 0u; kh < p.Hkv; ++kh) {
+        ulong blk_base = ((ulong(p.slot_id) * ulong(p.max_blocks) + ulong(b)) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+        device const bfloat4* bk4 = reinterpret_cast<device const bfloat4*>(blk_k_summary + blk_base);
+        uint h_begin = kh * g;
+        uint h_end = min(p.Hq, h_begin + g);
+        for (uint h = h_begin; h < h_end; ++h) {
+            ulong q_base = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+            device const bfloat4* q4 = reinterpret_cast<device const bfloat4*>(q + q_base);
+            float dsum = 0.0f;
+            for (uint i = 0u; i < d4; ++i) {
+                dsum += dot(float4(q4[i]), float4(bk4[i]));
+            }
+            best = max(best, dsum * scale);
+        }
+    }
+    scores[ulong(t) * ulong(p.max_pin0) + ulong(b)] = best;
+}
+
+kernel void mg_bsa_topk_blocks(
+    device const float* scores        [[buffer(0)]],
+    device int32_t* selected_blocks   [[buffer(1)]],
+    constant MgBsaTopkParams& p       [[buffer(2)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint tg_size                      [[threads_per_threadgroup]])
+{
+    uint t = tgid;
+    if (t >= p.T) return;
+    uint pos = p.start_pos + t;
+    uint own = pos / p.block_size;
+    uint pin0 = (own > p.local_blocks) ? (own - p.local_blocks) : 0u;
+    uint n_sel = p.sink_blocks + p.top_k_blocks;
+    device int32_t* out = selected_blocks + ulong(t) * ulong(n_sel);
+
+    if (pin0 <= n_sel) {
+        for (uint i = tid; i < n_sel; i += tg_size) {
+            out[i] = (i < pin0) ? int32_t(i) : -1;
+        }
+        return;
+    }
+
+    uint eff_sink = min(p.sink_blocks, pin0);
+    for (uint i = tid; i < eff_sink; i += tg_size) {
+        out[i] = int32_t(i);
+    }
+    uint n_topk = n_sel - eff_sink;
+    device int32_t* out_topk = out + eff_sink;
+    device const float* row = scores + ulong(t) * ulong(p.max_pin0);
+
+    threadgroup float s_val[256];
+    threadgroup uint s_cnt[256];
+
+    float lmin = FLT_MAX;
+    float lmax = -FLT_MAX;
+    for (uint b = eff_sink + tid; b < pin0; b += tg_size) {
+        float v = row[b];
+        lmin = min(lmin, v);
+        lmax = max(lmax, v);
+    }
+    s_val[tid] = lmin;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_val[tid] = min(s_val[tid], s_val[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float lo = s_val[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_val[tid] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) s_val[tid] = max(s_val[tid], s_val[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float hi = s_val[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint it = 0u; it < 24u; ++it) {
+        float mid = 0.5f * (lo + hi);
+        uint c = 0u;
+        for (uint b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] >= mid) ++c;
+        }
+        s_cnt[tid] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (s_cnt[0] >= n_topk) lo = mid;
+        else hi = mid;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float thresh = lo;
+
+    threadgroup atomic_uint s_wp;
+    if (tid == 0u) atomic_store_explicit(&s_wp, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = eff_sink + tid; b < pin0; b += tg_size) {
+        if (row[b] > thresh) {
+            uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+            if (wp < n_topk) out_topk[wp] = int32_t(b);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&s_wp, memory_order_relaxed) < n_topk) {
+        for (uint b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] == thresh) {
+                uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+                if (wp < n_topk) out_topk[wp] = int32_t(b);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&s_wp, memory_order_relaxed) < n_topk) {
+        for (uint b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] < thresh) {
+                uint wp = atomic_fetch_add_explicit(&s_wp, 1u, memory_order_relaxed);
+                if (wp < n_topk) out_topk[wp] = int32_t(b);
+            }
+        }
+    }
+}
+
 kernel void mg_attn_gated_sparse_decode_splitk(
     device const bfloat* q             [[buffer(0)]],
     device const bfloat* k_cache       [[buffer(1)]],

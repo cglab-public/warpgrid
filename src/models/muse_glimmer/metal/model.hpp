@@ -36,6 +36,7 @@ public:
     double ssd_cache_gb = 8.0;
     std::string model_dir_;
     KvqsaConfig kvqsa_cfg;
+    BlockSparseConfig block_sparse_cfg;
     PpConfig pp_cfg;
     PpWanSchedulerConfig pp_wan_cfg;
     PpWanTelemetry pp_wan_telemetry;

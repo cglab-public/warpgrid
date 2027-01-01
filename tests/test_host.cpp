@@ -48711,6 +48711,11 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_kvqsa_compress_score_and_topk_cpu", muse_glimmer_kvqsa_tests::test_compress_score_and_topk_cpu);
     run_test("muse_glimmer_kvqsa_sparse_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_sparse_exact_dense_equivalence_cpu);
     run_test("muse_glimmer_kvqsa_sparse_needle_selection_cpu", muse_glimmer_kvqsa_tests::test_sparse_needle_selection_cpu);
+    run_test("muse_glimmer_bsa_config_thresholds_and_ranges", muse_glimmer_kvqsa_tests::test_bsa_config_thresholds_and_ranges);
+    run_test("muse_glimmer_bsa_summary_and_selection_cpu", muse_glimmer_kvqsa_tests::test_bsa_summary_and_selection_cpu);
+    run_test("muse_glimmer_bsa_exact_dense_equivalence_cpu", muse_glimmer_kvqsa_tests::test_bsa_exact_dense_equivalence_cpu);
+    run_test("muse_glimmer_bsa_needle_retrieval_cpu", muse_glimmer_kvqsa_tests::test_bsa_needle_retrieval_cpu);
+    run_test("muse_glimmer_bsa_cli_toml_options", muse_glimmer_kvqsa_tests::test_bsa_cli_toml_options);
     run_test("pinforge_kv_algebraic_nolu_identity", pinforge_kv_tests::test_algebraic_nolu_identity);
     run_test("pinforge_kv_fwht128_orthogonality_and_inner_product", pinforge_kv_tests::test_fwht128_orthogonality_and_inner_product);
     run_test("pinforge_kv_pack_decode_nolu_and_dc_gain", pinforge_kv_tests::test_pack_decode_nolu_and_dc_gain);

@@ -15656,6 +15656,237 @@ void launch_mg_kvqsa_topk_blocks(
         scores, selected_blocks, T, start_pos, max_pin0, compress_ratio, n_sel, n_pin);
 }
 
+__global__ void mg_bsa_update_k_summary_kernel(
+    const __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ blk_k_summary,
+    int b_begin,
+    int b_end,
+    int Hkv,
+    int HD,
+    int block_size,
+    int max_blocks) {
+    const int b = b_begin + blockIdx.x;
+    const int kh = blockIdx.y;
+    if (b >= b_end || b >= max_blocks || kh >= Hkv) return;
+    const float inv_bs = 1.0f / static_cast<float>(block_size);
+    const size_t dst_base = (static_cast<size_t>(b) * static_cast<size_t>(Hkv) + kh) * static_cast<size_t>(HD);
+    const int tok0 = b * block_size;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int j = 0; j < block_size; ++j) {
+            const size_t off = (static_cast<size_t>(tok0 + j) * static_cast<size_t>(Hkv) + kh) *
+                               static_cast<size_t>(HD) + d;
+            sum += __bfloat162float(k_cache[off]);
+        }
+        blk_k_summary[dst_base + d] = __float2bfloat16(sum * inv_bs);
+    }
+}
+
+__global__ void mg_bsa_score_blocks_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ blk_k_summary,
+    float* __restrict__ scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int Hq,
+    int Hkv,
+    int HD,
+    int block_size,
+    int sink_blocks,
+    int local_blocks) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T || b >= max_pin0) return;
+    const int pos = start_pos + t;
+    const int own = pos / block_size;
+    const int pin0 = (own > local_blocks) ? (own - local_blocks) : 0;
+    const int eff_sink = (sink_blocks < pin0) ? sink_blocks : pin0;
+    if (b < eff_sink || b >= pin0) {
+        scores[static_cast<size_t>(t) * static_cast<size_t>(max_pin0) + b] = -FLT_MAX;
+        return;
+    }
+    const int g = (Hkv > 0 && Hq >= Hkv) ? (Hq / Hkv) : 1;
+    const float scale = rsqrtf(static_cast<float>(HD));
+    float best = -FLT_MAX;
+    for (int kh = 0; kh < Hkv; ++kh) {
+        const __nv_bfloat16* bk =
+            blk_k_summary + (static_cast<size_t>(b) * static_cast<size_t>(Hkv) + kh) * static_cast<size_t>(HD);
+        const int h_begin = kh * g;
+        const int h_end = ((h_begin + g) < Hq) ? (h_begin + g) : Hq;
+        for (int h = h_begin; h < h_end; ++h) {
+            const __nv_bfloat16* qh =
+                q + (static_cast<size_t>(t) * static_cast<size_t>(Hq) + h) * static_cast<size_t>(HD);
+            float dot = 0.0f;
+            for (int d = 0; d < HD; ++d) {
+                dot += __bfloat162float(qh[d]) * __bfloat162float(bk[d]);
+            }
+            best = fmaxf(best, dot * scale);
+        }
+    }
+    scores[static_cast<size_t>(t) * static_cast<size_t>(max_pin0) + b] = best;
+}
+
+__global__ void mg_bsa_topk_blocks_kernel(
+    const float* __restrict__ scores,
+    int32_t* __restrict__ selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int block_size,
+    int sink_blocks,
+    int top_k_blocks,
+    int local_blocks) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int tg_size = blockDim.x;
+    const int pos = start_pos + t;
+    const int own = pos / block_size;
+    const int pin0 = (own > local_blocks) ? (own - local_blocks) : 0;
+    const int n_sel = sink_blocks + top_k_blocks;
+    int32_t* out = selected_blocks + static_cast<size_t>(t) * static_cast<size_t>(n_sel);
+
+    if (pin0 <= n_sel) {
+        for (int i = tid; i < n_sel; i += tg_size) {
+            out[i] = (i < pin0) ? i : -1;
+        }
+        return;
+    }
+
+    const int eff_sink = (sink_blocks < pin0) ? sink_blocks : pin0;
+    for (int i = tid; i < eff_sink; i += tg_size) {
+        out[i] = i;
+    }
+    const int n_topk = n_sel - eff_sink;
+    int32_t* out_topk = out + eff_sink;
+    const float* row = scores + static_cast<size_t>(t) * static_cast<size_t>(max_pin0);
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_wp;
+
+    float lmin = FLT_MAX;
+    float lmax = -FLT_MAX;
+    for (int b = eff_sink + tid; b < pin0; b += tg_size) {
+        const float v = row[b];
+        lmin = fminf(lmin, v);
+        lmax = fmaxf(lmax, v);
+    }
+    s_val[tid] = lmin;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_val[tid] = fminf(s_val[tid], s_val[tid + s]);
+        __syncthreads();
+    }
+    float lo = s_val[0];
+    __syncthreads();
+    s_val[tid] = lmax;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_val[tid] = fmaxf(s_val[tid], s_val[tid + s]);
+        __syncthreads();
+    }
+    float hi = s_val[0];
+    __syncthreads();
+
+    for (int it = 0; it < 24; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        uint32_t c = 0;
+        for (int b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] >= mid) ++c;
+        }
+        s_cnt[tid] = c;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            __syncthreads();
+        }
+        if (static_cast<int>(s_cnt[0]) >= n_topk) lo = mid;
+        else hi = mid;
+        __syncthreads();
+    }
+    const float thresh = lo;
+
+    if (tid == 0) s_wp = 0;
+    __syncthreads();
+    for (int b = eff_sink + tid; b < pin0; b += tg_size) {
+        if (row[b] > thresh) {
+            const uint32_t wp = atomicAdd(&s_wp, 1u);
+            if (static_cast<int>(wp) < n_topk) out_topk[wp] = b;
+        }
+    }
+    __syncthreads();
+    if (static_cast<int>(s_wp) < n_topk) {
+        for (int b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] == thresh) {
+                const uint32_t wp = atomicAdd(&s_wp, 1u);
+                if (static_cast<int>(wp) < n_topk) out_topk[wp] = b;
+            }
+        }
+    }
+    __syncthreads();
+    if (static_cast<int>(s_wp) < n_topk) {
+        for (int b = eff_sink + tid; b < pin0; b += tg_size) {
+            if (row[b] < thresh) {
+                const uint32_t wp = atomicAdd(&s_wp, 1u);
+                if (static_cast<int>(wp) < n_topk) out_topk[wp] = b;
+            }
+        }
+    }
+}
+
+void launch_mg_bsa_update_k_summary(
+    const __nv_bfloat16* k_cache,
+    __nv_bfloat16* blk_k_summary,
+    int b_begin,
+    int b_end,
+    int Hkv,
+    int HD,
+    int block_size,
+    int max_blocks,
+    cudaStream_t stream) {
+    const int eff_end = (b_end < max_blocks) ? b_end : max_blocks;
+    if (eff_end <= b_begin || Hkv <= 0 || HD <= 0 || block_size <= 0) return;
+    mg_bsa_update_k_summary_kernel<<<dim3(eff_end - b_begin, Hkv), dim3(128), 0, stream>>>(
+        k_cache, blk_k_summary, b_begin, eff_end, Hkv, HD, block_size, max_blocks);
+}
+
+void launch_mg_bsa_score_blocks(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* blk_k_summary,
+    float* scores,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int Hq,
+    int Hkv,
+    int HD,
+    int block_size,
+    int sink_blocks,
+    int local_blocks,
+    cudaStream_t stream) {
+    if (T <= 0 || max_pin0 <= 0) return;
+    mg_bsa_score_blocks_kernel<<<dim3((max_pin0 + 127) / 128, T), dim3(128), 0, stream>>>(
+        q, blk_k_summary, scores, T, start_pos, max_pin0, Hq, Hkv, HD, block_size, sink_blocks, local_blocks);
+}
+
+void launch_mg_bsa_topk_blocks(
+    const float* scores,
+    int32_t* selected_blocks,
+    int T,
+    int start_pos,
+    int max_pin0,
+    int block_size,
+    int sink_blocks,
+    int top_k_blocks,
+    int local_blocks,
+    cudaStream_t stream) {
+    if (T <= 0 || (sink_blocks + top_k_blocks) <= 0) return;
+    mg_bsa_topk_blocks_kernel<<<dim3(T), dim3(256), 0, stream>>>(
+        scores, selected_blocks, T, start_pos, max_pin0, block_size, sink_blocks, top_k_blocks, local_blocks);
+}
+
 void launch_mg_attn_gated_sparse(
     const __nv_bfloat16* q,
     const __nv_bfloat16* gate,
