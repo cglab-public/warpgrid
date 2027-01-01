@@ -935,6 +935,28 @@ public:
     }
 };
 
+inline uint64_t ds_cold_moe_max_slot_retained_bytes(const DsColdMoeRecord* recs, size_t n) noexcept {
+    if (!recs || n == 0u) return 0ull;
+    uint64_t max_gate_t = 0, max_gate_suh = 0, max_gate_svh = 0;
+    uint64_t max_up_t = 0, max_up_suh = 0, max_up_svh = 0;
+    uint64_t max_down_t = 0, max_down_suh = 0, max_down_svh = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& r = recs[i];
+        max_gate_t = std::max<uint64_t>(max_gate_t, std::max<uint64_t>(16u, r.gate_t_bytes));
+        max_gate_suh = std::max<uint64_t>(max_gate_suh, std::max<uint64_t>(16u, r.suh_gate_bytes));
+        max_gate_svh = std::max<uint64_t>(max_gate_svh, std::max<uint64_t>(16u, r.svh_gate_bytes));
+        max_up_t = std::max<uint64_t>(max_up_t, std::max<uint64_t>(16u, r.up_t_bytes));
+        max_up_suh = std::max<uint64_t>(max_up_suh, std::max<uint64_t>(16u, r.suh_up_bytes));
+        max_up_svh = std::max<uint64_t>(max_up_svh, std::max<uint64_t>(16u, r.svh_up_bytes));
+        max_down_t = std::max<uint64_t>(max_down_t, std::max<uint64_t>(16u, r.down_t_bytes));
+        max_down_suh = std::max<uint64_t>(max_down_suh, std::max<uint64_t>(16u, r.suh_down_bytes));
+        max_down_svh = std::max<uint64_t>(max_down_svh, std::max<uint64_t>(16u, r.svh_down_bytes));
+    }
+    return max_gate_t + max_gate_suh + max_gate_svh +
+           max_up_t + max_up_suh + max_up_svh +
+           max_down_t + max_down_suh + max_down_svh;
+}
+
 class DsColdMoeStoreReader {
     int fd_ = -1;
     std::string path_;
@@ -957,6 +979,9 @@ public:
     bool is_open() const noexcept { return fd_ >= 0; }
     const DsColdMoeFileHeader& header() const noexcept { return hdr_; }
     size_t num_records() const noexcept { return records_.size(); }
+    uint64_t max_slot_retained_bytes() const noexcept {
+        return ds_cold_moe_max_slot_retained_bytes(records_.data(), records_.size());
+    }
 
     bool open_and_validate(const std::string& path,
                            uint32_t expected_tp_size,

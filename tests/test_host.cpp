@@ -120,6 +120,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/pp_comm.hpp"
 #include "../src/pp_wan_scheduler.hpp"
 #include "../src/bf16x.hpp"
+#include "../src/deepseek_profile.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/cuda/exl3_moe_det.hpp"
 #include "../src/ds_slot_state_format.hpp"
@@ -50941,6 +50942,220 @@ int main(int argc, char** argv) {
     run_test("cli_options_registry_integrity", cli_options_parity_tests::test_cli_options_registry_integrity);
     run_test("cli_options_100pct_main_cpp_parity", cli_options_parity_tests::test_cli_options_100pct_main_cpp_parity);
     run_test("toml_config_to_argv_roundtrip_new_and_repeatable_flags", cli_options_parity_tests::test_toml_config_to_argv_roundtrip_new_and_repeatable_flags);
+    run_test("deepseek_metal_exp_cache_budget_mac_tiers", []() {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t fixed_20g = 20ull * kGiB;
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 48ull * kGiB;
+            in.fixed_alloc_bytes = fixed_20g;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(!r.override_applied);
+            EXPECT_TRUE(!r.override_clamped);
+            const double budget_gib = static_cast<double>(r.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(std::fabs(budget_gib - 23.2) < 0.05);
+            EXPECT_TRUE(in.fixed_alloc_bytes + r.budget_bytes < in.recommended_max_working_set_bytes);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 72ull * kGiB;
+            in.fixed_alloc_bytes = fixed_20g;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(!r.override_applied);
+            const double budget_gib = static_cast<double>(r.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(std::fabs(budget_gib - 44.8) < 0.05);
+            EXPECT_TRUE(in.fixed_alloc_bytes + r.budget_bytes < in.recommended_max_working_set_bytes);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = static_cast<uint64_t>(107.5 * static_cast<double>(kGiB));
+            in.fixed_alloc_bytes = fixed_20g;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(!r.override_applied);
+            EXPECT_TRUE(!r.override_clamped);
+            const double budget_gib = static_cast<double>(r.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(budget_gib >= 72.0 && budget_gib <= 78.0);
+            EXPECT_TRUE(std::fabs(budget_gib - 76.75) < 0.05);
+            EXPECT_TRUE(in.fixed_alloc_bytes + r.budget_bytes + 10ull * kGiB <= in.recommended_max_working_set_bytes);
+
+            in.fixed_alloc_bytes = 24ull * kGiB;
+            auto r24 = ink::compute_ds_metal_exp_cache_budget(in);
+            const double budget24_gib = static_cast<double>(r24.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(budget24_gib >= 72.0 && budget24_gib <= 78.0);
+            EXPECT_TRUE(std::fabs(budget24_gib - 72.75) < 0.05);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = static_cast<uint64_t>(161.25 * static_cast<double>(kGiB));
+            in.fixed_alloc_bytes = fixed_20g;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(!r.override_applied);
+            EXPECT_EQ(r.effective_headroom_bytes, 12ull * kGiB);
+            const double budget_gib = static_cast<double>(r.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(std::fabs(budget_gib - 129.25) < 0.05);
+            EXPECT_TRUE(in.fixed_alloc_bytes + r.budget_bytes + 12ull * kGiB <= in.recommended_max_working_set_bytes);
+        }
+    });
+    run_test("deepseek_metal_exp_cache_budget_override_and_safety_floor", []() {
+        constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t ws_128 = static_cast<uint64_t>(107.5 * static_cast<double>(kGiB));
+        const uint64_t fixed_20g = 20ull * kGiB;
+
+        EXPECT_TRUE(std::fabs(ink::parse_ds_cache_override_gb("60") - 60.0) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::parse_ds_cache_override_gb("  75.5  ") - 75.5) < 1e-9);
+        EXPECT_TRUE(std::fabs(ink::parse_ds_cache_override_gb("0") - 0.0) < 1e-9);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb(nullptr) < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("   ") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("abc") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("-5") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("-0") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("NaN") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("inf") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("64GB") < 0.0);
+        EXPECT_TRUE(ink::parse_ds_cache_override_gb("1e500") < 0.0);
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.override_gb = ink::parse_ds_cache_override_gb("64");
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(!r.override_clamped);
+            EXPECT_EQ(r.budget_bytes, 64ull * kGiB);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.override_gb = ink::parse_ds_cache_override_gb("0");
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(!r.override_clamped);
+            EXPECT_EQ(r.budget_bytes, 0ull);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.override_gb = ink::parse_ds_cache_override_gb("120");
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(r.override_clamped);
+            const uint64_t expected_cap = ws_128 - 4ull * kGiB - fixed_20g;
+            EXPECT_EQ(r.budget_bytes, expected_cap);
+            EXPECT_TRUE(in.fixed_alloc_bytes + r.budget_bytes + 4ull * kGiB <= ws_128);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.override_gb = 1e30;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(r.override_clamped);
+            EXPECT_EQ(r.budget_bytes, ws_128 - 4ull * kGiB - fixed_20g);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.override_gb = ink::parse_ds_cache_override_gb("invalid");
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(!r.override_applied);
+            const double budget_gib = static_cast<double>(r.budget_bytes) / static_cast<double>(kGiB);
+            EXPECT_TRUE(std::fabs(budget_gib - 76.75) < 0.05);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = ws_128;
+            in.fixed_alloc_bytes = fixed_20g;
+            in.safety_headroom_bytes = 16ull * kGiB;
+            in.override_gb = 80.0;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(r.override_clamped);
+            EXPECT_EQ(r.budget_bytes, ws_128 - 16ull * kGiB - fixed_20g);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 48ull * kGiB;
+            in.fixed_alloc_bytes = 46ull * kGiB;
+            auto r_auto = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_EQ(r_auto.budget_bytes, 0ull);
+            in.override_gb = 10.0;
+            auto r_ovr = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r_ovr.override_applied);
+            EXPECT_TRUE(r_ovr.override_clamped);
+            EXPECT_EQ(r_ovr.budget_bytes, 0ull);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 48ull * kGiB;
+            in.fixed_alloc_bytes = 52ull * kGiB;
+            EXPECT_EQ(ink::compute_ds_metal_exp_cache_budget(in).budget_bytes, 0ull);
+            in.override_gb = 5.0;
+            EXPECT_EQ(ink::compute_ds_metal_exp_cache_budget(in).budget_bytes, 0ull);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 2ull * kGiB;
+            in.fixed_alloc_bytes = 0ull;
+            EXPECT_EQ(ink::compute_ds_metal_exp_cache_budget(in).budget_bytes, 0ull);
+        }
+
+        {
+            ink::DsMetalExpCacheBudgetInputs in{};
+            in.recommended_max_working_set_bytes = 0ull;
+            in.fixed_alloc_bytes = fixed_20g;
+            EXPECT_EQ(ink::compute_ds_metal_exp_cache_budget(in).budget_bytes, 0ull);
+            in.override_gb = 32.0;
+            auto r = ink::compute_ds_metal_exp_cache_budget(in);
+            EXPECT_TRUE(r.override_applied);
+            EXPECT_TRUE(!r.override_clamped);
+            EXPECT_EQ(r.budget_bytes, 32ull * kGiB);
+        }
+
+        EXPECT_EQ(ink::compute_ds_metal_exp_cache_slots(0ull, 20ull << 20, 1000u), (size_t)1u);
+        EXPECT_EQ(ink::compute_ds_metal_exp_cache_slots(75ull * kGiB, 0ull, 1000u), (size_t)1u);
+        EXPECT_EQ(ink::compute_ds_metal_exp_cache_slots(75ull * kGiB, 20ull << 20, 0u), (size_t)3840u);
+        EXPECT_EQ(ink::compute_ds_metal_exp_cache_slots(75ull * kGiB, 20ull << 20, 2000u), (size_t)2000u);
+
+        ink::DsColdMoeRecord mixed[2]{};
+        mixed[0].gate_t_bytes = 12u << 20;
+        mixed[0].suh_gate_bytes = 1024u;
+        mixed[0].svh_gate_bytes = 1024u;
+        mixed[0].up_t_bytes = 4u << 20;
+        mixed[0].suh_up_bytes = 1024u;
+        mixed[0].svh_up_bytes = 1024u;
+        mixed[0].down_t_bytes = 4u << 20;
+        mixed[0].suh_down_bytes = 1024u;
+        mixed[0].svh_down_bytes = 1024u;
+        mixed[1].gate_t_bytes = 4u << 20;
+        mixed[1].suh_gate_bytes = 1024u;
+        mixed[1].svh_gate_bytes = 1024u;
+        mixed[1].up_t_bytes = 4u << 20;
+        mixed[1].suh_up_bytes = 1024u;
+        mixed[1].svh_up_bytes = 1024u;
+        mixed[1].down_t_bytes = 12u << 20;
+        mixed[1].suh_down_bytes = 1024u;
+        mixed[1].svh_down_bytes = 1024u;
+        EXPECT_EQ(ink::ds_cold_moe_max_slot_retained_bytes(nullptr, 0u), 0ull);
+        EXPECT_EQ(ink::ds_cold_moe_max_slot_retained_bytes(mixed, 2u), (28ull << 20) + 6ull * 1024ull);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

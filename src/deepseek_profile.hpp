@@ -203,7 +203,7 @@ inline double parse_ds_cache_override_gb(const char* primary_env, const char* le
         double v = std::strtod(s, &end);
         if (end == s) return -1.0;
         while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
-        if (*end != '\0' || !std::isfinite(v) || v < 0.0) return -1.0;
+        if (*end != '\0' || !std::isfinite(v) || v < 0.0 || std::signbit(v)) return -1.0;
         return v;
     };
     double p = parse_one(primary_env);
@@ -263,6 +263,87 @@ inline uint64_t compute_ds_exp_cache_budget(const DsExpCacheBudgetInputs& in) {
     }
 
     return std::min(ws_cap, avail_cap);
+}
+
+struct DsMetalExpCacheBudgetInputs {
+    uint64_t recommended_max_working_set_bytes = 0;
+    uint64_t fixed_alloc_bytes = 0;
+    uint64_t safety_headroom_bytes = 0;
+    double override_gb = -1.0;
+};
+
+struct DsMetalExpCacheBudgetResult {
+    uint64_t budget_bytes = 0;
+    uint64_t safe_ceiling_bytes = 0;
+    uint64_t effective_headroom_bytes = 0;
+    bool override_applied = false;
+    bool override_clamped = false;
+};
+
+inline DsMetalExpCacheBudgetResult compute_ds_metal_exp_cache_budget(const DsMetalExpCacheBudgetInputs& in) {
+    constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    constexpr uint64_t kMinSafetyFloorBytes = 4ull * kGiB;
+    constexpr uint64_t kMaxAutoHeadroomBytes = 12ull * kGiB;
+    auto sat_sub = [](uint64_t a, uint64_t b) -> uint64_t {
+        return (a > b) ? (a - b) : 0ull;
+    };
+    auto scale_pct = [](uint64_t v, uint64_t pct) -> uint64_t {
+        return (v / 100u) * pct + ((v % 100u) * pct) / 100u;
+    };
+
+    DsMetalExpCacheBudgetResult res{};
+    const bool has_ws = (in.recommended_max_working_set_bytes > 0ull);
+    const uint64_t auto_headroom = (in.safety_headroom_bytes > 0ull)
+        ? in.safety_headroom_bytes
+        : (has_ws
+            ? std::clamp<uint64_t>(scale_pct(in.recommended_max_working_set_bytes, 10u),
+                                   std::min<uint64_t>(kMinSafetyFloorBytes, in.recommended_max_working_set_bytes),
+                                   kMaxAutoHeadroomBytes)
+            : 0ull);
+    const uint64_t floor_headroom = (in.safety_headroom_bytes > 0ull)
+        ? in.safety_headroom_bytes
+        : (has_ws ? std::min<uint64_t>(kMinSafetyFloorBytes, in.recommended_max_working_set_bytes) : 0ull);
+
+    const uint64_t auto_ceiling = has_ws
+        ? sat_sub(sat_sub(in.recommended_max_working_set_bytes, auto_headroom), in.fixed_alloc_bytes)
+        : 0ull;
+    const uint64_t hard_ceiling = has_ws
+        ? sat_sub(sat_sub(in.recommended_max_working_set_bytes, floor_headroom), in.fixed_alloc_bytes)
+        : UINT64_MAX;
+
+    if (std::isfinite(in.override_gb) && in.override_gb >= 0.0 && !std::signbit(in.override_gb)) {
+        res.override_applied = true;
+        res.effective_headroom_bytes = floor_headroom;
+        res.safe_ceiling_bytes = hard_ceiling;
+        const double bytes_f = in.override_gb * static_cast<double>(kGiB);
+        const uint64_t requested = (!std::isfinite(bytes_f) || bytes_f >= static_cast<double>(UINT64_MAX))
+            ? UINT64_MAX
+            : static_cast<uint64_t>(bytes_f);
+        if (has_ws && requested > hard_ceiling) {
+            res.budget_bytes = hard_ceiling;
+            res.override_clamped = true;
+        } else {
+            res.budget_bytes = requested;
+        }
+        return res;
+    }
+
+    res.effective_headroom_bytes = auto_headroom;
+    res.safe_ceiling_bytes = auto_ceiling;
+    res.budget_bytes = auto_ceiling;
+    return res;
+}
+
+inline size_t compute_ds_metal_exp_cache_slots(uint64_t budget_bytes,
+                                               uint64_t bytes_per_expert,
+                                               size_t max_experts = 0) {
+    if (budget_bytes == 0ull || bytes_per_expert == 0ull) return 1u;
+    uint64_t slots = budget_bytes / bytes_per_expert;
+    if (slots == 0ull) slots = 1u;
+    if (max_experts > 0u && slots > static_cast<uint64_t>(max_experts)) {
+        slots = static_cast<uint64_t>(max_experts);
+    }
+    return static_cast<size_t>(std::min<uint64_t>(slots, static_cast<uint64_t>(SIZE_MAX)));
 }
 
 }

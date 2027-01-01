@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "metal/deepseek_v41_metal.hpp"
+#include "deepseek_profile.hpp"
 #include "ds_slot_state_format.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -333,6 +334,7 @@ struct DeepSeekV41Model::Impl {
     uint64_t cold_hits = 0;
     uint64_t cold_misses = 0;
     uint64_t cold_nvme_bytes = 0;
+    uint64_t allocated_bytes = 0;
 
     MetalDsparkState dspark;
 
@@ -342,6 +344,7 @@ struct DeepSeekV41Model::Impl {
         if (!b) throw std::runtime_error("Metal buffer allocation failed (" + std::to_string(sz) + " bytes)");
         if (init_data && nbytes > 0) std::memcpy(b.contents, init_data, nbytes);
         else std::memset(b.contents, 0, sz);
+        allocated_bytes += static_cast<uint64_t>(sz);
         return b;
     }
 
@@ -1629,11 +1632,6 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         impl_->cold_plan = DsColdMoePlan::build(
             cfg.num_hidden_layers, (uint32_t)cfg.n_routed_experts, cold_moe.cold_pct, false,
             counts.empty() ? nullptr : &counts);
-        if (cold_moe.cache_mb > 0) {
-            size_t est_exp_bytes = 3ull * (size_t)cfg.hidden_size * (size_t)cfg.expert_intermediate_size + 65536ull;
-            size_t budget_bytes = (size_t)cold_moe.cache_mb * 1024ull * 1024ull;
-            impl_->cold_lru_cap = std::max<size_t>(1u, budget_bytes / std::max<size_t>(1u, est_exp_bytes));
-        }
     }
 
     DsColdMoeStoreWriter cold_writer;
@@ -1882,6 +1880,39 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->b_cold_u = impl_->alloc_buf(T_cap * (size_t)cfg.expert_intermediate_size * sizeof(float));
     impl_->b_cold_a = impl_->alloc_buf(T_cap * (size_t)cfg.expert_intermediate_size * sizeof(float));
     impl_->b_cold_d = impl_->alloc_buf(T_cap * top_k * D * sizeof(float));
+
+    if (impl_->cold_plan.active()) {
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        DsMetalExpCacheBudgetInputs bin{};
+        bin.recommended_max_working_set_bytes = static_cast<uint64_t>([impl_->dev recommendedMaxWorkingSetSize]);
+        bin.fixed_alloc_bytes = impl_->allocated_bytes;
+        const double env_gb = parse_ds_cache_override_gb(std::getenv("WARPGRID_DS_CACHE_GB"));
+        if (env_gb >= 0.0) {
+            bin.override_gb = env_gb;
+        } else if (cold_moe.cache_mb >= 0) {
+            bin.override_gb = static_cast<double>(cold_moe.cache_mb) / 1024.0;
+        }
+        const DsMetalExpCacheBudgetResult budget = compute_ds_metal_exp_cache_budget(bin);
+        uint64_t bytes_per_expert = impl_->cold_reader.max_slot_retained_bytes();
+        if (bytes_per_expert == 0ull) {
+            bytes_per_expert = 3ull * static_cast<uint64_t>(cfg.hidden_size) *
+                               static_cast<uint64_t>(cfg.expert_intermediate_size) + 65536ull;
+        }
+        impl_->cold_lru_cap = compute_ds_metal_exp_cache_slots(
+            budget.budget_bytes, bytes_per_expert, impl_->cold_reader.num_records());
+        fprintf(stderr,
+                "[warpgrid-ds-metal] exp_cache budget=%.2f GiB (%zu/%zu cold experts, %.2f MiB/exp; "
+                "rec_ws=%.2f GiB, fixed=%.2f GiB, headroom=%.2f GiB%s%s)\n",
+                static_cast<double>(budget.budget_bytes) / kGiB,
+                impl_->cold_lru_cap,
+                impl_->cold_reader.num_records(),
+                static_cast<double>(bytes_per_expert) / (1024.0 * 1024.0),
+                static_cast<double>(bin.recommended_max_working_set_bytes) / kGiB,
+                static_cast<double>(bin.fixed_alloc_bytes) / kGiB,
+                static_cast<double>(budget.effective_headroom_bytes) / kGiB,
+                budget.override_applied ? ", override" : "",
+                budget.override_clamped ? ":clamped" : "");
+    }
 }
 
 void DeepSeekV41Model::run_tp_worker() {}
