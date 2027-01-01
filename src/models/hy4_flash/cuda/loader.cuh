@@ -634,6 +634,25 @@ void Hy4FlashModel::load_engram_layer(const SafetensorsFile& st, int layer_idx, 
             const size_t cur = std::min(chunk_bytes, local_bytes - done);
             st.pread_nocache_slice(emb_name, base_byte_off + done, static_cast<uint8_t*>(eg.table_ptr) + done, cur);
         }
+
+        if (eg.fp8_table) {
+            const std::string scale_name = hy4_flash_ref::engram_resolve_fp8_scale_name(
+                [&](const std::string& candidate) { return hy4_resolve_name(st, candidate); },
+                pfx + "multi_head_embedding.embedding.weight");
+            if (!scale_name.empty()) {
+                const TensorMeta& sm = st.info(scale_name);
+                (void)hy4_flash_ref::engram_fp8_scale_desc(
+                    scale_name, sm.dtype, sm.shape, sm.nbytes, eg.vocab_start, eg.vocab_end);
+                const size_t scale_bytes = local_rows * sizeof(uint16_t);
+                void* scale_dev_raw = nullptr;
+                eg.table_scale_host = host_pinned_alloc(scale_bytes, &scale_dev_raw);
+                eg.table_scale_dev = static_cast<__nv_bfloat16*>(scale_dev_raw);
+                hy4_flash_ref::engram_load_fp8_scales(
+                    scale_name, sm.dtype, sm.shape, sm.nbytes, eg.vocab_start, eg.vocab_end,
+                    static_cast<uint16_t*>(eg.table_scale_host),
+                    [&](size_t off, void* dst, size_t n) { st.pread_nocache_slice(scale_name, off, dst, n); });
+            }
+        }
     }
 
     const int local_cols = eg.local_heads * eg.head_dim;

@@ -899,3 +899,169 @@ static void test_hy4_flash_inplace_prefix_max_truncate_bounds() {
     cfg.use_compressed_indexer = false;
     assert(cfg.inplace_max_truncate_for(262144, 1024) == 262144);
 }
+
+static void test_hy4_flash_engram_fp8_scale_loading_and_math() {
+    namespace ref = ink::hy4_flash_ref;
+    constexpr int D = 96;
+    constexpr int64_t kTotalRows = 12;
+    constexpr int64_t kVocabStart = 3;
+    constexpr int64_t kVocabEnd = 9;
+    constexpr size_t kLocalRows = static_cast<size_t>(kVocabEnd - kVocabStart);
+
+    const auto f32_to_f16 = [](float x) -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &x, sizeof(u));
+        const uint16_t sign = static_cast<uint16_t>((u >> 16u) & 0x8000u);
+        const int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
+        const uint32_t mant = u & 0x7FFFFFu;
+        if (exp <= 0) return sign;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10u) | static_cast<uint16_t>(mant >> 13u));
+    };
+
+    std::vector<float> f32_scales(static_cast<size_t>(kTotalRows));
+    std::vector<uint16_t> bf16_scales(static_cast<size_t>(kTotalRows));
+    std::vector<uint16_t> f16_scales(static_cast<size_t>(kTotalRows));
+    for (int64_t r = 0; r < kTotalRows; ++r) {
+        const float sc = (r == 5) ? 0.0f : (r == 4 ? 1e-4f : 0.002f * static_cast<float>(r + 1));
+        f32_scales[static_cast<size_t>(r)] = sc;
+        bf16_scales[static_cast<size_t>(r)] = ref::f32_to_bf16_bits(sc);
+        f16_scales[static_cast<size_t>(r)] = f32_to_f16(sc);
+    }
+
+    auto read_bytes = [](const void* base) {
+        return [base](size_t off, void* dst, size_t n) {
+            std::memcpy(dst, static_cast<const uint8_t*>(base) + off, n);
+        };
+    };
+
+    const auto d_f32 = ref::engram_fp8_scale_desc(
+        "s_f32", "F32", {kTotalRows}, f32_scales.size() * sizeof(float), kVocabStart, kVocabEnd);
+    assert(d_f32.layout == ref::EngramScaleLayout::PerRow);
+    assert(d_f32.elem_bytes == 4u);
+    assert(d_f32.byte_offset == static_cast<size_t>(kVocabStart) * 4u);
+    assert(d_f32.read_bytes == kLocalRows * 4u);
+
+    std::vector<uint16_t> loaded_f32(kLocalRows, 0xFFFFu);
+    ref::engram_load_fp8_scales(
+        "s_f32", "F32", {kTotalRows}, f32_scales.size() * sizeof(float),
+        kVocabStart, kVocabEnd, loaded_f32.data(), read_bytes(f32_scales.data()));
+    for (size_t i = 0; i < kLocalRows; ++i) {
+        assert(loaded_f32[i] == bf16_scales[static_cast<size_t>(kVocabStart) + i]);
+    }
+
+    std::vector<uint16_t> loaded_bf16_2d(kLocalRows, 0xFFFFu);
+    ref::engram_load_fp8_scales(
+        "s_bf16_2d", "BF16", {kTotalRows, 1}, bf16_scales.size() * sizeof(uint16_t),
+        kVocabStart, kVocabEnd, loaded_bf16_2d.data(), read_bytes(bf16_scales.data()));
+    for (size_t i = 0; i < kLocalRows; ++i) {
+        assert(loaded_bf16_2d[i] == bf16_scales[static_cast<size_t>(kVocabStart) + i]);
+    }
+
+    std::vector<uint16_t> loaded_f16(kLocalRows, 0xFFFFu);
+    ref::engram_load_fp8_scales(
+        "s_f16", "F16", {kTotalRows}, f16_scales.size() * sizeof(uint16_t),
+        kVocabStart, kVocabEnd, loaded_f16.data(), read_bytes(f16_scales.data()));
+    for (size_t i = 0; i < kLocalRows; ++i) {
+        const float expected = f32_scales[static_cast<size_t>(kVocabStart) + i];
+        const float got = ref::bf16_bits_to_f32(loaded_f16[i]);
+        if (expected == 0.0f) {
+            assert(got == 0.0f);
+        } else {
+            assert(std::fabs(got - expected) / expected < 0.02f);
+        }
+    }
+
+    const float scalar_val = 0.03125f;
+    std::vector<uint16_t> loaded_scalar(kLocalRows, 0u);
+    ref::engram_load_fp8_scales(
+        "s_scalar", "F32", {1, 1}, sizeof(float),
+        kVocabStart, kVocabEnd, loaded_scalar.data(), read_bytes(&scalar_val));
+    for (size_t i = 0; i < kLocalRows; ++i) {
+        assert(loaded_scalar[i] == ref::f32_to_bf16_bits(scalar_val));
+    }
+
+    const auto d_empty_scalar = ref::engram_fp8_scale_desc("s_empty", "BF16", {}, sizeof(uint16_t), kVocabStart, kVocabEnd);
+    assert(d_empty_scalar.layout == ref::EngramScaleLayout::Scalar);
+
+    bool empty_slice_read = false;
+    ref::engram_load_fp8_scales(
+        "s_zero_rows", "BF16", {kTotalRows}, bf16_scales.size() * sizeof(uint16_t),
+        kVocabStart, kVocabStart, nullptr,
+        [&](size_t, void*, size_t) { empty_slice_read = true; });
+    assert(!empty_slice_read);
+
+    const std::string base = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    assert(ref::engram_resolve_fp8_scale_name(
+        [&](const std::string& n) { return (n == base + "_scale_inv" || n == base + "_scale") ? n : std::string(); },
+        base) == base + "_scale_inv");
+    assert(ref::engram_resolve_fp8_scale_name(
+        [&](const std::string& n) { return (n == base + "_scale") ? n : std::string(); },
+        base) == base + "_scale");
+    assert(ref::engram_resolve_fp8_scale_name(
+        [](const std::string&) { return std::string(); },
+        base).empty());
+
+    std::vector<uint8_t> small_codes(D);
+    for (int d = 0; d < D; ++d) {
+        const float q = (d % 2 == 0 ? 1.0f : -1.0f) * (1.0f + static_cast<float>(d % 7) * 0.25f);
+        small_codes[static_cast<size_t>(d)] = ref::f32_to_fp8_e4m3fn_fast(q);
+    }
+    const uint16_t small_scale_bits = loaded_f32[1];
+    std::vector<float> scaled_row(D), unscaled_row(D);
+    ref::engram_dequantize_fp8_row(small_codes.data(), small_scale_bits, D, scaled_row.data());
+    ref::engram_dequantize_fp8_row(small_codes.data(), ref::f32_to_bf16_bits(1.0f), D, unscaled_row.data());
+
+    auto rmsnorm = [&](const std::vector<float>& x) {
+        double sq = 0.0;
+        for (int d = 0; d < D; ++d) sq += static_cast<double>(x[d]) * static_cast<double>(x[d]);
+        const float inv = 1.0f / std::sqrt(static_cast<float>(sq / static_cast<double>(D)) + ink::kHy4EngramNormEps);
+        std::vector<float> y(D);
+        for (int d = 0; d < D; ++d) y[d] = x[d] * inv;
+        return y;
+    };
+    const auto y_scaled = rmsnorm(scaled_row);
+    const auto y_unscaled = rmsnorm(unscaled_row);
+    float max_scaled = 0.0f;
+    float max_unscaled = 0.0f;
+    for (int d = 0; d < D; ++d) {
+        max_scaled = std::max(max_scaled, std::fabs(y_scaled[d]));
+        max_unscaled = std::max(max_unscaled, std::fabs(y_unscaled[d]));
+    }
+    assert(max_scaled < 0.70f);
+    assert(max_unscaled > 1.25f);
+    assert(std::fabs(max_unscaled - max_scaled) > 0.60f);
+
+    std::vector<float> tiny_scaled(D);
+    ref::engram_dequantize_fp8_row(small_codes.data(), ref::f32_to_bf16_bits(1e-5f), D, tiny_scaled.data());
+    const auto y_tiny = rmsnorm(tiny_scaled);
+    float max_tiny = 0.0f;
+    for (int d = 0; d < D; ++d) max_tiny = std::max(max_tiny, std::fabs(y_tiny[d]));
+    assert(max_tiny < 0.10f);
+    assert(std::fabs(max_unscaled - max_tiny) > 1.15f);
+}
+
+static void test_hy4_flash_engram_fp8_scale_validation_errors() {
+    namespace ref = ink::hy4_flash_ref;
+    auto expect_throws = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+    };
+
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_dtype", "I32", {16}, 64u, 0, 16); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_dtype_fp8", "F8_E4M3", {16}, 16u, 0, 16); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_cols", "BF16", {16, 2}, 64u, 0, 16); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_rank3", "BF16", {16, 1, 1}, 32u, 0, 16); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("zero_dim", "BF16", {0}, 0u, 0, 0); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("neg_dim", "BF16", {-4}, 0u, 0, 0); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("short_rows", "F32", {8}, 32u, 0, 10); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("neg_start", "F32", {8}, 32u, -1, 4); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("inverted_range", "F32", {8}, 32u, 6, 4); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_nbytes", "F32", {8}, 28u, 0, 8); });
+    expect_throws([&] { ref::engram_fp8_scale_desc("bad_scalar_nbytes", "BF16", {1}, 4u, 0, 8); });
+}

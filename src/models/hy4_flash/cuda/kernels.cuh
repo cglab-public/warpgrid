@@ -448,6 +448,7 @@ __global__ void hy4_engram_lookup_norm_kernel(
     }
     const int64_t local_row = static_cast<int64_t>(bucket) - vocab_start;
     const __nv_bfloat16* nw = head_norms + static_cast<size_t>(lh) * D;
+    const float row_scale = (fp8_table && table_scale != nullptr) ? __bfloat162float(table_scale[local_row]) : 1.0f;
     float sum_sq = 0.0f;
     float vals[4];
     int n_own = 0;
@@ -456,8 +457,7 @@ __global__ void hy4_engram_lookup_norm_kernel(
         if (fp8_table) {
             const uint8_t b = static_cast<const uint8_t*>(table)[local_row * D + d];
             const __nv_fp8_e4m3 f8 = *reinterpret_cast<const __nv_fp8_e4m3*>(&b);
-            const float sc = table_scale ? __bfloat162float(table_scale[local_row]) : 1.0f;
-            v = static_cast<float>(f8) * sc;
+            v = static_cast<float>(f8) * row_scale;
         } else {
             v = __bfloat162float(static_cast<const __nv_bfloat16*>(table)[local_row * D + d]);
         }

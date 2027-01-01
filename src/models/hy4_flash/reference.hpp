@@ -816,6 +816,182 @@ inline size_t engram_table_bytes(size_t local_rows, int D, bool fp8_scaled) noex
     return local_rows * static_cast<size_t>(D) * sizeof(uint16_t);
 }
 
+/** Converts an IEEE-754 FP16 bit pattern to FP32. */
+inline float f16_bits_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            u = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        u = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+/** Storage layout of an FP8 Engram scale tensor. */
+enum class EngramScaleLayout {
+    PerRow,
+    Scalar,
+};
+
+/** Validated layout and byte geometry for an FP8 Engram scale tensor slice. */
+struct EngramFp8ScaleDesc {
+    EngramScaleLayout layout = EngramScaleLayout::PerRow;
+    size_t elem_bytes = 0u;
+    size_t byte_offset = 0u;
+    size_t read_bytes = 0u;
+};
+
+/** Resolves the FP8 Engram scale tensor name, preferring `weight_scale_inv` and falling back to `weight_scale`. */
+template <typename ResolveFn>
+inline std::string engram_resolve_fp8_scale_name(ResolveFn&& resolve, const std::string& weight_prefix) {
+    std::string name = resolve(weight_prefix + "_scale_inv");
+    if (name.empty()) name = resolve(weight_prefix + "_scale");
+    return name;
+}
+
+/** Validates an FP8 Engram scale tensor's dtype, shape, and byte size for rows `[vocab_start, vocab_end)`. */
+inline EngramFp8ScaleDesc engram_fp8_scale_desc(
+    const std::string& name,
+    const std::string& dtype,
+    const std::vector<int64_t>& shape,
+    size_t nbytes,
+    int64_t vocab_start,
+    int64_t vocab_end) {
+    if (vocab_start < 0 || vocab_end < vocab_start) {
+        throw std::runtime_error("Hy4Flash invalid FP8 Engram row slice for scale tensor: " + name);
+    }
+    size_t elem_bytes = 0u;
+    if (dtype == "BF16" || dtype == "F16") {
+        elem_bytes = 2u;
+    } else if (dtype == "F32") {
+        elem_bytes = 4u;
+    } else {
+        throw std::runtime_error("Hy4Flash unsupported FP8 Engram scale dtype (" + name + "): " + dtype);
+    }
+
+    EngramFp8ScaleDesc desc;
+    desc.elem_bytes = elem_bytes;
+    const bool is_scalar =
+        shape.empty() ||
+        (shape.size() == 1u && shape[0] == 1) ||
+        (shape.size() == 2u && shape[0] == 1 && shape[1] == 1);
+    if (is_scalar) {
+        if (nbytes != elem_bytes) {
+            throw std::runtime_error("Hy4Flash unexpected FP8 Engram scalar scale byte size: " + name);
+        }
+        desc.layout = EngramScaleLayout::Scalar;
+        desc.byte_offset = 0u;
+        desc.read_bytes = elem_bytes;
+        return desc;
+    }
+
+    const bool is_per_row =
+        (shape.size() == 1u && shape[0] > 0) ||
+        (shape.size() == 2u && shape[0] > 0 && shape[1] == 1);
+    if (!is_per_row) {
+        throw std::runtime_error("Hy4Flash unsupported FP8 Engram scale shape: " + name);
+    }
+    const uint64_t rows = static_cast<uint64_t>(shape[0]);
+    if (static_cast<uint64_t>(vocab_end) > rows) {
+        throw std::runtime_error("Hy4Flash FP8 Engram scale row count smaller than table slice: " + name);
+    }
+    if (rows > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / elem_bytes ||
+        static_cast<size_t>(rows) * elem_bytes != nbytes) {
+        throw std::runtime_error("Hy4Flash unexpected FP8 Engram scale byte size: " + name);
+    }
+    desc.layout = EngramScaleLayout::PerRow;
+    desc.byte_offset = static_cast<size_t>(vocab_start) * elem_bytes;
+    desc.read_bytes = static_cast<size_t>(vocab_end - vocab_start) * elem_bytes;
+    return desc;
+}
+
+/** Converts raw FP8 Engram scale elements (`BF16`, `F32`, or `F16`) into `count` BF16 bit patterns. */
+inline void engram_fp8_scales_to_bf16(
+    const std::string& dtype,
+    const void* src,
+    size_t count,
+    uint16_t* dst_bf16) {
+    if (count == 0u) return;
+    if (dtype == "BF16") {
+        std::memcpy(dst_bf16, src, count * sizeof(uint16_t));
+    } else if (dtype == "F32") {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        for (size_t i = 0u; i < count; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, bytes + i * sizeof(float), sizeof(float));
+            dst_bf16[i] = f32_to_bf16_bits(v);
+        }
+    } else if (dtype == "F16") {
+        const auto* bytes = static_cast<const uint8_t*>(src);
+        for (size_t i = 0u; i < count; ++i) {
+            uint16_t h = 0u;
+            std::memcpy(&h, bytes + i * sizeof(uint16_t), sizeof(uint16_t));
+            dst_bf16[i] = f32_to_bf16_bits(f16_bits_to_f32(h));
+        }
+    } else {
+        throw std::runtime_error("Hy4Flash unsupported FP8 Engram scale dtype: " + dtype);
+    }
+}
+
+/** Loads and converts an FP8 Engram scale slice for rows `[vocab_start, vocab_end)` into `dst_bf16`. */
+template <typename ReadSliceFn>
+inline void engram_load_fp8_scales(
+    const std::string& name,
+    const std::string& dtype,
+    const std::vector<int64_t>& shape,
+    size_t nbytes,
+    int64_t vocab_start,
+    int64_t vocab_end,
+    uint16_t* dst_bf16,
+    ReadSliceFn&& read_slice) {
+    const EngramFp8ScaleDesc desc = engram_fp8_scale_desc(name, dtype, shape, nbytes, vocab_start, vocab_end);
+    const size_t local_rows = static_cast<size_t>(vocab_end - vocab_start);
+    if (local_rows == 0u) return;
+    if (desc.layout == EngramScaleLayout::Scalar) {
+        uint8_t raw[4]{};
+        read_slice(0u, raw, desc.elem_bytes);
+        uint16_t sc_bits = 0u;
+        engram_fp8_scales_to_bf16(dtype, raw, 1u, &sc_bits);
+        std::fill_n(dst_bf16, local_rows, sc_bits);
+        return;
+    }
+    constexpr size_t kChunkBytes = 64ULL << 20;
+    if (dtype == "BF16") {
+        auto* dst_bytes = reinterpret_cast<uint8_t*>(dst_bf16);
+        for (size_t done = 0u; done < desc.read_bytes; done += kChunkBytes) {
+            const size_t cur = std::min(kChunkBytes, desc.read_bytes - done);
+            read_slice(desc.byte_offset + done, dst_bytes + done, cur);
+        }
+        return;
+    }
+    const size_t chunk_rows = std::max<size_t>(1u, kChunkBytes / desc.elem_bytes);
+    std::vector<uint8_t> buf(std::min(local_rows, chunk_rows) * desc.elem_bytes);
+    for (size_t row_done = 0u; row_done < local_rows; row_done += chunk_rows) {
+        const size_t cur_rows = std::min(chunk_rows, local_rows - row_done);
+        const size_t cur_bytes = cur_rows * desc.elem_bytes;
+        read_slice(desc.byte_offset + row_done * desc.elem_bytes, buf.data(), cur_bytes);
+        engram_fp8_scales_to_bf16(dtype, buf.data(), cur_rows, dst_bf16 + row_done);
+    }
+}
+
 /** Returns the Engram gate `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))`, where `sign(0) = 0` and NaN stays NaN. */
 inline float engram_gate_value(float s) noexcept {
     const float root = std::sqrt(std::max(std::fabs(s), 1e-6f));
