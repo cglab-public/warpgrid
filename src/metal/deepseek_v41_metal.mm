@@ -1790,7 +1790,21 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                 (double)cold_bytes / (1024.0 * 1024.0 * 1024.0), cold_path.c_str(), impl_->cold_reader.num_records());
     }
 
-    if (draft_k > 0 && st.has("mtp.0.main_proj.trellis")) {
+    if (!dspine2_dir.empty()) {
+        dspine2_cfg = DSpine2Config::load_from_dir(dspine2_dir);
+        std::string ds_err;
+        if (!dspine2_cfg.validate(ds_err)) {
+            throw std::runtime_error(ds_err);
+        }
+        dspine2_loaded = true;
+        fprintf(stderr, "[warpgrid] DeepSeek-V4.1 Metal DSpine2 checkpoint config validated (stages=%d block=%d gamma=%d zero_draft_kv=%d global_kv=%d qsp_hops=%zu); GPU kernel runtime execution not yet enabled, falling back to target decode\n",
+                dspine2_cfg.num_layers, dspine2_cfg.block_size, dspine2_cfg.num_proposals,
+                dspine2_cfg.zero_draft_kv ? 1 : 0, dspine2_cfg.global_kv_layer,
+                dspine2_cfg.qsp_hop_layers.size());
+        draft_k = 0;
+    }
+
+    if (dspine2_dir.empty() && draft_k > 0 && st.has("mtp.0.main_proj.trellis")) {
         impl_->dspark.main_proj = impl_->load_st_exl3(st, "mtp.0.main_proj");
         if (st.has("mtp.0.main_norm.weight")) impl_->dspark.norm_w = impl_->load_st_f32(st, "mtp.0.main_norm.weight");
         else if (st.has("mtp.0.norm.weight")) impl_->dspark.norm_w = impl_->load_st_f32(st, "mtp.0.norm.weight");

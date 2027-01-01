@@ -149,6 +149,8 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/hy4_flash/metal/model.hpp"
 #endif
 #include "dflash2/config.hpp"
+#include "dspine2/config.hpp"
+#include "dspine2/reference.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/glm_loop/config.hpp"
 #include "models/glm_loop/reference.hpp"
@@ -51137,6 +51139,7 @@ int main(int argc, char** argv) {
     });
 #include "test_ssd_cache_flagships.inc"
 #include "test_stress_guard.inc"
+#include "test_dspine2.inc"
     run_test("cli_options_registry_integrity", cli_options_parity_tests::test_cli_options_registry_integrity);
     run_test("cli_options_100pct_main_cpp_parity", cli_options_parity_tests::test_cli_options_100pct_main_cpp_parity);
     run_test("toml_config_to_argv_roundtrip_new_and_repeatable_flags", cli_options_parity_tests::test_toml_config_to_argv_roundtrip_new_and_repeatable_flags);

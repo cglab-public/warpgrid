@@ -6935,10 +6935,10 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     uint8_t load_exl3_dspark = 0u;
     if (impl_->is_exl3) {
         if (tp_size <= 1 || tp_rank == 0) {
-            if (loaded_from_rank_cache && dspark_path.empty() && draft_k > 0) {
+            if (loaded_from_rank_cache && dspark_path.empty() && dspine2_dir.empty() && draft_k > 0) {
                 st_exl3.open_dir(model_path);
             }
-            load_exl3_dspark = (dspark_path.empty() && draft_k > 0 && st_exl3.has("mtp.0.main_proj.trellis")) ? 1u : 0u;
+            load_exl3_dspark = (dspark_path.empty() && dspine2_dir.empty() && draft_k > 0 && st_exl3.has("mtp.0.main_proj.trellis")) ? 1u : 0u;
             if (tp_size > 1) impl_->comm.ctrl.broadcast_bytes(&load_exl3_dspark, 1);
         } else {
             impl_->comm.ctrl.recv_bytes(&load_exl3_dspark, 1);
@@ -7085,6 +7085,18 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         fprintf(stderr, "[warpgrid] Loaded built-in EXL3 DSpark CUDA rank=%d/%d: 3 layers (4-bit EXL3), E=128 (top-3), H=%u, swa=%d, block=%d, draft_k=%d, taps=3%s%s\n",
                 tp_rank, tp_size, ds.local_heads, ds.n_swa, ds.block_size, draft_k,
                 ds.tp_sharded ? ", tp=2" : "", ds.markov_tp ? ", markov_tp=2" : "");
+    } else if ((tp_size <= 1 || tp_rank == 0) && !dspine2_dir.empty()) {
+        dspine2_cfg = DSpine2Config::load_from_dir(dspine2_dir);
+        std::string ds_err;
+        if (!dspine2_cfg.validate(ds_err)) {
+            throw std::runtime_error(ds_err);
+        }
+        dspine2_loaded = true;
+        fprintf(stderr, "[warpgrid] DeepSeek-V4.1 CUDA DSpine2 checkpoint config validated (stages=%d block=%d gamma=%d zero_draft_kv=%d global_kv=%d qsp_hops=%zu); GPU kernel runtime execution not yet enabled, falling back to target decode\n",
+                dspine2_cfg.num_layers, dspine2_cfg.block_size, dspine2_cfg.num_proposals,
+                dspine2_cfg.zero_draft_kv ? 1 : 0, dspine2_cfg.global_kv_layer,
+                dspine2_cfg.qsp_hop_layers.size());
+        draft_k = 0;
     } else if ((tp_size <= 1 || tp_rank == 0) && !dspark_path.empty()) {
         auto& ds = impl_->dspark;
         ds.gguf.open(dspark_path, false);

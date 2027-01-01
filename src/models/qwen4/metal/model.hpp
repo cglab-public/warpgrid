@@ -3,6 +3,7 @@
 #include "model_backend.hpp"
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
+#include "dspine2/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "prefix_cache.hpp"
 #include "hicache_policy.hpp"
@@ -129,6 +130,9 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return !dflash2_dir.empty() ? 2048 : 0; }
+    DSpine2Config dspine2_cfg;
+    bool dspine2_loaded = false;
+    bool dspine2_zero_draft_kv() const { return dspine2_loaded && dspine2_cfg.zero_draft_kv; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;

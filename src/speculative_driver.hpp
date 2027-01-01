@@ -96,6 +96,8 @@ struct SpeculativeCapabilities {
     int dspark_swa_window = 0;
     int dspark_kv_cap = 0;
     bool has_external_dflash2 = false;
+    bool has_dspine2 = false;
+    bool zero_draft_kv = false;
     bool drafts_all_slots_together = false;
     bool snapshots_include_dspark = true;
     bool supports_mtp_tap_ring = false;
@@ -103,7 +105,7 @@ struct SpeculativeCapabilities {
     ElasticDecodePolicy elastic_policy{};
 
     bool supports_batched_all_slots() const noexcept {
-        return has_external_dflash2 || drafts_all_slots_together;
+        return has_external_dflash2 || has_dspine2 || drafts_all_slots_together;
     }
 };
 
@@ -132,6 +134,12 @@ inline SpeculativeCapabilities speculative_capabilities(const M& model) {
     }
     if constexpr (requires { model.dflash2_dir.empty(); }) {
         caps.has_external_dflash2 = !model.dflash2_dir.empty();
+    }
+    if constexpr (requires { model.dspine2_dir.empty(); }) {
+        caps.has_dspine2 = !model.dspine2_dir.empty();
+    }
+    if constexpr (requires { { model.dspine2_zero_draft_kv() } -> std::convertible_to<bool>; }) {
+        caps.zero_draft_kv = model.dspine2_zero_draft_kv();
     }
     if constexpr (requires { { model.drafts_all_slots_together() } -> std::convertible_to<bool>; }) {
         caps.drafts_all_slots_together = model.drafts_all_slots_together();

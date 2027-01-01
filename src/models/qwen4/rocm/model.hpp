@@ -4,6 +4,7 @@
 #include "expert_offload.hpp"
 #include "expert_pool.hpp"
 #include "models/qwen4/config.hpp"
+#include "dspine2/config.hpp"
 #include "models/qwen4/fitq_weights.hpp"
 #include "fitq2_loader.hpp"
 #include "rocm/kernels_fitq.hpp"
@@ -788,6 +789,9 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
+    DSpine2Config dspine2_cfg;
+    bool dspine2_loaded = false;
+    bool dspine2_zero_draft_kv() const { return dspine2_loaded && dspine2_cfg.zero_draft_kv; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;

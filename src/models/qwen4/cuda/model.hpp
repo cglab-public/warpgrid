@@ -11,6 +11,7 @@
 #include "models/qwen4/hicache_policy.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
+#include "dspine2/config.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/qwen4/cuda/kv_fp8_kernels.cuh"
 #include "models/qwen4/cuda/tier_manager.hpp"
@@ -935,6 +936,9 @@ public:
     bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
                                 RadixPrefixCache& pcache, PrefixMatch& out_match);
     int dspark_swa_window() const { return df2.loaded ? df2.window_size : 0; }
+    DSpine2Config dspine2_cfg;
+    bool dspine2_loaded = false;
+    bool dspine2_zero_draft_kv() const { return dspine2_loaded && dspine2_cfg.zero_draft_kv; }
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0) override;
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) override;

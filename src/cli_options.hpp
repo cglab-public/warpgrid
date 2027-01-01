@@ -71,6 +71,7 @@ inline constexpr CliOptionDescriptor kCliOptionDescriptors[] = {
     {"draft-vocab-file", CliOptionKind::Value, true},
     {"draft-pca-head", CliOptionKind::Value, true},
     {"dflash2", CliOptionKind::Value, true},
+    {"dspine2", CliOptionKind::Value, true},
     {"kvqsa-dir", CliOptionKind::Value, true},
     {"kvqsa-topk", CliOptionKind::Value, true},
     {"kvqsa-pin-recent", CliOptionKind::Value, true},

@@ -8130,6 +8130,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->b_logits_f32    = impl_->alloc_buf(sizeof(float) * (size_t)cfg.vocab_size);
 
         // Optional DFlash2 speculative drafter
+        if (!dspine2_dir.empty()) {
+            dspine2_cfg = DSpine2Config::load_from_dir(dspine2_dir);
+            std::string ds_err;
+            if (!dspine2_cfg.validate(ds_err)) {
+                throw std::runtime_error(ds_err);
+            }
+            dspine2_loaded = true;
+            fprintf(stderr, "[warpgrid] Qwen4 Metal DSpine2 checkpoint config validated (layers=%d block=%d proposals=%d zero_draft_kv=%d gdn=%d qsp_hops=%zu); GPU kernel runtime execution not yet enabled, falling back to target decode\n",
+                    dspine2_cfg.num_layers, dspine2_cfg.block_size, dspine2_cfg.num_proposals,
+                    dspine2_cfg.zero_draft_kv ? 1 : 0, dspine2_cfg.enable_clsm_gdn ? 1 : 0,
+                    dspine2_cfg.qsp_hop_layers.size());
+            if (dflash2_dir.empty() && !spec_ngram) draft_k = 0;
+        }
+
         if (verify_plan.dflash2_enabled) {
             std::ifstream cf(dflash2_dir + "/config.json");
             if (!cf) throw std::runtime_error("Cannot open Qwen4 DFlash2 config.json: " + dflash2_dir);

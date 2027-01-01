@@ -1,6 +1,7 @@
 #pragma once
 #include "../cache_reclaim.hpp"
 #include "../deepseek_config.hpp"
+#include "../dspine2/config.hpp"
 #include "../ds_cold_moe.hpp"
 #include "../engram.hpp"
 #include "../expert_pool.hpp"
@@ -30,6 +31,9 @@ struct DeepSeekV41Model : public ModelBackend {
     bool disable_vision = false;
     double kv_budget_gb = 0.0;
     int dspark_conf_mode = -1;
+    DSpine2Config dspine2_cfg;
+    bool dspine2_loaded = false;
+    bool dspine2_zero_draft_kv() const { return dspine2_loaded && dspine2_cfg.zero_draft_kv; }
 
     DeepSeekV41Model();
     ~DeepSeekV41Model() override;

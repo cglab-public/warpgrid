@@ -1,4 +1,5 @@
 #include "config_file.hpp"
+#include "dspine2/config.hpp"
 #include "gqa_kv_quant.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/glm_loop/config.hpp"
@@ -497,7 +498,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
         return a.lexically_normal().string();
     };
     auto is_path_flag = [](const std::string& f) {
-        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--draft-pca-head" || f == "--dflash2" || f == "--eagle3" ||
+        return f == "--draft-model" || f == "--draft-vocab-file" || f == "--draft-pca-head" || f == "--dflash2" || f == "--dspine2" || f == "--eagle3" ||
                f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
@@ -1705,6 +1706,7 @@ int main(int argc, char** argv) {
     std::string draft_vocab_file;
     std::string draft_pca_head_path;
     std::string dflash2_dir;
+    std::string dspine2_dir;
     std::string kvqsa_dir;
     int kvqsa_topk = 2048;
     int kvqsa_pin_recent = 0;
@@ -1919,6 +1921,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--draft-pca-head" && i + 1 < argc) draft_pca_head_path = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) { dflash2_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2); }
+        else if (a == "--dspine2" && i + 1 < argc) { dspine2_dir = argv[++i]; }
         else if (a == "--kvqsa-dir" && i + 1 < argc) kvqsa_dir = argv[++i];
         else if (a == "--kvqsa-topk" && i + 1 < argc) kvqsa_topk = std::max(4, std::atoi(argv[++i]));
         else if (a == "--kvqsa-pin-recent" && i + 1 < argc) kvqsa_pin_recent = std::max(0, std::atoi(argv[++i]));
@@ -2482,6 +2485,7 @@ int main(int argc, char** argv) {
                     "  --min-free-mem-gb <GB> Opt-in free unified/host memory floor in GiB (default: 0 = off; +0.5 GiB hysteresis)\n"
                     "  --thermal-cooldown-ms <ms> Inter-chunk cooldown while thermally throttled (default: 50, range: 0..5000)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --dspine2 <dir>        DSpine2 speculative drafter directory (Qwen4-35B-A3B / DeepSeek-V4.1-Flash)\n"
                     "  --draft-pca-head <p>   Rank-r PCA draft lm_head (.safetensors/.wgpca, NemoChonk CUDA/Metal)\n"
                     "  --eagle3 <file>        EAGLE3-3Tap safetensors overlay for NemoChonk MTP\n"
                     "  --mtp-draft-vocab <N>  Quantized MTP draft shortlist vocab size (default 65536, 0=full)\n"
@@ -3035,9 +3039,19 @@ int main(int argc, char** argv) {
             auto ds = std::make_unique<ink::DeepSeekV41Model>();
             ds->engram_path = engram_path;
             ds->dspark_path = dspark_path;
-            ds->draft_k = (!dspark_path.empty() || (ds_kind == Ds41Kind::Exl3 && draft_k > 0))
-                              ? (draft_k > 0 ? draft_k : 5)
-                              : 0;
+            ds->dspine2_dir = dspine2_dir;
+            if (ds->dspine2_dir.empty() && ink::DSpine2Config::is_dspine2_dir(dspark_path)) {
+                ds->dspine2_dir = dspark_path;
+                ds->dspark_path.clear();
+            }
+            if (!ds->dspine2_dir.empty()) {
+                const auto dsc = ink::DSpine2Config::load_from_dir(ds->dspine2_dir);
+                ds->draft_k = dsc.default_draft_k(draft_k);
+            } else {
+                ds->draft_k = (!ds->dspark_path.empty() || (ds_kind == Ds41Kind::Exl3 && draft_k > 0))
+                                  ? (draft_k > 0 ? draft_k : 5)
+                                  : 0;
+            }
             ds->tp_size = tp_size;
             ds->tp_rank = tp_rank;
             ds->tp_master = tp_master;
@@ -3347,6 +3361,11 @@ int main(int argc, char** argv) {
 #endif
             if (const char* w = ink::qwen4_spec_ngram_warning(spec_ngram, ink::kQwen4SpecNgramBuildBackend)) fputs(w, stderr);
             qmodel.dflash2_dir = dflash2_dir;
+            qmodel.dspine2_dir = dspine2_dir;
+            if (qmodel.dspine2_dir.empty() && ink::DSpine2Config::is_dspine2_dir(dflash2_dir)) {
+                qmodel.dspine2_dir = dflash2_dir;
+                qmodel.dflash2_dir.clear();
+            }
             qmodel.loop_sidecar_path = loop_sidecar_path;
             qmodel.loop_mode = loop_mode;
             qmodel.draft_k = draft_k;

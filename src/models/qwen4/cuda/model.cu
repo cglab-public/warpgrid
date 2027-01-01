@@ -3420,6 +3420,20 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         batch_spec_enabled = (std::atoi(bs) != 0);
     }
 
+    if (!dspine2_dir.empty()) {
+        dspine2_cfg = DSpine2Config::load_from_dir(dspine2_dir);
+        std::string ds_err;
+        if (!dspine2_cfg.validate(ds_err)) {
+            throw std::runtime_error(ds_err);
+        }
+        dspine2_loaded = true;
+        fprintf(stderr, "[warpgrid] Qwen4 CUDA DSpine2 checkpoint config validated (layers=%d block=%d proposals=%d zero_draft_kv=%d gdn=%d qsp_hops=%zu); GPU kernel runtime execution not yet enabled, falling back to target decode\n",
+                dspine2_cfg.num_layers, dspine2_cfg.block_size, dspine2_cfg.num_proposals,
+                dspine2_cfg.zero_draft_kv ? 1 : 0, dspine2_cfg.enable_clsm_gdn ? 1 : 0,
+                dspine2_cfg.qsp_hop_layers.size());
+        if (dflash2_dir.empty() && !spec_ngram) draft_k = 0;
+    }
+
     if (!dflash2_dir.empty() || spec_ngram) {
         if (!dflash2_dir.empty()) {
         if (tp_rank == 0) {
