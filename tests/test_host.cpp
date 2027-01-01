@@ -51362,6 +51362,106 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::ds_cold_moe_max_slot_retained_bytes(nullptr, 0u), 0ull);
         EXPECT_EQ(ink::ds_cold_moe_max_slot_retained_bytes(mixed, 2u), (28ull << 20) + 6ull * 1024ull);
     });
+    run_test("deepseek_unique_tool_call_ids_format", []() {
+        const uint64_t ts_a = 1700000000123999999ULL;
+        const uint64_t ts_b = 1700000000124000000ULL;
+        std::string a0 = ink::make_tool_call_id(ts_a, 1, 0);
+        std::string a1 = ink::make_tool_call_id(ts_a, 1, 1);
+        std::string b0 = ink::make_tool_call_id(ts_a, 2, 0);
+        std::string c0 = ink::make_tool_call_id(ts_b, 1, 0);
+        EXPECT_EQ(a0, std::string("call_1700000000123_1_0"));
+        EXPECT_EQ(a1, std::string("call_1700000000123_1_1"));
+        EXPECT_EQ(b0, std::string("call_1700000000123_2_0"));
+        EXPECT_EQ(c0, std::string("call_1700000000124_1_0"));
+        EXPECT_TRUE(a0 != a1);
+        EXPECT_TRUE(a0 != b0);
+        EXPECT_TRUE(a0 != c0);
+        EXPECT_TRUE(a1 != b0);
+
+        auto run_dsml_ids = [](uint64_t start_ns, uint64_t req_id) {
+            std::vector<std::string> open_ids;
+            std::vector<std::string> completed_ids;
+            ink::DsmlStreamParser parser(
+                [](const std::string& name) { return name == "calc" || name == "ping"; },
+                [&](size_t cidx, const std::string&) {
+                    open_ids.push_back(ink::make_tool_call_id(start_ns, req_id, cidx));
+                },
+                [](size_t, const std::string&) {},
+                [&](const std::string&, const std::string&) {
+                    completed_ids.push_back(ink::make_tool_call_id(start_ns, req_id, completed_ids.size()));
+                });
+            parser.reset(0);
+            std::string payload =
+                "<｜DSML｜invoke name=\"calc\"><｜DSML｜parameter name=\"expr\" string=\"true\">7*8</｜DSML｜parameter></｜DSML｜invoke>"
+                "<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>";
+            parser.feed(payload);
+            parser.finish();
+            return std::make_pair(open_ids, completed_ids);
+        };
+
+        auto [open_r1, done_r1] = run_dsml_ids(ts_a, 7);
+        auto [open_r2, done_r2] = run_dsml_ids(ts_a, 8);
+        EXPECT_EQ((int)open_r1.size(), 2);
+        EXPECT_EQ((int)done_r1.size(), 2);
+        EXPECT_EQ(open_r1[0], done_r1[0]);
+        EXPECT_EQ(open_r1[1], done_r1[1]);
+        EXPECT_TRUE(open_r1[0] != open_r1[1]);
+        EXPECT_EQ((int)open_r2.size(), 2);
+        EXPECT_EQ((int)done_r2.size(), 2);
+        EXPECT_EQ(open_r2[0], done_r2[0]);
+        EXPECT_EQ(open_r2[1], done_r2[1]);
+        EXPECT_TRUE(open_r1[0] != open_r2[0]);
+        EXPECT_TRUE(open_r1[1] != open_r2[1]);
+    });
+    run_test("deepseek_dspark_batch_decode_indices", []() {
+        EXPECT_TRUE(ink::can_run_dspark_batched_spec(false, 2, 8, true, false, false, true, 3, 4, 4));
+        EXPECT_TRUE(ink::can_run_dspark_batched_spec(false, 1, 8, false, false, false, true, 2, 4, 4));
+        EXPECT_TRUE(!ink::can_run_dspark_batched_spec(false, 0, 8, false, false, false, true, 2, 4, 4));
+        EXPECT_TRUE(!ink::can_run_dspark_batched_spec(true, 2, 8, false, false, false, true, 3, 4, 4));
+        EXPECT_TRUE(!ink::can_run_dspark_batched_spec(false, 9, 8, false, false, false, true, 9, 10, 4));
+        EXPECT_TRUE(!ink::can_run_dspark_batched_spec(false, 2, 8, true, false, false, false, 2, 4, 4));
+        EXPECT_TRUE(!ink::can_run_dspark_batched_spec(false, 2, 8, false, false, false, true, 3, 4, 0));
+
+        EXPECT_TRUE(ink::can_cache_dspark_batch_draft(true, false, false));
+        EXPECT_TRUE(!ink::can_cache_dspark_batch_draft(true, false, true));
+        EXPECT_TRUE(!ink::can_cache_dspark_batch_draft(true, true, false));
+        EXPECT_TRUE(!ink::can_cache_dspark_batch_draft(false, false, false));
+
+        struct SlotSim {
+            int id;
+            int max_tokens;
+            int generated;
+            int pos;
+            ink::ElasticDecodeController ctrl;
+        };
+        std::vector<SlotSim> active = {
+            {10, 256, 4, 64, {}},
+            {20, 2, 1, 4094, {}},
+            {30, 256, 4, 64, {}},
+        };
+        auto policy = ink::elastic_policy_for(ink::ElasticModelFamily::DeepSeekV41, false);
+        for (auto& s : active) {
+            s.ctrl.configure(4, policy);
+        }
+        std::vector<size_t> dec_indices = {0, 2};
+        int B = (int)dec_indices.size();
+        int slot_elastic_k[8] = {};
+        for (int b = 0; b < B; ++b) {
+            auto& r = active[dec_indices[b]];
+            int rem_b = std::max(1, r.max_tokens - r.generated);
+            int ctx_b = std::max(0, 4096 - r.pos - 1);
+            slot_elastic_k[b] = r.ctrl.plan_width(B, 4, rem_b, ctx_b, false, 48).width;
+        }
+        EXPECT_TRUE(slot_elastic_k[0] > 0);
+        EXPECT_TRUE(slot_elastic_k[1] > 0);
+        EXPECT_EQ(slot_elastic_k[0], slot_elastic_k[1]);
+
+        for (int b = B - 1; b >= 0; --b) {
+            active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
+        }
+        EXPECT_EQ((int)active.size(), 1);
+        EXPECT_EQ(active[0].id, 20);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -60,6 +60,31 @@ inline int compute_deepseek_ssd_prefill_checkpoint(const std::vector<int32_t>& p
     return (end > 0 && end < plen) ? end : 0;
 }
 
+inline std::string make_tool_call_id(uint64_t start_unix_ns, uint64_t req_id, size_t idx) {
+    return "call_" + std::to_string(start_unix_ns / 1000000ULL) + "_" +
+           std::to_string(req_id) + "_" + std::to_string(idx);
+}
+
+inline bool can_run_dspark_batched_spec(bool skip_ds_batched_spec,
+                                        size_t dec_count,
+                                        int max_batch_slots,
+                                        bool has_pending,
+                                        bool pool_blocked_admission,
+                                        bool defer_prefill_for_decode,
+                                        bool any_prefilling,
+                                        size_t active_count,
+                                        int max_slots,
+                                        int draft_k) {
+    return !skip_ds_batched_spec && dec_count >= 1 && (int)dec_count <= max_batch_slots &&
+           (!has_pending || pool_blocked_admission || defer_prefill_for_decode ||
+            any_prefilling || (int)active_count >= max_slots) &&
+           draft_k > 0;
+}
+
+inline bool can_cache_dspark_batch_draft(bool batch_chained, bool any_finished, bool any_prefilling) {
+    return batch_chained && !any_finished && !any_prefilling;
+}
+
 class DeepSeekOpenAIServer : public HttpServerBase {
     static constexpr int kMaxBatchSlots = 8;
     static constexpr int kMaxVerifyTokensPerSlot = 9;
@@ -1917,14 +1942,16 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 }
             }
 
-            if (!skip_ds_batched_spec && !any_prefilling && active.size() >= 1 && (int)active.size() <= kMaxBatchSlots &&
-                (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) && model_.draft_k > 0) {
-                int B = (int)active.size();
+            if (can_run_dspark_batched_spec(skip_ds_batched_spec, dec_indices.size(), kMaxBatchSlots,
+                                            has_pending, pool_blocked_admission, defer_prefill_for_decode,
+                                            any_prefilling, active.size(), max_slots, model_.draft_k)) {
+                if (ran_prefill_work) invalidate_batch_draft_cache();
+                int B = (int)dec_indices.size();
                 bool all_ds = true;
                 bool any_sampled = false;
                 int min_rem = 1000000;
                 for (int b = 0; b < B; ++b) {
-                    auto& r = active[b];
+                    auto& r = active[dec_indices[b]];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
                         r->grammar_active() || r->needs_host_logits() ||
                         r->think_tracker.may_trigger_within(model_.draft_k + 1) ||
@@ -1945,7 +1972,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (all_ds && batch_k >= 1) {
                     int elastic_bk = batch_k;
                     for (int b = 0; b < B; ++b) {
-                        auto& r = active[b];
+                        auto& r = active[dec_indices[b]];
                         ensure_elastic_ctrl(r);
                         int rem_b = std::max(1, r->max_tokens - r->generated);
                         int ctx_b = std::max(0, model_.max_seq_len - r->pos - 1);
@@ -1971,7 +1998,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     bool blocks_ok = (draft_L >= 1);
                     bool batch_preempted = false;
                     for (int b = 0; b < B && blocks_ok && !batch_preempted; ++b) {
-                        if (!ensure_blocks(active[b]->slot_id, active[b]->pos + draft_L + 1, &batch_preempted)) blocks_ok = false;
+                        auto& r = active[dec_indices[b]];
+                        if (!ensure_blocks(r->slot_id, r->pos + draft_L + 1, &batch_preempted)) blocks_ok = false;
                     }
                     if (batch_preempted) {
                         continue;
@@ -1979,7 +2007,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (blocks_ok) {
                     int max_batch_pos = 0;
                     for (int b = 0; b < B; ++b) {
-                        auto& r = active[b];
+                        auto& r = active[dec_indices[b]];
                         h_slots[b] = r->slot_id;
                         h_pos[b] = r->pos;
                         if (r->pos > max_batch_pos) max_batch_pos = r->pos;
@@ -2000,10 +2028,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int top_ks[kMaxBatchSlots];
                         std::mt19937* rngs[kMaxBatchSlots];
                         for (int b = 0; b < B; ++b) {
-                            temps[b] = active[b]->temperature;
-                            top_ps[b] = active[b]->top_p;
-                            top_ks[b] = active[b]->top_k;
-                            rngs[b] = &active[b]->rng;
+                            auto& r = active[dec_indices[b]];
+                            temps[b] = r->temperature;
+                            top_ps[b] = r->top_p;
+                            top_ks[b] = r->top_k;
+                            rngs[b] = &r->rng;
                         }
                         int32_t flat_drafts[kMaxBatchDraftTokens] = {};
                         DraftTokenDist flat_q[kMaxBatchDraftTokens] = {};
@@ -2034,7 +2063,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         bool used_cached_batch_draft = (batch_cached_B == B && batch_cached_L == draft_L);
                         if (used_cached_batch_draft) {
                             for (int b = 0; b < B; ++b) {
-                                if (batch_cached_reqs[b] != active[b].get() ||
+                                if (batch_cached_reqs[b] != active[dec_indices[b]].get() ||
                                     batch_cached_slots[b] != h_slots[b] ||
                                     batch_cached_pos[b] != h_pos[b] ||
                                     batch_cached_anchors[b] != h_anchors[b]) {
@@ -2056,7 +2085,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                         int k_alloc[kMaxBatchSlots] = {};
                         int k_max[kMaxBatchSlots] = {};
                         for (int b = 0; b < B; ++b) {
-                            int rem = active[b]->max_tokens - active[b]->generated;
+                            auto& r = active[dec_indices[b]];
+                            int rem = r->max_tokens - r->generated;
                             k_max[b] = std::min({draft_L, slot_elastic_k[b], std::max(0, rem - 1)});
                             for (int j = 0; j < draft_L; ++j) {
                                 drafts[b][j] = flat_drafts[b * draft_L + j];
@@ -2199,7 +2229,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     int n_fb = 0;
                     bool any_finished = false;
                     for (int b = B - 1; b >= 0; --b) {
-                        auto& r = active[b];
+                        auto& r = active[dec_indices[b]];
                         int off_b = h_offs[b];
                         int L_b = h_lens[b];
                         int k_b = L_b - 1;
@@ -2281,17 +2311,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             any_finished = true;
                             r->mark_done();
                             release_slot(r->slot_id);
-                            active.erase(active.begin() + b);
+                            active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
                         }
                     }
                     if (!batch_chained && n_commit > 0) {
                         model_.commit_dspark_context_batch(commit_counts, commit_pos, commit_slots, commit_offs, n_commit);
                     }
-                    if (batch_chained && !any_finished && (int)active.size() == B) {
+                    if (can_cache_dspark_batch_draft(batch_chained, any_finished, any_prefilling)) {
                         bool cache_ok = true;
                         for (int b = 0; b < B; ++b) {
-                            if (active[b]->cancelled || active[b]->pos + draft_L >= model_.max_seq_len ||
-                                active[b]->think_tracker.may_trigger_within(draft_L + 1)) {
+                            auto& r = active[dec_indices[b]];
+                            if (r->cancelled || r->pos + draft_L >= model_.max_seq_len ||
+                                r->think_tracker.may_trigger_within(draft_L + 1)) {
                                 cache_ok = false;
                                 break;
                             }
@@ -2300,10 +2331,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             batch_cached_B = B;
                             batch_cached_L = draft_L;
                             for (int b = 0; b < B; ++b) {
-                                batch_cached_reqs[b] = active[b].get();
-                                batch_cached_slots[b] = active[b]->slot_id;
-                                batch_cached_pos[b] = active[b]->pos;
-                                batch_cached_anchors[b] = active[b]->last_tok;
+                                auto& r = active[dec_indices[b]];
+                                batch_cached_reqs[b] = r.get();
+                                batch_cached_slots[b] = r->slot_id;
+                                batch_cached_pos[b] = r->pos;
+                                batch_cached_anchors[b] = r->last_tok;
                             }
                         } else {
                             invalidate_batch_draft_cache();
@@ -2895,7 +2927,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         auto emit_tool_call = [&](const std::string& fname, const std::string& fargs) {
             if (!allow_parallel_tool_calls && !tool_calls.empty()) return;
             json::Value tc;
-            tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+            tc["id"] = json::Value{json::Value::String, false, 0,
+                make_tool_call_id(st->start_unix_ns, st->req_id, tool_calls.size())};
             tc["type"] = json::Value{json::Value::String, false, 0, "function"};
             tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
             tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
@@ -2925,7 +2958,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             [&](size_t cidx, const std::string& fname) {
                 if (!allow_parallel_tool_calls && cidx > 0) return;
                 if (client_ok) {
-                    client_ok = sse.send_tool_call_delta(cidx, "call_" + std::to_string(cidx), fname, "");
+                    client_ok = sse.send_tool_call_delta(
+                        cidx, make_tool_call_id(st->start_unix_ns, st->req_id, cidx), fname, "");
                 }
             },
             [&](size_t cidx, const std::string& frag) {
@@ -2937,7 +2971,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             [&](const std::string& fname, const std::string& fargs) {
                 if (!allow_parallel_tool_calls && !tool_calls.empty()) return;
                 json::Value tc;
-                tc["id"] = json::Value{json::Value::String, false, 0, "call_" + std::to_string(tool_calls.size())};
+                tc["id"] = json::Value{json::Value::String, false, 0,
+                    make_tool_call_id(st->start_unix_ns, st->req_id, tool_calls.size())};
                 tc["type"] = json::Value{json::Value::String, false, 0, "function"};
                 tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
                 tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
