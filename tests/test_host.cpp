@@ -116,6 +116,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/auto_optimize.hpp"
 #include "../src/host_test_filter.hpp"
 #include "../src/ha_proxy.hpp"
+#include "../src/mesh_prefix_dir.hpp"
 #include "../src/warplink_ws.hpp"
 #include "../src/pp_comm.hpp"
 #include "../src/pp_wan_scheduler.hpp"
@@ -51145,6 +51146,493 @@ int main(int argc, char** argv) {
 #include "test_ssd_cache_flagships.inc"
 #include "test_stress_guard.inc"
 #include "test_dspine2.inc"
+    run_test("mesh_prefix_dir_register_lookup_tier_and_ttl", []() {
+        ink::MeshPrefixDirectoryConfig cfg;
+        cfg.max_entries = 4;
+        cfg.default_ttl_ms = 5000;
+        cfg.max_ttl_ms = 60000;
+        ink::MeshPrefixDirectory dir(cfg);
+
+        const int64_t t0 = 10000;
+        ink::MeshPrefixEntry e_nvme;
+        e_nvme.prefix_hash = 0x1111ULL;
+        e_nvme.node_id = "node-nvme";
+        e_nvme.address = "10.0.0.3:8888";
+        e_nvme.tier = ink::MeshPrefixTier::Nvme;
+        e_nvme.role = ink::MeshNodeRole::Unified;
+        e_nvme.prefix_tokens = 1024;
+        e_nvme.model_digest = 0xabc123ULL;
+        e_nvme.ttl_ms = 5000;
+        EXPECT_TRUE(dir.register_prefix(e_nvme, t0));
+
+        ink::MeshPrefixEntry e_ram = e_nvme;
+        e_ram.node_id = "node-ram";
+        e_ram.address = "10.0.0.2:8888";
+        e_ram.tier = ink::MeshPrefixTier::Ram;
+        EXPECT_TRUE(dir.register_prefix(e_ram, t0 + 10));
+
+        ink::MeshPrefixEntry e_vram = e_nvme;
+        e_vram.node_id = "node-vram";
+        e_vram.address = "10.0.0.1:8888";
+        e_vram.tier = ink::MeshPrefixTier::Vram;
+        EXPECT_TRUE(dir.register_prefix(e_vram, t0 + 20));
+
+        ink::MeshPrefixEntry e_longer;
+        e_longer.prefix_hash = 0x2222ULL;
+        e_longer.node_id = "node-long";
+        e_longer.address = "10.0.0.4:8888";
+        e_longer.tier = ink::MeshPrefixTier::Ram;
+        e_longer.role = ink::MeshNodeRole::Decode;
+        e_longer.prefix_tokens = 2048;
+        e_longer.model_digest = 0xabc123ULL;
+        e_longer.ttl_ms = 2000;
+        EXPECT_TRUE(dir.register_prefix(e_longer, t0 + 30));
+
+        auto matches = dir.lookup({0x1111ULL}, 0xabc123ULL, t0 + 100);
+        EXPECT_EQ(matches.size(), 3u);
+        EXPECT_EQ(matches[0].address, std::string("10.0.0.1:8888"));
+        EXPECT_EQ(matches[0].tier, ink::MeshPrefixTier::Vram);
+        EXPECT_EQ(matches[1].address, std::string("10.0.0.2:8888"));
+        EXPECT_EQ(matches[1].tier, ink::MeshPrefixTier::Ram);
+        EXPECT_EQ(matches[2].address, std::string("10.0.0.3:8888"));
+        EXPECT_EQ(matches[2].tier, ink::MeshPrefixTier::Nvme);
+
+        ink::MeshPrefixMatch best;
+        EXPECT_TRUE(dir.lookup_best({0x2222ULL, 0x1111ULL}, best, 0xabc123ULL, nullptr, t0 + 100));
+        EXPECT_EQ(best.address, std::string("10.0.0.4:8888"));
+        EXPECT_EQ(best.prefix_tokens, 2048u);
+
+        EXPECT_TRUE(!dir.lookup_best({0x2222ULL, 0x1111ULL}, best, 0xdeadbeefULL, nullptr, t0 + 100));
+
+        EXPECT_TRUE(dir.lookup_best({0x2222ULL, 0x1111ULL}, best, 0xabc123ULL, nullptr, t0 + 2500));
+        EXPECT_EQ(best.address, std::string("10.0.0.1:8888"));
+        EXPECT_EQ(dir.evict_expired(t0 + 2500), 1u);
+        EXPECT_EQ(dir.size(t0 + 2500), 3u);
+
+        ink::MeshPrefixEntry e_extra1 = e_vram;
+        e_extra1.prefix_hash = 0x3333ULL;
+        e_extra1.address = "10.0.0.5:8888";
+        EXPECT_TRUE(dir.register_prefix(e_extra1, t0 + 2600));
+        EXPECT_EQ(dir.size(t0 + 2600), 4u);
+
+        ink::MeshPrefixEntry e_extra2 = e_vram;
+        e_extra2.prefix_hash = 0x4444ULL;
+        e_extra2.address = "10.0.0.6:8888";
+        EXPECT_TRUE(dir.register_prefix(e_extra2, t0 + 2700));
+        EXPECT_EQ(dir.size(t0 + 2700), 4u);
+        EXPECT_EQ(dir.stats().evictions_capacity, 1u);
+
+        auto after_evict = dir.lookup({0x1111ULL}, 0xabc123ULL, t0 + 2700);
+        EXPECT_EQ(after_evict.size(), 2u);
+        for (const auto& m : after_evict) {
+            EXPECT_TRUE(m.address != "10.0.0.3:8888");
+        }
+
+        ink::MeshPrefixEntry refresh_zero = e_vram;
+        refresh_zero.prefix_hash = 0x4444ULL;
+        refresh_zero.address = "10.0.0.6:8888";
+        refresh_zero.model_digest = 0;
+        refresh_zero.node_id.clear();
+        EXPECT_TRUE(dir.register_prefix(refresh_zero, t0 + 2750));
+        auto preserved = dir.lookup({0x4444ULL}, 0xabc123ULL, t0 + 2760);
+        EXPECT_EQ(preserved.size(), 1u);
+        EXPECT_EQ(preserved[0].model_digest, 0xabc123ULL);
+        EXPECT_EQ(preserved[0].node_id, std::string("node-vram"));
+
+        ink::HaProxyBackend ipv6_backend;
+        EXPECT_TRUE(ink::parse_ha_proxy_backend("decode=[::1]:9000", ipv6_backend));
+        EXPECT_EQ(ipv6_backend.label(), std::string("[::1]:9000"));
+        ink::MeshPrefixEntry e_ipv6;
+        e_ipv6.prefix_hash = 0x5555ULL;
+        e_ipv6.address = ipv6_backend.label();
+        e_ipv6.tier = ink::MeshPrefixTier::Vram;
+        e_ipv6.role = ipv6_backend.role;
+        e_ipv6.prefix_tokens = 512;
+        EXPECT_TRUE(dir.register_prefix(e_ipv6, t0 + 2800));
+
+        EXPECT_EQ(dir.remove_node("10.0.0.1:8888"), 1u);
+        EXPECT_EQ(dir.size(t0 + 2700), 3u);
+
+        const std::string encoded = ink::serialize_mesh_prefix_entry_json(e_vram);
+        ink::MeshPrefixEntry decoded;
+        EXPECT_TRUE(ink::parse_mesh_prefix_entry_json(encoded, decoded));
+        EXPECT_EQ(decoded.prefix_hash, e_vram.prefix_hash);
+        EXPECT_EQ(decoded.address, e_vram.address);
+        EXPECT_EQ(decoded.tier, ink::MeshPrefixTier::Vram);
+        EXPECT_EQ(decoded.prefix_tokens, e_vram.prefix_tokens);
+        EXPECT_EQ(decoded.model_digest, e_vram.model_digest);
+
+        ink::MeshPrefixEntry bad;
+        EXPECT_TRUE(!ink::parse_mesh_prefix_entry_json("{\"prefix_hash\":\"0\",\"address\":\"10.0.0.1:8888\"}", bad));
+        EXPECT_TRUE(!ink::parse_mesh_prefix_entry_json("{\"prefix_hash\":\"1234\",\"address\":\"invalid\"}", bad));
+    });
+    run_test("mesh_prefix_dir_chat_prefix_hashes_and_affinity_routing", []() {
+        const std::string turn1 =
+            "{\"model\":\"m\",\"messages\":["
+            "{\"role\":\"system\",\"content\":\"You are a coding agent working on WarpGrid distributed inference.\"},"
+            "{\"role\":\"user\",\"content\":\"Inspect src/ha_proxy.hpp and explain failover.\"}"
+            "]}";
+        const std::string turn2 =
+            "{\"model\":\"m\",\"messages\":["
+            "{\"role\":\"system\",\"content\":\"You are a coding agent working on WarpGrid distributed inference.\"},"
+            "{\"role\":\"user\",\"content\":\"Inspect src/ha_proxy.hpp and explain failover.\"},"
+            "{\"role\":\"assistant\",\"content\":\"HaProxyServer monitors backends via /health.\"},"
+            "{\"role\":\"user\",\"content\":\"Now add prefix affinity routing.\"}"
+            "]}";
+        auto h1 = ink::extract_chat_prefix_hashes(turn1);
+        auto h2 = ink::extract_chat_prefix_hashes(turn2);
+        EXPECT_TRUE(!h1.empty());
+        EXPECT_TRUE(h2.size() > h1.size());
+        bool shared = false;
+        for (const auto& a : h1) {
+            for (const auto& b : h2) {
+                if (a.first == b.first) shared = true;
+            }
+        }
+        EXPECT_TRUE(shared);
+
+        const std::string turn1_tools_a =
+            "{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+        const std::string turn1_tools_b =
+            "{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\"}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+        auto ht_a = ink::extract_chat_prefix_hashes(turn1_tools_a);
+        auto ht_b = ink::extract_chat_prefix_hashes(turn1_tools_b);
+        EXPECT_TRUE(!ht_a.empty() && !ht_b.empty());
+        EXPECT_TRUE(ht_a.front().first != ht_b.front().first);
+
+        const std::string tc_a =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"ls\"}}]}]}";
+        const std::string tc_b =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"pwd\"}}]}]}";
+        auto htc_a = ink::extract_chat_prefix_hashes(tc_a);
+        auto htc_b = ink::extract_chat_prefix_hashes(tc_b);
+        EXPECT_TRUE(!htc_a.empty() && !htc_b.empty());
+        EXPECT_TRUE(htc_a.front().first != htc_b.front().first);
+
+        struct TaggedMockBackend {
+            ink::socket_t listener = ink::kInvalidSocket;
+            int port = 0;
+            std::string tag;
+            std::atomic<int> chat_hits{0};
+            std::atomic<bool> stop{false};
+            std::thread worker;
+
+            explicit TaggedMockBackend(std::string t) : tag(std::move(t)) {
+                listener = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                socklen_t len = sizeof(addr);
+                if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                    ::listen(listener, 16) != 0 ||
+                    ::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                    return;
+                }
+                port = ntohs(addr.sin_port);
+                worker = std::thread([this]() { serve(); });
+            }
+
+            ~TaggedMockBackend() {
+                stop.store(true);
+                if (worker.joinable()) worker.join();
+                ink::ha_proxy_detail::close_socket_fd(listener);
+            }
+
+            void serve() {
+                while (!stop.load()) {
+                    timeval tv{0, 20000};
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(listener, &rfds);
+                    if (::select(static_cast<int>(listener) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ink::socket_t fd = ::accept(listener, nullptr, nullptr);
+                    if (fd == ink::kInvalidSocket) continue;
+                    ink::ha_proxy_detail::ParsedHttpRequest req;
+                    if (ink::ha_proxy_detail::read_http_request(fd, 16384, 1024 * 1024, req)) {
+                        if (req.path == "/health") {
+                            ink::ha_proxy_detail::send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
+                        } else {
+                            chat_hits.fetch_add(1);
+                            ink::ha_proxy_detail::send_json_response(
+                                fd, 200, "OK", "{\"backend\":" + json::escape_str(tag) + "}");
+                        }
+                    }
+                    ink::ha_proxy_detail::close_socket_fd(fd);
+                }
+            }
+        };
+
+        auto http_call = [](int port, const std::string& method, const std::string& path, const std::string& body) {
+            std::string resp;
+            ink::socket_t fd = ink::ha_proxy_detail::connect_with_timeout("127.0.0.1", port, 2000);
+            if (fd == ink::kInvalidSocket) return resp;
+            std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+            if (!body.empty() || method == "POST") {
+                req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+            }
+            req += "\r\n" + body;
+            ink::ha_proxy_detail::send_all(fd, req);
+            char buf[4096];
+            for (auto n = ::recv(fd, buf, sizeof(buf), 0); n > 0; n = ::recv(fd, buf, sizeof(buf), 0)) {
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::ha_proxy_detail::close_socket_fd(fd);
+            return resp;
+        };
+
+        TaggedMockBackend b0("head-0");
+        TaggedMockBackend b1("head-1");
+        ink::HaProxyConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.backends = {{"127.0.0.1", b0.port}, {"127.0.0.1", b1.port}};
+        cfg.health_interval_ms = 200;
+        cfg.prefix_dir_enabled = true;
+        cfg.prefix_dir_ttl_ms = 30000;
+
+        ink::HaProxyServer proxy(cfg);
+        EXPECT_TRUE(proxy.start());
+        const int pport = proxy.bound_port();
+
+        ink::MeshPrefixEntry reg;
+        reg.prefix_hash = h1.front().first;
+        reg.node_id = "node-b1";
+        reg.address = "127.0.0.1:" + std::to_string(b1.port);
+        reg.tier = ink::MeshPrefixTier::Vram;
+        reg.role = ink::MeshNodeRole::Unified;
+        reg.prefix_tokens = h1.front().second;
+        reg.ttl_ms = 30000;
+        const std::string reg_resp = http_call(pport, "POST", "/proxy/prefixes", ink::serialize_mesh_prefix_entry_json(reg));
+        EXPECT_TRUE(reg_resp.find("200 OK") != std::string::npos);
+
+        const std::string lookup_resp = http_call(
+            pport, "GET", "/proxy/prefixes?hash=" + ink::format_mesh_prefix_hash_hex(reg.prefix_hash), "");
+        EXPECT_TRUE(lookup_resp.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(lookup_resp.find(reg.address) != std::string::npos);
+
+        const std::string r1 = http_call(pport, "POST", "/v1/chat/completions", turn2);
+        EXPECT_TRUE(r1.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r1.find("\"head-1\"") != std::string::npos);
+        EXPECT_EQ(b1.chat_hits.load(), 1);
+        EXPECT_EQ(b0.chat_hits.load(), 0);
+
+        auto snap = proxy.status_snapshot();
+        EXPECT_TRUE(snap.prefix_dir_enabled);
+        EXPECT_TRUE(snap.prefix_dir_hits >= 1u);
+        EXPECT_TRUE(snap.prefix_dir_entries >= 1u);
+
+        ink::ClusterSeedServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        ink::ClusterSeedServer seed(scfg);
+        EXPECT_TRUE(seed.start());
+        const std::string seed_addr = "127.0.0.1:" + std::to_string(seed.bound_port());
+        ink::ClusterSeedClient seed_client(seed_addr, 2000);
+
+        const std::string seed_prompt =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"seed-backed warm prefix lookup\"}]}";
+        auto seed_hashes = ink::extract_chat_prefix_hashes(seed_prompt);
+        EXPECT_TRUE(!seed_hashes.empty());
+        ink::MeshPrefixEntry seed_entry;
+        seed_entry.prefix_hash = seed_hashes.front().first;
+        seed_entry.node_id = "node-b1";
+        seed_entry.address = "127.0.0.1:" + std::to_string(b1.port);
+        seed_entry.tier = ink::MeshPrefixTier::Vram;
+        seed_entry.prefix_tokens = seed_hashes.front().second;
+        seed_entry.ttl_ms = 30000;
+        EXPECT_TRUE(seed_client.register_prefix(seed_entry));
+
+        ink::HaProxyConfig cfg_seed;
+        cfg_seed.bind_host = "127.0.0.1";
+        cfg_seed.port = 0;
+        cfg_seed.backends = {{"127.0.0.1", b0.port}, {"127.0.0.1", b1.port}};
+        cfg_seed.health_interval_ms = 200;
+        cfg_seed.prefix_dir_enabled = true;
+        cfg_seed.seed_address = seed_addr;
+        ink::HaProxyServer proxy_seed(cfg_seed);
+        EXPECT_TRUE(proxy_seed.start());
+        const std::string r_seed = http_call(proxy_seed.bound_port(), "POST", "/v1/chat/completions", seed_prompt);
+        EXPECT_TRUE(r_seed.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r_seed.find("\"head-1\"") != std::string::npos);
+        proxy_seed.stop();
+        seed.stop();
+    });
+    run_test("mesh_role_disagg_routing_and_graceful_fallback", []() {
+        std::vector<ink::HaProxyBackend> parsed;
+        std::string err;
+        EXPECT_TRUE(ink::parse_ha_proxy_backends(
+            "prefill=127.0.0.1:9001,decode=127.0.0.1:9002,drafter=127.0.0.1:9003,127.0.0.1:9004",
+            parsed, err));
+        EXPECT_EQ(parsed.size(), 4u);
+        EXPECT_EQ(parsed[0].role, ink::MeshNodeRole::Prefill);
+        EXPECT_EQ(parsed[1].role, ink::MeshNodeRole::Decode);
+        EXPECT_EQ(parsed[2].role, ink::MeshNodeRole::Drafter);
+        EXPECT_EQ(parsed[3].role, ink::MeshNodeRole::Unified);
+
+        struct RoleMockBackend {
+            ink::socket_t listener = ink::kInvalidSocket;
+            int port = 0;
+            std::string tag;
+            std::atomic<bool> up{true};
+            std::atomic<int> hits{0};
+            std::atomic<bool> stop{false};
+            std::thread worker;
+
+            explicit RoleMockBackend(std::string t) : tag(std::move(t)) {
+                listener = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                socklen_t len = sizeof(addr);
+                if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                    ::listen(listener, 16) != 0 ||
+                    ::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                    return;
+                }
+                port = ntohs(addr.sin_port);
+                worker = std::thread([this]() { serve(); });
+            }
+
+            ~RoleMockBackend() {
+                stop.store(true);
+                if (worker.joinable()) worker.join();
+                ink::ha_proxy_detail::close_socket_fd(listener);
+            }
+
+            void serve() {
+                while (!stop.load()) {
+                    timeval tv{0, 20000};
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(listener, &rfds);
+                    if (::select(static_cast<int>(listener) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    ink::socket_t fd = ::accept(listener, nullptr, nullptr);
+                    if (fd == ink::kInvalidSocket) continue;
+                    ink::ha_proxy_detail::ParsedHttpRequest req;
+                    if (ink::ha_proxy_detail::read_http_request(fd, 16384, 1024 * 1024, req)) {
+                        if (!up.load()) {
+                            ink::ha_proxy_detail::send_json_response(fd, 503, "Service Unavailable", "{\"error\":\"down\"}");
+                        } else if (req.path == "/health") {
+                            ink::ha_proxy_detail::send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
+                        } else {
+                            hits.fetch_add(1);
+                            ink::ha_proxy_detail::send_json_response(
+                                fd, 200, "OK", "{\"role_backend\":" + json::escape_str(tag) + "}");
+                        }
+                    }
+                    ink::ha_proxy_detail::close_socket_fd(fd);
+                }
+            }
+        };
+
+        auto http_post = [](int port, const std::string& path, const std::string& body, const std::string& role_hdr) {
+            std::string resp;
+            ink::socket_t fd = ink::ha_proxy_detail::connect_with_timeout("127.0.0.1", port, 2000);
+            if (fd == ink::kInvalidSocket) return resp;
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+            if (!role_hdr.empty()) req += "X-WarpGrid-Role: " + role_hdr + "\r\n";
+            req += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            ink::ha_proxy_detail::send_all(fd, req);
+            char buf[4096];
+            for (auto n = ::recv(fd, buf, sizeof(buf), 0); n > 0; n = ::recv(fd, buf, sizeof(buf), 0)) {
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::ha_proxy_detail::close_socket_fd(fd);
+            return resp;
+        };
+
+        RoleMockBackend b_prefill("prefill-0");
+        RoleMockBackend b_decode("decode-0");
+        RoleMockBackend b_unified("unified-0");
+
+        ink::HaProxyConfig cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.backends = {
+            {"127.0.0.1", b_prefill.port, ink::MeshNodeRole::Prefill},
+            {"127.0.0.1", b_decode.port, ink::MeshNodeRole::Decode},
+            {"127.0.0.1", b_unified.port, ink::MeshNodeRole::Unified},
+        };
+        cfg.health_interval_ms = 100;
+        cfg.role_disagg_enabled = true;
+
+        ink::HaProxyServer proxy(cfg);
+        EXPECT_TRUE(proxy.start());
+        const int pport = proxy.bound_port();
+
+        const std::string prefill_body =
+            "{\"model\":\"m\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"warm kv\"}]}";
+        const std::string r_prefill = http_post(pport, "/v1/chat/completions", prefill_body, "");
+        EXPECT_TRUE(r_prefill.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r_prefill.find("\"prefill-0\"") != std::string::npos);
+
+        const std::string decode_body =
+            "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+        const std::string r_decode = http_post(pport, "/v1/chat/completions", decode_body, "decode");
+        EXPECT_TRUE(r_decode.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r_decode.find("\"decode-0\"") != std::string::npos);
+
+        const std::string r_drafter_fallback = http_post(pport, "/v1/chat/completions", decode_body, "drafter");
+        EXPECT_TRUE(r_drafter_fallback.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r_drafter_fallback.find("\"unified-0\"") != std::string::npos);
+        EXPECT_TRUE(proxy.status_snapshot().role_fallbacks >= 1u);
+
+        b_prefill.up.store(false);
+        b_unified.up.store(false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto s = proxy.status_snapshot();
+            if (s.healthy.size() == 3u && !s.healthy[0] && s.healthy[1] && !s.healthy[2]) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+
+        const std::string r_last_resort = http_post(pport, "/v1/chat/completions", prefill_body, "prefill");
+        EXPECT_TRUE(r_last_resort.find("200 OK") != std::string::npos);
+        EXPECT_TRUE(r_last_resort.find("\"decode-0\"") != std::string::npos);
+    });
+    run_test("cluster_seed_server_prefix_directory_http", []() {
+        ink::ClusterSeedServerConfig scfg;
+        scfg.bind_host = "127.0.0.1";
+        scfg.port = 0;
+        ink::ClusterSeedServer server(scfg);
+        EXPECT_TRUE(server.start());
+        const std::string seed_addr = "127.0.0.1:" + std::to_string(server.bound_port());
+        ink::ClusterSeedClient client(seed_addr, 2000);
+
+        ink::MeshPrefixEntry e1;
+        e1.prefix_hash = 0xfeedfaceULL;
+        e1.node_id = "island-nvme";
+        e1.address = "10.1.0.2:8888";
+        e1.tier = ink::MeshPrefixTier::Nvme;
+        e1.role = ink::MeshNodeRole::Unified;
+        e1.prefix_tokens = 4096;
+        e1.model_digest = 0x55aaULL;
+        e1.ttl_ms = 10000;
+
+        ink::MeshPrefixEntry e2 = e1;
+        e2.node_id = "island-vram";
+        e2.address = "10.1.0.1:8888";
+        e2.tier = ink::MeshPrefixTier::Vram;
+
+        std::string err;
+        EXPECT_TRUE(client.register_prefix(e1, &err));
+        EXPECT_TRUE(client.register_prefix(e2, &err));
+
+        std::vector<ink::MeshPrefixMatch> matches;
+        EXPECT_TRUE(client.lookup_prefix(0xfeedfaceULL, 0x55aaULL, matches, &err));
+        EXPECT_EQ(matches.size(), 2u);
+        EXPECT_EQ(matches[0].address, std::string("10.1.0.1:8888"));
+        EXPECT_EQ(matches[0].tier, ink::MeshPrefixTier::Vram);
+        EXPECT_EQ(matches[1].address, std::string("10.1.0.2:8888"));
+        EXPECT_EQ(matches[1].tier, ink::MeshPrefixTier::Nvme);
+
+        matches.clear();
+        EXPECT_TRUE(client.lookup_prefix(0xfeedfaceULL, 0x9999ULL, matches, &err));
+        EXPECT_EQ(matches.size(), 0u);
+        server.stop();
+    });
     run_test("cli_options_registry_integrity", cli_options_parity_tests::test_cli_options_registry_integrity);
     run_test("cli_options_100pct_main_cpp_parity", cli_options_parity_tests::test_cli_options_100pct_main_cpp_parity);
     run_test("toml_config_to_argv_roundtrip_new_and_repeatable_flags", cli_options_parity_tests::test_toml_config_to_argv_roundtrip_new_and_repeatable_flags);

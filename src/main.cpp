@@ -1795,6 +1795,13 @@ int main(int argc, char** argv) {
     std::string proxy_backends_spec;
     int proxy_failover_timeout_ms = 15000;
     int proxy_health_interval_ms = 1000;
+    bool proxy_prefix_dir = false;
+    int64_t proxy_prefix_ttl_ms = ink::kMeshPrefixDefaultTtlMs;
+    bool proxy_role_disagg = false;
+    std::string proxy_prefill_backends_spec;
+    std::string proxy_decode_backends_spec;
+    std::string proxy_drafter_backends_spec;
+    size_t proxy_prefill_min_bytes = 4096;
     std::string rank_cache_dir;
     std::vector<std::string> expert_peers;
     int expert_peer_deadline_ms = ink::kExpertPoolDefaultDeadlineMs;
@@ -2346,6 +2353,57 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (a == "--proxy-prefix-dir") {
+            proxy_prefix_dir = true;
+        }
+        else if (a == "--proxy-prefix-ttl-ms") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-prefix-ttl-ms requires an integer in 100..3600000\n");
+                return 1;
+            }
+            try { proxy_prefix_ttl_ms = std::stoll(argv[++i]); } catch (...) { proxy_prefix_ttl_ms = -1; }
+            if (proxy_prefix_ttl_ms < ink::kMeshPrefixMinTtlMs || proxy_prefix_ttl_ms > ink::kMeshPrefixMaxTtlMs) {
+                fprintf(stderr, "Error: --proxy-prefix-ttl-ms must be in 100..3600000\n");
+                return 1;
+            }
+        }
+        else if (a == "--proxy-role-disagg") {
+            proxy_role_disagg = true;
+        }
+        else if (a == "--proxy-prefill-backends") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-prefill-backends requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            proxy_prefill_backends_spec = argv[++i];
+        }
+        else if (a == "--proxy-decode-backends") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-decode-backends requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            proxy_decode_backends_spec = argv[++i];
+        }
+        else if (a == "--proxy-drafter-backends") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-drafter-backends requires <host:port,host:port,...>\n");
+                return 1;
+            }
+            proxy_drafter_backends_spec = argv[++i];
+        }
+        else if (a == "--proxy-prefill-min-bytes") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --proxy-prefill-min-bytes requires a positive integer\n");
+                return 1;
+            }
+            long long v = -1;
+            try { v = std::stoll(argv[++i]); } catch (...) { v = -1; }
+            if (v < 64 || v > 16 * 1024 * 1024) {
+                fprintf(stderr, "Error: --proxy-prefill-min-bytes must be in 64..16777216\n");
+                return 1;
+            }
+            proxy_prefill_min_bytes = static_cast<size_t>(v);
+        }
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
         else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
             std::string cm_err;
@@ -2546,6 +2604,13 @@ int main(int argc, char** argv) {
                     "  --proxy-backends <list> Comma-separated cluster Head candidates (<host:port,host:port,...>)\n"
                     "  --proxy-failover-timeout-ms <N> Max time to wait for backup Head mid-stream (default: 15000, 500..120000)\n"
                     "  --proxy-health-interval-ms <N>  Background /health probe cadence in ms (default: 1000, 100..30000)\n"
+                    "  --proxy-prefix-dir     Enable mesh-wide prefix directory and warm KV prefix-affinity routing\n"
+                    "  --proxy-prefix-ttl-ms <N> Prefix directory entry TTL in ms (default: 60000, 100..3600000)\n"
+                    "  --proxy-role-disagg    Enable Prefill/Decode/Drafter role-disaggregated routing with graceful fallback\n"
+                    "  --proxy-prefill-backends <list> Comma-separated prefill-role backend <host:port,...> list\n"
+                    "  --proxy-decode-backends <list>  Comma-separated decode-role backend <host:port,...> list\n"
+                    "  --proxy-drafter-backends <list> Comma-separated drafter-role backend <host:port,...> list\n"
+                    "  --proxy-prefill-min-bytes <N>   Body byte threshold for prefill-role routing (default: 4096)\n"
                     "  --rank-cache <dir>     Pre-sharded per-rank weight cache directory for fast TP cold starts\n"
                     "  --rank-cache-max-gb N  Optional disk quota in GiB for .wgrc rank caches (0 = unlimited)\n"
                     "  --cold-moe-pct <0..50> Offload N%% of DeepSeek EXL3 MoE experts per layer to local NVMe (default: 0 = off)\n"
@@ -2757,9 +2822,30 @@ int main(int argc, char** argv) {
         proxy_cfg.api_key = api_key;
         proxy_cfg.failover_timeout_ms = proxy_failover_timeout_ms;
         proxy_cfg.health_interval_ms = proxy_health_interval_ms;
+        proxy_cfg.prefix_dir_enabled = proxy_prefix_dir;
+        proxy_cfg.prefix_dir_ttl_ms = proxy_prefix_ttl_ms;
+        proxy_cfg.seed_address = cluster_disc_opts.seed_addr;
+        proxy_cfg.role_disagg_enabled = proxy_role_disagg;
+        proxy_cfg.prefill_min_bytes = proxy_prefill_min_bytes;
         std::string parse_err;
-        if (!ink::parse_ha_proxy_backends(proxy_backends_spec, proxy_cfg.backends, parse_err)) {
-            fprintf(stderr, "Error: --proxy requires valid --proxy-backends: %s\n", parse_err.c_str());
+        auto append_role_backends = [&](const std::string& spec, ink::MeshNodeRole default_role, const char* flag_name) -> bool {
+            if (spec.empty()) return true;
+            std::vector<ink::HaProxyBackend> parsed;
+            if (!ink::parse_ha_proxy_backends(spec, parsed, parse_err, default_role)) {
+                fprintf(stderr, "Error: %s invalid: %s\n", flag_name, parse_err.c_str());
+                return false;
+            }
+            proxy_cfg.backends.insert(proxy_cfg.backends.end(), parsed.begin(), parsed.end());
+            return true;
+        };
+        if (!append_role_backends(proxy_backends_spec, ink::MeshNodeRole::Unified, "--proxy-backends") ||
+            !append_role_backends(proxy_prefill_backends_spec, ink::MeshNodeRole::Prefill, "--proxy-prefill-backends") ||
+            !append_role_backends(proxy_decode_backends_spec, ink::MeshNodeRole::Decode, "--proxy-decode-backends") ||
+            !append_role_backends(proxy_drafter_backends_spec, ink::MeshNodeRole::Drafter, "--proxy-drafter-backends")) {
+            return 1;
+        }
+        if (proxy_cfg.backends.empty()) {
+            fprintf(stderr, "Error: --proxy requires at least one backend via --proxy-backends or --proxy-{prefill,decode,drafter}-backends\n");
             return 1;
         }
         return ink::run_ha_proxy_cli(std::move(proxy_cfg));

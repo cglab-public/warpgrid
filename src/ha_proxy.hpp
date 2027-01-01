@@ -1,7 +1,9 @@
 #pragma once
 #include "win32_compat.hpp"
 #include "auth.hpp"
+#include "cluster_discovery.hpp"
 #include "json.hpp"
+#include "mesh_prefix_dir.hpp"
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -38,8 +40,12 @@ namespace ink {
 struct HaProxyBackend {
     std::string host;
     int port = 0;
+    MeshNodeRole role = MeshNodeRole::Unified;
 
     std::string label() const {
+        if (host.find(':') != std::string::npos && !host.empty() && host.front() != '[') {
+            return "[" + host + "]:" + std::to_string(port);
+        }
         return host + ":" + std::to_string(port);
     }
 };
@@ -58,6 +64,12 @@ struct HaProxyConfig {
     size_t max_body_bytes = 16 * 1024 * 1024;
     size_t max_splice_buffer_bytes = 4 * 1024 * 1024;
     int max_splices_per_stream = 4;
+    bool prefix_dir_enabled = false;
+    int64_t prefix_dir_ttl_ms = kMeshPrefixDefaultTtlMs;
+    size_t prefix_dir_max_entries = kMeshPrefixDefaultMaxEntries;
+    std::string seed_address;
+    bool role_disagg_enabled = false;
+    size_t prefill_min_bytes = 4096;
 };
 
 struct HaProxyStatusSnapshot {
@@ -67,6 +79,12 @@ struct HaProxyStatusSnapshot {
     uint64_t spliced_streams = 0;
     uint64_t active_streams = 0;
     std::vector<bool> healthy;
+    bool prefix_dir_enabled = false;
+    bool role_disagg_enabled = false;
+    size_t prefix_dir_entries = 0;
+    uint64_t prefix_dir_lookups = 0;
+    uint64_t prefix_dir_hits = 0;
+    uint64_t role_fallbacks = 0;
 };
 
 namespace ha_proxy_detail {
@@ -791,9 +809,20 @@ private:
 
 }
 
-inline bool parse_ha_proxy_backend(const std::string& spec, HaProxyBackend& out) {
+inline bool parse_ha_proxy_backend(
+    const std::string& spec,
+    HaProxyBackend& out,
+    MeshNodeRole default_role = MeshNodeRole::Unified) {
     std::string s = ha_proxy_detail::trim_ascii(spec);
     if (s.empty()) return false;
+    MeshNodeRole role = default_role;
+    size_t eq = s.find('=');
+    if (eq != std::string::npos) {
+        std::string role_str = ha_proxy_detail::trim_ascii(std::string_view(s).substr(0, eq));
+        if (!parse_mesh_node_role(role_str, role)) return false;
+        s = ha_proxy_detail::trim_ascii(std::string_view(s).substr(eq + 1));
+        if (s.empty()) return false;
+    }
     std::string host;
     std::string port_str;
     if (s.front() == '[') {
@@ -817,13 +846,15 @@ inline bool parse_ha_proxy_backend(const std::string& spec, HaProxyBackend& out)
     if (p < 1 || p > 65535) return false;
     out.host = std::move(host);
     out.port = static_cast<int>(p);
+    out.role = role;
     return true;
 }
 
 inline bool parse_ha_proxy_backends(
     const std::string& csv,
     std::vector<HaProxyBackend>& out,
-    std::string& err) {
+    std::string& err,
+    MeshNodeRole default_role = MeshNodeRole::Unified) {
     out.clear();
     err.clear();
     size_t pos = 0;
@@ -835,8 +866,8 @@ inline bool parse_ha_proxy_backends(
         token = ha_proxy_detail::trim_ascii(token);
         if (!token.empty()) {
             HaProxyBackend b;
-            if (!parse_ha_proxy_backend(token, b)) {
-                err = "invalid backend '" + token + "' (expected <host:port>)";
+            if (!parse_ha_proxy_backend(token, b, default_role)) {
+                err = "invalid backend '" + token + "' (expected [role=]<host:port>)";
                 out.clear();
                 return false;
             }
@@ -909,11 +940,18 @@ inline std::string build_continuation_request(
 
 class HaProxyServer {
 public:
-    explicit HaProxyServer(HaProxyConfig cfg) : cfg_(std::move(cfg)) {
+    explicit HaProxyServer(HaProxyConfig cfg)
+        : cfg_(std::move(cfg)),
+          prefix_dir_(MeshPrefixDirectoryConfig{
+              cfg_.prefix_dir_max_entries > 0 ? cfg_.prefix_dir_max_entries : kMeshPrefixDefaultMaxEntries,
+              std::clamp(cfg_.prefix_dir_ttl_ms, kMeshPrefixMinTtlMs, kMeshPrefixMaxTtlMs),
+              kMeshPrefixMaxTtlMs,
+          }) {
         cfg_.failover_timeout_ms = std::clamp(cfg_.failover_timeout_ms, 500, 120000);
         cfg_.health_interval_ms = std::clamp(cfg_.health_interval_ms, 100, 30000);
         cfg_.probe_timeout_ms = std::clamp(cfg_.probe_timeout_ms, 100, 15000);
         cfg_.max_connections = std::clamp(cfg_.max_connections, 1, 4096);
+        cfg_.prefix_dir_ttl_ms = std::clamp(cfg_.prefix_dir_ttl_ms, kMeshPrefixMinTtlMs, kMeshPrefixMaxTtlMs);
         healthy_.assign(cfg_.backends.size(), false);
     }
 
@@ -1013,15 +1051,24 @@ public:
 
     HaProxyStatusSnapshot status_snapshot() const {
         HaProxyStatusSnapshot snap;
-        std::lock_guard<std::mutex> lk(state_mu_);
-        snap.active_leader_idx = active_leader_idx_;
-        if (active_leader_idx_ >= 0 && static_cast<size_t>(active_leader_idx_) < cfg_.backends.size()) {
-            snap.active_leader = cfg_.backends[static_cast<size_t>(active_leader_idx_)].label();
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            snap.active_leader_idx = active_leader_idx_;
+            if (active_leader_idx_ >= 0 && static_cast<size_t>(active_leader_idx_) < cfg_.backends.size()) {
+                snap.active_leader = cfg_.backends[static_cast<size_t>(active_leader_idx_)].label();
+            }
+            snap.healthy = healthy_;
         }
         snap.failover_count = failover_count_.load(std::memory_order_relaxed);
         snap.spliced_streams = spliced_streams_.load(std::memory_order_relaxed);
         snap.active_streams = active_streams_.load(std::memory_order_relaxed);
-        snap.healthy = healthy_;
+        snap.prefix_dir_enabled = cfg_.prefix_dir_enabled;
+        snap.role_disagg_enabled = cfg_.role_disagg_enabled;
+        const auto pstats = prefix_dir_.stats();
+        snap.prefix_dir_entries = pstats.entries;
+        snap.prefix_dir_lookups = pstats.lookups;
+        snap.prefix_dir_hits = pstats.hits;
+        snap.role_fallbacks = role_fallbacks_.load(std::memory_order_relaxed);
         return snap;
     }
 
@@ -1203,6 +1250,198 @@ private:
         return order;
     }
 
+    MeshNodeRole classify_request_role(const ha_proxy_detail::ParsedHttpRequest& req, bool streaming) const {
+        const std::string hdr_role = req.get_header("X-WarpGrid-Role");
+        if (!hdr_role.empty()) {
+            MeshNodeRole explicit_role = MeshNodeRole::Unified;
+            if (parse_mesh_node_role(hdr_role, explicit_role)) {
+                return explicit_role;
+            }
+        }
+        if (req.path == "/v1/draft") {
+            return MeshNodeRole::Drafter;
+        }
+        if (!req.body.empty()) {
+            try {
+                json::Value j = json::parse(req.body);
+                if (j.is_object()) {
+                    if (j.contains("role_hint") && j["role_hint"].is_string()) {
+                        MeshNodeRole hint_role = MeshNodeRole::Unified;
+                        if (parse_mesh_node_role(j["role_hint"].str, hint_role)) {
+                            return hint_role;
+                        }
+                    }
+                    if (!streaming) {
+                        for (const char* k : {"max_tokens", "max_completion_tokens"}) {
+                            if (j.contains(k) && j[k].is_number() && j[k].as_int(0) == 1) {
+                                return MeshNodeRole::Prefill;
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        if (streaming) {
+            return MeshNodeRole::Decode;
+        }
+        if (req.body.size() >= cfg_.prefill_min_bytes) {
+            return MeshNodeRole::Prefill;
+        }
+        return MeshNodeRole::Unified;
+    }
+
+    std::vector<int> ordered_candidate_backends_for_request(
+        const ha_proxy_detail::ParsedHttpRequest& req,
+        bool streaming) {
+        if (!cfg_.role_disagg_enabled && !cfg_.prefix_dir_enabled) {
+            return ordered_candidate_backends();
+        }
+
+        std::vector<int> base = ordered_candidate_backends();
+        std::vector<bool> health_copy;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            health_copy = healthy_;
+        }
+
+        std::vector<int> order;
+        std::vector<int> affinity_pool;
+        order.reserve(base.size());
+
+        if (cfg_.role_disagg_enabled) {
+            const MeshNodeRole target_role = classify_request_role(req, streaming);
+            std::vector<int> preferred;
+            std::vector<int> unified;
+            std::vector<int> other_healthy;
+            std::vector<int> unhealthy;
+            for (int idx : base) {
+                const bool ok = (idx >= 0 && static_cast<size_t>(idx) < health_copy.size() &&
+                                 health_copy[static_cast<size_t>(idx)]);
+                if (!ok) {
+                    unhealthy.push_back(idx);
+                    continue;
+                }
+                const MeshNodeRole r = cfg_.backends[static_cast<size_t>(idx)].role;
+                if (r == target_role) {
+                    preferred.push_back(idx);
+                } else if (r == MeshNodeRole::Unified) {
+                    unified.push_back(idx);
+                } else {
+                    other_healthy.push_back(idx);
+                }
+            }
+            if (!preferred.empty()) {
+                affinity_pool = preferred;
+            } else {
+                if (target_role != MeshNodeRole::Unified && (!unified.empty() || !other_healthy.empty())) {
+                    role_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                }
+                affinity_pool = !unified.empty() ? unified : other_healthy;
+            }
+            order.insert(order.end(), preferred.begin(), preferred.end());
+            order.insert(order.end(), unified.begin(), unified.end());
+            order.insert(order.end(), other_healthy.begin(), other_healthy.end());
+            order.insert(order.end(), unhealthy.begin(), unhealthy.end());
+        } else {
+            order = std::move(base);
+            for (int idx : order) {
+                if (idx >= 0 && static_cast<size_t>(idx) < health_copy.size() &&
+                    health_copy[static_cast<size_t>(idx)]) {
+                    affinity_pool.push_back(idx);
+                }
+            }
+        }
+
+        if (cfg_.prefix_dir_enabled && !affinity_pool.empty() && !req.body.empty()) {
+            auto ph = extract_chat_prefix_hashes(req.body);
+            if (!ph.empty()) {
+                std::vector<uint64_t> hashes;
+                hashes.reserve(ph.size());
+                for (const auto& kv : ph) hashes.push_back(kv.first);
+
+                std::unordered_set<std::string> allowed;
+                for (int idx : affinity_pool) {
+                    allowed.insert(cfg_.backends[static_cast<size_t>(idx)].label());
+                }
+                MeshPrefixMatch match;
+                bool found = prefix_dir_.lookup_best(hashes, match, 0, &allowed);
+                if (!found && !cfg_.seed_address.empty()) {
+                    ClusterSeedClient seed_client(cfg_.seed_address, std::min(cfg_.probe_timeout_ms, 2000));
+                    for (uint64_t h : hashes) {
+                        std::vector<MeshPrefixMatch> remote_matches;
+                        if (!seed_client.lookup_prefix(h, 0, remote_matches) || remote_matches.empty()) {
+                            continue;
+                        }
+                        const int64_t now_ms = mesh_prefix_now_ms();
+                        for (const auto& rm : remote_matches) {
+                            MeshPrefixEntry cached;
+                            cached.prefix_hash = rm.prefix_hash;
+                            cached.node_id = rm.node_id;
+                            cached.address = rm.address;
+                            cached.tier = rm.tier;
+                            cached.role = rm.role;
+                            cached.prefix_tokens = rm.prefix_tokens;
+                            cached.model_digest = rm.model_digest;
+                            cached.ttl_ms = cfg_.prefix_dir_ttl_ms;
+                            prefix_dir_.register_prefix(std::move(cached), now_ms);
+                        }
+                        if (prefix_dir_.lookup_best(hashes, match, 0, &allowed, now_ms)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    for (size_t i = 0; i < order.size(); ++i) {
+                        if (cfg_.backends[static_cast<size_t>(order[i])].label() == match.address) {
+                            if (i > 0) {
+                                int winner = order[i];
+                                order.erase(order.begin() + static_cast<std::ptrdiff_t>(i));
+                                order.insert(order.begin(), winner);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        return order;
+    }
+
+    void record_request_prefixes(int backend_idx, const ha_proxy_detail::ParsedHttpRequest& req) {
+        if (!cfg_.prefix_dir_enabled || backend_idx < 0 ||
+            static_cast<size_t>(backend_idx) >= cfg_.backends.size() || req.body.empty()) {
+            return;
+        }
+        auto ph = extract_chat_prefix_hashes(req.body);
+        if (ph.empty()) return;
+        const auto& b = cfg_.backends[static_cast<size_t>(backend_idx)];
+        const int64_t now_ms = mesh_prefix_now_ms();
+        for (const auto& kv : ph) {
+            MeshPrefixEntry e;
+            e.prefix_hash = kv.first;
+            e.address = b.label();
+            e.tier = MeshPrefixTier::Vram;
+            e.role = b.role;
+            e.prefix_tokens = kv.second;
+            e.ttl_ms = cfg_.prefix_dir_ttl_ms;
+            prefix_dir_.register_prefix(e, now_ms);
+        }
+        if (!cfg_.seed_address.empty()) {
+            ClusterSeedClient seed_client(cfg_.seed_address, std::min(cfg_.probe_timeout_ms, 2000));
+            MeshPrefixEntry top;
+            top.prefix_hash = ph.front().first;
+            top.address = b.label();
+            top.tier = MeshPrefixTier::Vram;
+            top.role = b.role;
+            top.prefix_tokens = ph.front().second;
+            top.ttl_ms = cfg_.prefix_dir_ttl_ms;
+            (void)seed_client.register_prefix(top);
+        }
+    }
+
     int wait_for_healthy_backend(int failed_idx, int timeout_ms) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         const int n = static_cast<int>(cfg_.backends.size());
@@ -1300,20 +1539,104 @@ private:
             ",\"failover_count\":" + std::to_string(snap.failover_count) +
             ",\"spliced_streams\":" + std::to_string(snap.spliced_streams) +
             ",\"active_streams\":" + std::to_string(snap.active_streams) +
+            ",\"prefix_dir_enabled\":" + (snap.prefix_dir_enabled ? "true" : "false") +
+            ",\"role_disagg_enabled\":" + (snap.role_disagg_enabled ? "true" : "false") +
+            ",\"prefix_dir_entries\":" + std::to_string(snap.prefix_dir_entries) +
+            ",\"prefix_dir_lookups\":" + std::to_string(snap.prefix_dir_lookups) +
+            ",\"prefix_dir_hits\":" + std::to_string(snap.prefix_dir_hits) +
+            ",\"role_fallbacks\":" + std::to_string(snap.role_fallbacks) +
             ",\"backends\":[";
         for (size_t i = 0; i < cfg_.backends.size(); ++i) {
             if (i > 0) body += ",";
             bool h = (i < snap.healthy.size()) ? snap.healthy[i] : false;
             body += "{\"index\":" + std::to_string(i) +
                     ",\"address\":" + json::escape_str(cfg_.backends[i].label()) +
+                    ",\"role\":" + json::escape_str(mesh_node_role_name(cfg_.backends[i].role)) +
                     ",\"healthy\":" + (h ? "true" : "false") + "}";
         }
         body += "]}";
         ha_proxy_detail::send_json_response(cfd, 200, "OK", body);
     }
 
+    void handle_prefixes_endpoint(socket_t cfd, const ha_proxy_detail::ParsedHttpRequest& req) {
+        if (req.method == "POST") {
+            MeshPrefixEntry entry;
+            if (!parse_mesh_prefix_entry_json(req.body, entry, cfg_.prefix_dir_ttl_ms)) {
+                ha_proxy_detail::send_openai_error(cfd, 400, "Bad Request", "Invalid prefix directory entry");
+                return;
+            }
+            if (!prefix_dir_.register_prefix(entry)) {
+                ha_proxy_detail::send_openai_error(cfd, 400, "Bad Request", "Failed to register prefix entry");
+                return;
+            }
+            if (!cfg_.seed_address.empty()) {
+                ClusterSeedClient seed_client(cfg_.seed_address, std::min(cfg_.probe_timeout_ms, 2000));
+                (void)seed_client.register_prefix(entry);
+            }
+            const std::string body =
+                "{\"ok\":true,\"prefix_hash\":" + json::escape_str(format_mesh_prefix_hash_hex(entry.prefix_hash)) +
+                ",\"address\":" + json::escape_str(entry.address) + "}";
+            ha_proxy_detail::send_json_response(cfd, 200, "OK", body);
+            return;
+        }
+        if (req.method == "GET") {
+            std::string q_hash;
+            std::string q_digest;
+            size_t qpos = req.target.find('?');
+            if (qpos != std::string::npos) {
+                std::string query = req.target.substr(qpos + 1);
+                size_t p = 0;
+                while (p < query.size()) {
+                    size_t amp = query.find('&', p);
+                    std::string kv = (amp == std::string::npos) ? query.substr(p) : query.substr(p, amp - p);
+                    size_t eq = kv.find('=');
+                    if (eq != std::string::npos) {
+                        std::string k = kv.substr(0, eq);
+                        std::string v = kv.substr(eq + 1);
+                        if (k == "hash") q_hash = v;
+                        else if (k == "digest") q_digest = v;
+                    }
+                    if (amp == std::string::npos) break;
+                    p = amp + 1;
+                }
+            }
+            if (q_hash.empty()) {
+                auto st = prefix_dir_.stats();
+                std::string body =
+                    "{\"entries\":" + std::to_string(st.entries) +
+                    ",\"registrations\":" + std::to_string(st.registrations) +
+                    ",\"lookups\":" + std::to_string(st.lookups) +
+                    ",\"hits\":" + std::to_string(st.hits) +
+                    ",\"evictions_ttl\":" + std::to_string(st.evictions_ttl) +
+                    ",\"evictions_capacity\":" + std::to_string(st.evictions_capacity) + "}";
+                ha_proxy_detail::send_json_response(cfd, 200, "OK", body);
+                return;
+            }
+            uint64_t hash_val = 0;
+            uint64_t digest_val = 0;
+            if (!parse_mesh_prefix_hash_hex(q_hash, hash_val) || hash_val == 0) {
+                ha_proxy_detail::send_openai_error(cfd, 400, "Bad Request", "Invalid prefix hash");
+                return;
+            }
+            if (!q_digest.empty() && !parse_mesh_prefix_hash_hex(q_digest, digest_val)) {
+                ha_proxy_detail::send_openai_error(cfd, 400, "Bad Request", "Invalid model digest");
+                return;
+            }
+            auto matches = prefix_dir_.lookup({hash_val}, digest_val);
+            std::string body = "{\"matches\":[";
+            for (size_t i = 0; i < matches.size(); ++i) {
+                if (i > 0) body += ",";
+                body += serialize_mesh_prefix_match_json(matches[i]);
+            }
+            body += "]}";
+            ha_proxy_detail::send_json_response(cfd, 200, "OK", body);
+            return;
+        }
+        ha_proxy_detail::send_openai_error(cfd, 405, "Method Not Allowed", "Only GET and POST are supported");
+    }
+
     void handle_non_streaming(socket_t cfd, const ha_proxy_detail::ParsedHttpRequest& req) {
-        std::vector<int> candidates = ordered_candidate_backends();
+        std::vector<int> candidates = ordered_candidate_backends_for_request(req, false);
         int attempts = 0;
         const int max_attempts = std::min(static_cast<int>(candidates.size()), 2);
 
@@ -1362,6 +1685,9 @@ private:
 
             if (!ha_proxy_detail::is_transient_upstream_status(head.status_code)) {
                 set_active_leader(idx);
+                if (head.status_code == 200) {
+                    record_request_prefixes(idx, req);
+                }
             } else {
                 mark_backend_unhealthy(idx);
             }
@@ -1392,7 +1718,7 @@ private:
         int splices_done = 0;
 
         std::string current_body = req.body;
-        std::vector<int> initial_candidates = ordered_candidate_backends();
+        std::vector<int> initial_candidates = ordered_candidate_backends_for_request(req, true);
         int backend_idx = -1;
         socket_t ufd = kInvalidSocket;
         ha_proxy_detail::ParsedHttpResponseHead head;
@@ -1486,6 +1812,7 @@ private:
             return;
         }
         client_headers_sent = true;
+        record_request_prefixes(backend_idx, req);
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             ha_proxy_detail::UpstreamStreamReader reader(ufd, head.chunked, std::move(head.initial_body));
@@ -1643,6 +1970,10 @@ private:
             handle_status_endpoint(cfd);
             return;
         }
+        if (req.path == "/proxy/prefixes") {
+            handle_prefixes_endpoint(cfd, req);
+            return;
+        }
         if (is_streaming_chat_request(req)) {
             handle_streaming_chat(cfd, req);
             return;
@@ -1668,6 +1999,8 @@ private:
     std::atomic<uint64_t> failover_count_{0};
     std::atomic<uint64_t> spliced_streams_{0};
     std::atomic<uint64_t> active_streams_{0};
+    std::atomic<uint64_t> role_fallbacks_{0};
+    MeshPrefixDirectory prefix_dir_;
 
     std::mutex conn_mu_;
     std::vector<ClientEntry> client_threads_;

@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "mesh_prefix_dir.hpp"
 #include "win32_compat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -856,6 +857,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex mu_;
     std::unordered_map<std::string, ClusterNodeAnnouncement> nodes_;
+    MeshPrefixDirectory prefix_dir_;
     std::thread thread_;
 };
 
@@ -1168,6 +1170,87 @@ private:
             return;
         }
 
+        if (method == "POST" && path == "/cluster/prefixes") {
+            MeshPrefixEntry entry;
+            if (!parse_mesh_prefix_entry_json(body, entry, kMeshPrefixDefaultTtlMs)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_prefix_entry\"}");
+                return;
+            }
+            std::string entry_host;
+            uint16_t entry_port = 0;
+            if (!parse_cluster_host_port(entry.address, entry_host, entry_port)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_address\"}");
+                return;
+            }
+            if (cluster_discovery_detail::is_loopback_host(entry_host) &&
+                !cluster_discovery_detail::is_ipv4_loopback_addr(peer_addr)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"loopback_address_from_remote\"}");
+                return;
+            }
+            if (!prefix_dir_.register_prefix(entry)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"register_prefix_failed\"}");
+                return;
+            }
+            send_http_json(cfd, 200, "OK",
+                           "{\"ok\":true,\"prefix_hash\":" +
+                               json::escape_str(format_mesh_prefix_hash_hex(entry.prefix_hash)) + "}");
+            return;
+        }
+
+        if (method == "GET" && path == "/cluster/prefixes") {
+            std::string q_hash;
+            std::string q_digest;
+            size_t p = 0;
+            while (p < query.size()) {
+                size_t amp = query.find('&', p);
+                std::string kv = (amp == std::string::npos) ? query.substr(p) : query.substr(p, amp - p);
+                size_t eq = kv.find('=');
+                if (eq != std::string::npos) {
+                    std::string k = cluster_discovery_detail::url_decode_param(kv.substr(0, eq));
+                    std::string v = cluster_discovery_detail::url_decode_param(kv.substr(eq + 1));
+                    if (k == "hash") q_hash = v;
+                    else if (k == "digest") q_digest = v;
+                }
+                if (amp == std::string::npos) break;
+                p = amp + 1;
+            }
+            if (q_hash.empty()) {
+                auto st = prefix_dir_.stats();
+                send_http_json(
+                    cfd, 200, "OK",
+                    "{\"entries\":" + std::to_string(st.entries) +
+                        ",\"lookups\":" + std::to_string(st.lookups) +
+                        ",\"hits\":" + std::to_string(st.hits) + "}");
+                return;
+            }
+            uint64_t hash_val = 0;
+            uint64_t digest_val = 0;
+            if (!parse_mesh_prefix_hash_hex(q_hash, hash_val) || hash_val == 0) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_prefix_hash\"}");
+                return;
+            }
+            if (!q_digest.empty() && !parse_mesh_prefix_hash_hex(q_digest, digest_val)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_digest\"}");
+                return;
+            }
+            auto matched = prefix_dir_.lookup({hash_val}, digest_val);
+            std::string out = "{\"matches\":[";
+            size_t emitted = 0;
+            for (const auto& m : matched) {
+                std::string entry = serialize_mesh_prefix_match_json(m);
+                const size_t sep_len = (emitted > 0) ? 1u : 0u;
+                if (out.size() + sep_len + entry.size() + 64u > kClusterSeedMaxResponseBytes) {
+                    break;
+                }
+                if (emitted > 0) out += ",";
+                out += entry;
+                ++emitted;
+            }
+            out += "]}";
+            send_http_json(cfd, 200, "OK", out);
+            return;
+        }
+
         send_http_json(cfd, 404, "Not Found", "{\"error\":\"not_found\"}");
     }
 
@@ -1224,6 +1307,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex mu_;
     std::unordered_map<std::string, ClusterNodeAnnouncement> nodes_;
+    MeshPrefixDirectory prefix_dir_;
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<PendingClient> pending_;
@@ -1309,6 +1393,68 @@ public:
         std::vector<ClusterNodeAnnouncement> nodes;
         if (!discover(role, model_digest, nodes, local_az, err_out)) return {};
         return extract_cluster_addresses(nodes);
+    }
+
+    bool register_prefix(const MeshPrefixEntry& entry, std::string* err_out = nullptr) const {
+        std::string resp_body;
+        int status = 0;
+        const std::string body = serialize_mesh_prefix_entry_json(entry);
+        if (!http_request("POST", "/cluster/prefixes", body, status, resp_body, err_out)) {
+            return false;
+        }
+        if (status != 200) {
+            if (err_out) *err_out = "seed register_prefix returned HTTP " + std::to_string(status);
+            return false;
+        }
+        return true;
+    }
+
+    bool lookup_prefix(
+        uint64_t prefix_hash,
+        uint64_t model_digest,
+        std::vector<MeshPrefixMatch>& out,
+        std::string* err_out = nullptr) const {
+        out.clear();
+        if (prefix_hash == 0) return true;
+        std::string path = "/cluster/prefixes?hash=" + format_mesh_prefix_hash_hex(prefix_hash);
+        if (model_digest != 0) {
+            path += "&digest=" + format_mesh_prefix_hash_hex(model_digest);
+        }
+        std::string resp_body;
+        int status = 0;
+        if (!http_request("GET", path, "", status, resp_body, err_out)) {
+            return false;
+        }
+        if (status != 200) {
+            if (err_out) *err_out = "seed lookup_prefix returned HTTP " + std::to_string(status);
+            return false;
+        }
+        try {
+            json::Value root = json::parse(resp_body);
+            if (!root.is_object() || !root["matches"].is_array()) {
+                if (err_out) *err_out = "seed lookup_prefix response missing matches array";
+                return false;
+            }
+            for (const auto& elem : root["matches"].arr) {
+                MeshPrefixEntry e;
+                if (parse_mesh_prefix_entry_value(elem, e)) {
+                    out.push_back(MeshPrefixMatch{
+                        e.prefix_hash,
+                        e.node_id,
+                        e.address,
+                        e.tier,
+                        e.role,
+                        e.prefix_tokens,
+                        e.model_digest,
+                        e.last_seen_ms,
+                    });
+                }
+            }
+            return true;
+        } catch (const std::exception& e) {
+            if (err_out) *err_out = std::string("seed lookup_prefix JSON error: ") + e.what();
+            return false;
+        }
     }
 
 private:
