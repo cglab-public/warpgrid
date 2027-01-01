@@ -26,10 +26,12 @@ inline constexpr CliOptionDescriptor kCliOptionDescriptors[] = {
     {"config", CliOptionKind::Value, false},
     {"print-config", CliOptionKind::Bool, false},
     {"config-check", CliOptionKind::Bool, false, "print-config"},
+    {"list-recipes", CliOptionKind::Bool, false},
     {"help", CliOptionKind::Bool, false, {}, {}, "-h"},
     {"version", CliOptionKind::Bool, false, {}, {}, "-V"},
 
     {"model", CliOptionKind::Value, true},
+    {"recipe", CliOptionKind::Value, true},
     {"chat-template-file", CliOptionKind::Value, true},
     {"served-model-name", CliOptionKind::Value, true},
     {"host", CliOptionKind::Value, true},

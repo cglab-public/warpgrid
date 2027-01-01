@@ -19033,6 +19033,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_main_dispatch.inc"
 #include "test_v1_server_hardening.inc"
 #include "test_cli_options_parity.inc"
+#include "test_ai_taste_cli.inc"
 #include "test_openai_sampling_parity.inc"
 #include "test_nemochonk_paged_kv.inc"
 #include "test_jinja_template.inc"
@@ -51950,6 +51951,15 @@ int main(int argc, char** argv) {
         EXPECT_EQ((int)active.size(), 1);
         EXPECT_EQ(active[0].id, 20);
     });
+    run_test("ai_taste_platform_classification", ai_taste_cli_tests::test_platform_classification);
+    run_test("ai_taste_dgx_spark_auto_flags", ai_taste_cli_tests::test_dgx_spark_auto_flags);
+    run_test("ai_taste_strix_halo_rocm_uma_auto_flags", ai_taste_cli_tests::test_strix_halo_rocm_uma_auto_flags);
+    run_test("ai_taste_m5_max_metal4_auto_flags", ai_taste_cli_tests::test_m5_max_metal4_auto_flags);
+    run_test("ai_taste_explicit_override_precedence", ai_taste_cli_tests::test_explicit_override_precedence_ai_taste);
+    run_test("ai_taste_diag_macos_wired_limit", ai_taste_cli_tests::test_diag_macos_wired_limit);
+    run_test("ai_taste_diag_rocm_uma_gtt", ai_taste_cli_tests::test_diag_rocm_uma_gtt);
+    run_test("ai_taste_diag_driver_graph_and_oom", ai_taste_cli_tests::test_diag_driver_graph_and_oom);
+    run_test("ai_taste_recipes_and_ledger_loading", ai_taste_cli_tests::test_recipes_and_ledger_loading);
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

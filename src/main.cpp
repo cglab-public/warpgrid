@@ -41,6 +41,8 @@
 #include "pp_comm.hpp"
 #include "pp_wan_scheduler.hpp"
 #include "auto_optimize.hpp"
+#include "diagnostics.hpp"
+#include "recipes.hpp"
 #include "ds_cold_moe.hpp"
 #include "hicache_policy.hpp"
 #include "expert_pool.hpp"
@@ -1607,12 +1609,86 @@ inline void set_process_env_portable(const char* name, const char* value) {
 #endif
 }
 
+static int run_doctor(int argc, char** argv) {
+    std::string model_dir;
+    std::string recipe_name;
+    std::string ledger_path = "ledger.jsonl";
+    bool json_out = false;
+    int max_slots = 4;
+    int max_seq_len = 262144;
+    int tp_size = 1;
+    uint64_t explicit_flags = 0;
+
+    for (int i = 0; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if (a == "--recipe" && i + 1 < argc) {
+            recipe_name = argv[++i];
+        } else if (a == "--ledger" && i + 1 < argc) {
+            std::string raw_ledger = argv[++i];
+            std::filesystem::path safe_ledger;
+            if (!ink::cfg::resolve_safe_json_file_path(raw_ledger, safe_ledger)) {
+                fprintf(stderr, "Error: invalid --ledger path '%s'\n", raw_ledger.c_str());
+                return 1;
+            }
+            ledger_path = safe_ledger.string();
+        } else if (a == "--max-slots" && i + 1 < argc) {
+            max_slots = std::stoi(argv[++i]);
+            ink::auto_opt::set_flag(explicit_flags, ink::auto_opt::ExplicitFlag::MaxSlots);
+        } else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) {
+            max_seq_len = std::stoi(argv[++i]);
+            ink::auto_opt::set_flag(explicit_flags, ink::auto_opt::ExplicitFlag::MaxSeqLen);
+        } else if (a == "--tp-size" && i + 1 < argc) {
+            tp_size = std::stoi(argv[++i]);
+            ink::auto_opt::set_flag(explicit_flags, ink::auto_opt::ExplicitFlag::TpSize);
+        } else if (a == "--json") {
+            json_out = true;
+        } else if (a == "--help" || a == "-h") {
+            fprintf(stdout,
+                    "Usage: warpgrid doctor [--model <path>] [--recipe <name>] [--max-slots N] [--max-seq-len N] [--tp-size N] [--json]\n");
+            return 0;
+        }
+    }
+
+    auto hw = ink::auto_opt::probe_hardware(model_dir.empty() ? "/tmp" : model_dir);
+    auto mp = ink::auto_opt::probe_model(model_dir);
+
+    ink::auto_opt::AutoConfig cur;
+    cur.tp_size = tp_size;
+    cur.max_slots = max_slots;
+    cur.max_seq_len = max_seq_len;
+    auto res = ink::auto_opt::resolve_policy(hw, mp, explicit_flags, cur);
+    auto report = ink::diag::run_preflight_diagnostics(hw, mp, res.config);
+
+    if (json_out) {
+        fprintf(stdout, "%s\n", ink::diag::format_diagnostic_report_json(report).c_str());
+    } else {
+        fprintf(stdout, "%s", ink::diag::format_diagnostic_report(report).c_str());
+        auto rec = !recipe_name.empty() ? ink::recipes::find_recipe(recipe_name)
+                                        : ink::recipes::recommend_recipe(hw, mp);
+        if (rec.has_value()) {
+            auto enriched = ink::recipes::enrich_recipes_from_ledger({*rec}, ledger_path);
+            const auto& r = enriched.front();
+            fprintf(stdout, "[warpgrid-doctor] Recommended recipe: %s@%s", r.name.c_str(), r.version.c_str());
+            if (r.baseline.decode_tok_s > 0.0) {
+                fprintf(stdout, " (ledger baseline: %.1f tok/s)", r.baseline.decode_tok_s);
+            }
+            fprintf(stdout, "\n");
+        }
+    }
+    return report.has_errors() ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
         if (cmd == "--version" || cmd == "-V") {
             printf("warpgrid %s\n", ink::warpgrid_version());
             return 0;
+        }
+        if (cmd == "doctor") {
+            return run_doctor(argc - 2, argv + 2);
         }
         if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs" || cmd == "list" || cmd == "ps") {
             return run_lifecycle(cmd, argc - 2, argv + 2);
@@ -1633,7 +1709,36 @@ int main(int argc, char** argv) {
         argc = static_cast<int>(expanded_argv.size());
         argv = expanded_argv.data();
     }
+    {
+        std::string requested_recipe;
+        for (int ri = 1; ri < argc; ++ri) {
+            std::string tok = argv[ri];
+            if (tok == "--list-recipes") {
+                auto recs = ink::recipes::enrich_recipes_from_ledger(ink::recipes::builtin_recipes(), "ledger.jsonl");
+                fprintf(stdout, "%s", ink::recipes::format_recipes_list(recs).c_str());
+                return 0;
+            }
+            if (tok == "--recipe" && ri + 1 < argc) {
+                requested_recipe = argv[++ri];
+            }
+        }
+        if (!requested_recipe.empty()) {
+            auto rec = ink::recipes::find_recipe(requested_recipe);
+            if (!rec.has_value()) {
+                fprintf(stderr, "Error: unknown --recipe '%s' (run --list-recipes to view available recipes)\n",
+                        requested_recipe.c_str());
+                return 1;
+            }
+            expanded_args = ink::recipes::expand_recipe_into_argv(*rec, expanded_args);
+            expanded_argv.clear();
+            expanded_argv.reserve(expanded_args.size());
+            for (auto& s : expanded_args) expanded_argv.push_back(s.data());
+            argc = static_cast<int>(expanded_argv.size());
+            argv = expanded_argv.data();
+        }
+    }
     std::string model_dir;
+    [[maybe_unused]] std::string selected_recipe;
     std::string served_name = "Inkling-2-Mini";
     std::string bind_host = "127.0.0.1";
     int port = 8888;
@@ -1920,6 +2025,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--auto" || a == "--auto-optimize") auto_optimize = true;
         else if (a == "--auto-dry-run") { auto_dry_run = true; auto_optimize = true; }
+        else if (a == "--recipe" && i + 1 < argc) { selected_recipe = argv[++i]; }
+        else if (a == "--list-recipes") {
+            auto recs = ink::recipes::enrich_recipes_from_ledger(ink::recipes::builtin_recipes(), "ledger.jsonl");
+            fprintf(stdout, "%s", ink::recipes::format_recipes_list(recs).c_str());
+            return 0;
+        }
         else if (a == "--bench") bench_mode = true;
         else if (a == "--canary") canary_mode = true;
         else if (a == "--session") session_mode = true;
@@ -1944,8 +2055,8 @@ int main(int argc, char** argv) {
         else if (a == "--block-sparse-local" && i + 1 < argc) block_sparse_local = std::max(0, std::atoi(argv[++i]));
         else if (a == "--eagle3" && i + 1 < argc) eagle3_path = argv[++i];
         else if (a == "--mtp-draft-vocab" && i + 1 < argc) mtp_draft_vocab = std::max(0, std::stoi(argv[++i]));
-        else if (a == "--dflash2-tree") dflash2_tree = true;
-        else if (a == "--mtp-tree") mtp_tree = true;
+        else if (a == "--dflash2-tree") { dflash2_tree = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DFlash2Tree); }
+        else if (a == "--mtp-tree") { mtp_tree = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::MtpTree); }
         else if (a == "--dspark" && i + 1 < argc) { dspark_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DSpark); }
         else if ((a == "--engram" || a == "--ple") && i + 1 < argc) { engram_path = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::EngramPath); }
         else if (a == "--router-top-p") {
@@ -2040,7 +2151,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-dashboard") dashboard = false;
         else if (a == "--dashboard-cors-origin" && i + 1 < argc) dashboard_cors_origin = argv[++i];
         else if (a == "--moe-group-thresh" && i + 1 < argc) moe_group_thresh = std::stoi(argv[++i]);
-        else if (a == "--tp-size" && i + 1 < argc) tp_size = std::stoi(argv[++i]);
+        else if (a == "--tp-size" && i + 1 < argc) { tp_size = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::TpSize); }
         else if (a == "--tp-rank" && i + 1 < argc) tp_rank = std::stoi(argv[++i]);
         else if (a == "--tp-master" && i + 1 < argc) tp_master = argv[++i];
         else if (a == "--expert-peer") {
@@ -2425,7 +2536,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
         else if (a == "--no-gemv") no_gemv = true;
-        else if (a == "--no-graph") no_graph = true;
+        else if (a == "--no-graph") { no_graph = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::NoGraph); }
         else if (a == "--no-prefix-cache") no_prefix_cache = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
         else if (a == "--dspark-conf" && i + 1 < argc) {
@@ -2454,7 +2565,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
-        else if (a == "--draft-nvfp4") draft_nvfp4 = true;
+        else if (a == "--draft-nvfp4") { draft_nvfp4 = true; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftNvfp4); }
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
@@ -2512,6 +2623,7 @@ int main(int argc, char** argv) {
             }
             kv_dtype_str = argv[++i];
             kv_dtype_explicit = true;
+            ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::KvDtype);
             ink::GqaKvDtype parsed_kv_dt = ink::GqaKvDtype::BF16;
             if (!ink::gqa_kv_dtype_from_string(kv_dtype_str, parsed_kv_dt)) {
                 fprintf(stderr, "Error: invalid --kv-dtype '%s' (expected: bf16, fp8, or int4_bms)\n", kv_dtype_str.c_str());
@@ -2538,6 +2650,8 @@ int main(int argc, char** argv) {
                     "Usage: %s --model <snapshot_dir> [options]\n"
                     "  --auto, --auto-optimize Auto-detect hardware/model and select optimal safe serving switches\n"
                     "  --auto-dry-run         Print auto-resolved switches and equivalent CLI command, then exit 0\n"
+                    "  --recipe <name[@ver]>  Apply a named, versioned hardware+model recipe (explicit CLI flags override)\n"
+                    "  --list-recipes         Print built-in recipes with ledger.jsonl baselines, then exit 0\n"
                     "  --config <path>        Load default CLI options from JSON or key=value/TOML file (CLI flags override)\n"
                     "  --chat-template-file <path>  Load explicit Jinja2 chat template (.jinja) file\n"
                     "  --print-config         Validate and print resolved config as JSON (also --config-check), then exit 0\n"
@@ -2658,14 +2772,15 @@ int main(int argc, char** argv) {
                     "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "  --adaptive-spec        Enable cost-aware SpecCostGovernor (tok/ms adaptive bypass/probe)\n"
-                    "\nDaemon lifecycle subcommands:\n"
+                    "\nDiagnostics & daemon lifecycle subcommands:\n"
+                    "  %s doctor  [--model <dir>] [--recipe <name>] [--max-slots N] [--max-seq-len N] [--json]\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
                     "  %s stop    [--instance NAME]\n"
                     "  %s restart [--instance NAME] [--api-key KEY] [--start-timeout-ms MS]\n"
                     "  %s status  [--instance NAME | --all]\n"
                     "  %s list    (or ps) List all instances in --state-dir\n"
                     "  %s logs    [--instance NAME] [--tail N] [-f]\n",
-                    argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                    argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
         else if (a == "--fast-fp8") {
@@ -2885,6 +3000,11 @@ int main(int argc, char** argv) {
         cur.draft_k = draft_k;
         cur.dflash2_dir = dflash2_dir;
         cur.dspark_path = dspark_path;
+        cur.draft_nvfp4 = draft_nvfp4;
+        cur.mtp_tree = mtp_tree;
+        cur.dflash2_tree = dflash2_tree;
+        cur.no_graph = no_graph;
+        cur.kv_dtype = kv_dtype_explicit ? kv_dtype_str : std::string();
         cur.router_top_p = router_top_p;
         cur.router_min_k = router_min_k;
         cur.ssd_cache_dir = ssd_cache_dir;
@@ -2899,6 +3019,7 @@ int main(int argc, char** argv) {
         auto res = ink::auto_opt::resolve_policy(hw, mp, auto_explicit_flags, cur);
         if (res.config.max_slots != max_slots) max_slots_explicit = true;
         if (res.config.max_chunk != max_chunk) max_chunk_explicit = true;
+        tp_size = res.config.tp_size;
         max_slots = res.config.max_slots;
         max_seq = res.config.max_seq_len;
         max_chunk = res.config.max_chunk;
@@ -2909,6 +3030,14 @@ int main(int argc, char** argv) {
         draft_k = res.config.draft_k;
         dflash2_dir = res.config.dflash2_dir;
         dspark_path = res.config.dspark_path;
+        draft_nvfp4 = res.config.draft_nvfp4;
+        mtp_tree = res.config.mtp_tree;
+        dflash2_tree = res.config.dflash2_tree;
+        no_graph = res.config.no_graph;
+        if (!res.config.kv_dtype.empty()) {
+            kv_dtype_str = res.config.kv_dtype;
+            kv_dtype_explicit = true;
+        }
         router_top_p = res.config.router_top_p;
         router_min_k = res.config.router_min_k;
         ssd_cache_dir = res.config.ssd_cache_dir;
@@ -2920,7 +3049,11 @@ int main(int argc, char** argv) {
         kv_int4 = res.config.kv_int4;
         kv_q8 = res.config.kv_q8;
 
+        auto diag_report = ink::diag::run_preflight_diagnostics(hw, mp, res.config);
         std::string summary = ink::auto_opt::format_summary(hw, mp, res);
+        if (diag_report.has_errors() || diag_report.has_warnings()) {
+            summary += ink::diag::format_diagnostic_report(diag_report);
+        }
         if (auto_dry_run) {
             std::string eq_cli = ink::auto_opt::format_equivalent_cli(argv[0], model_dir, res.config);
             std::fprintf(stdout, "%s\nEquivalent CLI:\n  %s\n", summary.c_str(), eq_cli.c_str());
@@ -5198,6 +5331,12 @@ int main(int argc, char** argv) {
 #endif // !WARPGRID_NO_CUDA
     } catch (const std::exception& e) {
         fprintf(stderr, "FATAL: %s\n", e.what());
+        auto hw = ink::auto_opt::probe_hardware(model_dir.empty() ? "/tmp" : model_dir);
+        auto mp = ink::auto_opt::probe_model(model_dir);
+        std::string hint = ink::diag::format_remediation_hint(e.what(), hw, mp);
+        if (!hint.empty()) {
+            fprintf(stderr, "%s\n", hint.c_str());
+        }
         return 1;
     }
     return 0;

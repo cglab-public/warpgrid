@@ -95,6 +95,30 @@ inline const char* drafter_kind_name(DrafterKind k) noexcept {
     }
 }
 
+enum class HardwarePlatform {
+    Unknown,
+    DgxSpark,
+    StrixHalo,
+    AppleM5Max,
+    AppleSilicon,
+    DiscreteCuda,
+    DiscreteRocm,
+    CpuOnly,
+};
+
+inline const char* hardware_platform_name(HardwarePlatform p) noexcept {
+    switch (p) {
+        case HardwarePlatform::DgxSpark: return "dgx-spark";
+        case HardwarePlatform::StrixHalo: return "strix-halo";
+        case HardwarePlatform::AppleM5Max: return "m5-max";
+        case HardwarePlatform::AppleSilicon: return "apple-silicon";
+        case HardwarePlatform::DiscreteCuda: return "cuda-discrete";
+        case HardwarePlatform::DiscreteRocm: return "rocm-discrete";
+        case HardwarePlatform::CpuOnly: return "cpu";
+        default: return "unknown";
+    }
+}
+
 enum class ExplicitFlag : uint64_t {
     None = 0,
     MaxSlots = 1ull << 0,
@@ -117,6 +141,12 @@ enum class ExplicitFlag : uint64_t {
     DisableVision = 1ull << 17,
     KvInt4 = 1ull << 18,
     KvQ8 = 1ull << 19,
+    TpSize = 1ull << 20,
+    DraftNvfp4 = 1ull << 21,
+    MtpTree = 1ull << 22,
+    DFlash2Tree = 1ull << 23,
+    NoGraph = 1ull << 24,
+    KvDtype = 1ull << 25,
 };
 
 inline constexpr bool has_flag(uint64_t mask, ExplicitFlag f) noexcept {
@@ -131,10 +161,16 @@ struct HardwareProfile {
     std::string backend = "cpu";
     int gpu_count = 0;
     std::string gpu_name;
+    std::string gpu_arch;
+    std::string driver_version;
+    bool graph_capture_supported = true;
     uint64_t gpu_vram_bytes = 0;
     bool unified_memory = false;
     uint64_t os_total_ram_bytes = 0;
     uint64_t os_avail_ram_bytes = 0;
+    uint64_t rocm_gtt_total_bytes = 0;
+    uint64_t rocm_gtt_used_bytes = 0;
+    uint64_t macos_wired_limit_mb = 0;
     uint64_t nvme_free_bytes = 0;
     std::string nvme_probe_path;
     bool nvme_is_tmpfs = false;
@@ -155,11 +191,16 @@ struct ModelProfile {
     ModelArch arch = ModelArch::Unknown;
     std::string arch_name;
     std::string quant_method;
+    bool is_exl3 = false;
+    bool is_nvfp4 = false;
+    bool is_mxfp8 = false;
     uint64_t weight_bytes = 0;
     int64_t native_context_len = 0;
     int num_layers = 0;
     int num_routed_experts = 0;
     bool is_moe = false;
+    bool has_native_mtp = false;
+    int mtp_layers = 0;
     DrafterKind drafter_kind = DrafterKind::None;
     std::string detected_dflash2_dir;
     std::string detected_dspark_path;
@@ -180,6 +221,11 @@ struct AutoConfig {
     int draft_k = 0;
     std::string dflash2_dir;
     std::string dspark_path;
+    bool draft_nvfp4 = false;
+    bool mtp_tree = false;
+    bool dflash2_tree = false;
+    bool no_graph = false;
+    std::string kv_dtype;
     float router_top_p = 1.0f;
     int router_min_k = 0;
     std::string ssd_cache_dir;
@@ -469,6 +515,34 @@ inline bool detect_deepseek_gguf_arch(const std::string& gguf_path, std::string&
 
 }
 
+inline HardwarePlatform classify_hardware_platform(const HardwareProfile& hw) noexcept {
+    if (hw.backend == "cuda") {
+        if (hw.unified_memory || detail::icontains(hw.gpu_name, "GB10") ||
+            detail::icontains(hw.gpu_name, "Grace") || detail::icontains(hw.gpu_name, "Spark") ||
+            detail::icontains(hw.gpu_arch, "sm_121")) {
+            return HardwarePlatform::DgxSpark;
+        }
+        return HardwarePlatform::DiscreteCuda;
+    }
+    if (hw.backend == "rocm") {
+        if (hw.unified_memory || detail::icontains(hw.gpu_arch, "gfx1151") ||
+            detail::icontains(hw.gpu_name, "8060S") || detail::icontains(hw.gpu_name, "Strix")) {
+            return HardwarePlatform::StrixHalo;
+        }
+        return HardwarePlatform::DiscreteRocm;
+    }
+    if (hw.backend == "metal") {
+        if (detail::icontains(hw.gpu_name, "M5 Max")) {
+            return HardwarePlatform::AppleM5Max;
+        }
+        return HardwarePlatform::AppleSilicon;
+    }
+    if (hw.backend == "cpu" || hw.gpu_count == 0) {
+        return HardwarePlatform::CpuOnly;
+    }
+    return HardwarePlatform::Unknown;
+}
+
 inline HardwareProfile probe_hardware(const std::string& cache_or_model_path = "") {
     HardwareProfile hw;
     unsigned int threads = std::thread::hardware_concurrency();
@@ -507,6 +581,12 @@ inline HardwareProfile probe_hardware(const std::string& cache_or_model_path = "
         }
     }
     if (hw.os_avail_ram_bytes == 0) hw.os_avail_ram_bytes = hw.os_total_ram_bytes;
+    hw.gpu_arch = detail::icontains(hw.gpu_name, "M5") ? "metal4" : "metal3";
+    uint64_t wired_mb = 0;
+    size_t wired_sz = sizeof(wired_mb);
+    if (::sysctlbyname("iogpu.wired_limit_mb", &wired_mb, &wired_sz, nullptr, 0) == 0) {
+        hw.macos_wired_limit_mb = wired_mb;
+    }
 #elif defined(__linux__)
     {
         std::ifstream memf("/proc/meminfo");
@@ -542,13 +622,19 @@ inline HardwareProfile probe_hardware(const std::string& cache_or_model_path = "
         if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
             hw.backend = "cuda";
             hw.gpu_count = dev_count;
+            int drv = 0;
+            if (cudaDriverGetVersion(&drv) == cudaSuccess && drv > 0) {
+                hw.driver_version = std::to_string(drv / 1000) + "." + std::to_string((drv % 1000) / 10);
+            }
             cudaDeviceProp prop{};
             if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
                 hw.gpu_name = prop.name;
+                hw.gpu_arch = "sm_" + std::to_string(prop.major * 10 + prop.minor);
                 hw.gpu_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
                 hw.unified_memory = (prop.integrated != 0) ||
                                     detail::icontains(hw.gpu_name, "GB10") ||
                                     detail::icontains(hw.gpu_name, "Grace");
+                hw.graph_capture_supported = (prop.major >= 7);
             }
         }
     }
@@ -558,11 +644,33 @@ inline HardwareProfile probe_hardware(const std::string& cache_or_model_path = "
         if (hipGetDeviceCount(&dev_count) == hipSuccess && dev_count > 0) {
             hw.backend = "rocm";
             hw.gpu_count = dev_count;
+            int rt_ver = 0;
+            if (hipRuntimeGetVersion(&rt_ver) == hipSuccess && rt_ver > 0) {
+                hw.driver_version = std::to_string(rt_ver / 10000000) + "." + std::to_string((rt_ver / 100000) % 100);
+            }
             hipDeviceProp_t prop{};
             if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
                 hw.gpu_name = prop.name;
+                hw.gpu_arch = prop.gcnArchName;
                 hw.gpu_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
-                hw.unified_memory = (prop.integrated != 0);
+                hw.unified_memory = (prop.integrated != 0) ||
+                                    detail::icontains(hw.gpu_arch, "gfx1151");
+            }
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+                if (ec) break;
+                auto gtt_tot = entry.path() / "device" / "mem_info_gtt_total";
+                auto gtt_use = entry.path() / "device" / "mem_info_gtt_used";
+                if (std::filesystem::is_regular_file(gtt_tot, ec)) {
+                    std::ifstream tf(gtt_tot);
+                    uint64_t v = 0;
+                    if (tf >> v && v > hw.rocm_gtt_total_bytes) {
+                        hw.rocm_gtt_total_bytes = v;
+                        std::ifstream uf(gtt_use);
+                        uint64_t u = 0;
+                        if (uf >> u) hw.rocm_gtt_used_bytes = u;
+                    }
+                }
             }
         }
     }
@@ -665,6 +773,10 @@ inline ModelProfile probe_model(const std::string& model_path, const std::string
                     j["quantization_config"]["quant_method"].is_string()) {
                     mp.quant_method = j["quantization_config"]["quant_method"].as_str();
                 }
+                const std::string q_low = detail::to_lower_ascii(mp.quant_method);
+                mp.is_exl3 = (q_low == "exl3");
+                mp.is_nvfp4 = (q_low == "nvfp4" || q_low == "mxfp4" || q_low == "fp4");
+                mp.is_mxfp8 = (q_low == "mxfp8" || q_low == "fp8");
 
                 mp.native_context_len = tc.contains("max_position_embeddings") ? tc["max_position_embeddings"].as_i64(0) : 0;
                 mp.num_layers = tc.contains("num_hidden_layers") ? tc["num_hidden_layers"].as_int(0) : 0;
@@ -695,6 +807,8 @@ inline ModelProfile probe_model(const std::string& model_path, const std::string
                 }
 
                 if (tc.contains("num_nextn_predict_layers") && tc["num_nextn_predict_layers"].as_int(0) > 0) {
+                    mp.has_native_mtp = true;
+                    mp.mtp_layers = tc["num_nextn_predict_layers"].as_int(0);
                     mp.drafter_kind = DrafterKind::Mtp;
                 }
             } catch (...) {}
@@ -833,9 +947,8 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
     };
 
     const bool draft_explicitly_disabled = has_flag(explicit_flags, ExplicitFlag::DraftK) && current.draft_k <= 0;
-    const int tp = std::max(1, current.tp_size);
+    const HardwarePlatform platform = classify_hardware_platform(hw);
     const uint64_t mem_per_rank = hw.effective_memory_per_rank_bytes();
-    const uint64_t weights_per_rank = (model.weight_bytes + static_cast<uint64_t>(tp) - 1ull) / static_cast<uint64_t>(tp);
 
     uint64_t usable_mem = 0;
     if (hw.unified_memory) {
@@ -847,6 +960,22 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
     } else {
         usable_mem = mem_per_rank > 4ull * kGiB ? (mem_per_rank - 4ull * kGiB) : ((mem_per_rank * 85ull) / 100ull);
     }
+
+    if (hw.gpu_count >= 2 && current.tp_size <= 1 && model.weight_bytes > usable_mem &&
+        !has_flag(explicit_flags, ExplicitFlag::TpSize)) {
+        res.warnings.push_back(
+            "Detected " + std::to_string(hw.gpu_count) + " GPUs and weights (" +
+            detail::format_gib(model.weight_bytes) + ") exceed single-rank usable memory (" +
+            detail::format_gib(usable_mem) +
+            "); launch multi-rank TP=2 with --tp-size 2 --tp-rank <0|1> --tp-master <host:port>");
+    }
+    if (!hw.graph_capture_supported) {
+        set_bool(ExplicitFlag::NoGraph, "--no-graph", res.config.no_graph, true,
+                 "driver/runtime reported GPU graph capture unsupported");
+    }
+
+    const int tp = std::max(1, res.config.tp_size);
+    const uint64_t weights_per_rank = (model.weight_bytes + static_cast<uint64_t>(tp) - 1ull) / static_cast<uint64_t>(tp);
 
     uint64_t planned_nvme_bytes = 0;
     auto can_alloc_nvme = [&](uint64_t need_bytes, const char* feature_name) -> bool {
@@ -1137,6 +1266,36 @@ inline AutoResolution resolve_policy(const HardwareProfile& hw,
         }
     }
 
+    const bool can_draft = !draft_explicitly_disabled && !res.config.low_mem;
+    const bool has_mtp = model.has_native_mtp || model.drafter_kind == DrafterKind::Mtp;
+    const bool has_dflash = model.drafter_kind == DrafterKind::SiblingDFlash2 || !res.config.dflash2_dir.empty();
+
+    if (can_draft && has_mtp &&
+        (platform == HardwarePlatform::DgxSpark ||
+         platform == HardwarePlatform::StrixHalo ||
+         platform == HardwarePlatform::AppleM5Max ||
+         platform == HardwarePlatform::AppleSilicon ||
+         platform == HardwarePlatform::DiscreteCuda ||
+         platform == HardwarePlatform::DiscreteRocm)) {
+        set_bool(ExplicitFlag::MtpTree, "--mtp-tree", res.config.mtp_tree, true,
+                 "native MTP head detected on " + std::string(hardware_platform_name(platform)));
+    }
+
+    if (can_draft && platform == HardwarePlatform::DgxSpark && (has_dflash || has_mtp)) {
+        set_bool(ExplicitFlag::DraftNvfp4, "--draft-nvfp4", res.config.draft_nvfp4, true,
+                 "Blackwell sm_121a NVFP4 drafter acceleration (keeps target model lossless)");
+    }
+
+    if (platform == HardwarePlatform::StrixHalo) {
+        const uint64_t gtt_cap = hw.rocm_gtt_total_bytes > 0 ? hw.rocm_gtt_total_bytes : usable_mem;
+        if (weights_per_rank + 16ull * kGiB > gtt_cap &&
+            !has_flag(explicit_flags, ExplicitFlag::KvInt4) &&
+            !has_flag(explicit_flags, ExplicitFlag::KvQ8)) {
+            set_str(ExplicitFlag::KvDtype, "--kv-dtype", res.config.kv_dtype, "fp8",
+                    "preserve Strix Halo ROCm UMA GTT headroom and prevent hipMallocManaged spill");
+        }
+    }
+
     return res;
 }
 
@@ -1144,8 +1303,10 @@ inline std::string format_summary(const HardwareProfile& hw,
                                   const ModelProfile& model,
                                   const AutoResolution& res) {
     std::ostringstream oss;
-    oss << "[warpgrid-auto] Hardware: backend=" << hw.backend
+    oss << "[warpgrid-auto] Hardware: platform=" << hardware_platform_name(classify_hardware_platform(hw))
+        << ", backend=" << hw.backend
         << ", gpu=" << (hw.gpu_name.empty() ? "none" : hw.gpu_name)
+        << (!hw.gpu_arch.empty() ? (" [" + hw.gpu_arch + "]") : "")
         << " (x" << hw.gpu_count << ", " << detail::format_gib(hw.effective_memory_per_rank_bytes())
         << (hw.unified_memory ? " unified" : " dedicated") << ")"
         << ", ram=" << detail::format_gib(hw.os_avail_ram_bytes) << "/" << detail::format_gib(hw.os_total_ram_bytes)
@@ -1205,6 +1366,11 @@ inline std::string format_equivalent_cli(const std::string& exe,
     if (!cfg.dflash2_dir.empty()) oss << " --dflash2 " << detail::shell_quote_if_needed(cfg.dflash2_dir);
     if (!cfg.dspark_path.empty()) oss << " --dspark " << detail::shell_quote_if_needed(cfg.dspark_path);
     if (cfg.draft_k > 0) oss << " --draft-k " << cfg.draft_k;
+    if (cfg.draft_nvfp4) oss << " --draft-nvfp4";
+    if (cfg.mtp_tree) oss << " --mtp-tree";
+    if (cfg.dflash2_tree) oss << " --dflash2-tree";
+    if (cfg.no_graph) oss << " --no-graph";
+    if (!cfg.kv_dtype.empty()) oss << " --kv-dtype " << detail::shell_quote_if_needed(cfg.kv_dtype);
     if (cfg.router_top_p < 0.9999f) {
         oss << " --router-top-p " << detail::format_float_roundtrip(cfg.router_top_p)
             << " --router-min-k " << cfg.router_min_k;
