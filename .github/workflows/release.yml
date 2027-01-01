@@ -158,19 +158,20 @@ jobs:
         run: |
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             if gh release download "$RELEASE_TAG" -p SHA256SUMS -D dist/existing --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              python3 - <<'PY'
-              import pathlib
-              existing = pathlib.Path("dist/existing/SHA256SUMS").read_text(encoding="utf-8").splitlines()
-              fresh = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-              merged = {}
-              for line in existing + fresh:
-                  parts = line.split()
-                  if len(parts) >= 2:
-                      merged[parts[-1].lstrip("./")] = f"{parts[0]}  {parts[-1].lstrip('./')}"
-              body = "\n".join(merged[k] for k in sorted(merged)) + "\n"
-              pathlib.Path("dist/SHA256SUMS.txt").write_text(body, encoding="utf-8")
-              pathlib.Path("dist/SHA256SUMS").write_text(body, encoding="utf-8")
-              PY
+              python3 -c '
+          import pathlib
+          existing = pathlib.Path("dist/existing/SHA256SUMS").read_text(encoding="utf-8").splitlines()
+          fresh = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          merged = {}
+          for line in existing + fresh:
+              parts = line.split()
+              if len(parts) >= 2:
+                  name = parts[-1].lstrip("./")
+                  merged[name] = f"{parts[0]}  {name}"
+          body = "\n".join(merged[k] for k in sorted(merged)) + "\n"
+          pathlib.Path("dist/SHA256SUMS.txt").write_text(body, encoding="utf-8")
+          pathlib.Path("dist/SHA256SUMS").write_text(body, encoding="utf-8")
+          '
               gh release upload "$RELEASE_TAG" dist/warpgrid-*.tar.gz dist/SHA256SUMS.txt dist/SHA256SUMS dist/warpgrid.rb --clobber --repo "$GITHUB_REPOSITORY"
             else
               gh release upload "$RELEASE_TAG" dist/warpgrid-*.tar.gz dist/SHA256SUMS.txt dist/warpgrid.rb --clobber --repo "$GITHUB_REPOSITORY"
