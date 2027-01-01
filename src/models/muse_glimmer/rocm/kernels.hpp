@@ -70,7 +70,9 @@ void launch_mg_nvfp4_gemv_qkvg(
     const uint8_t* wg_fp4, const uint8_t* wg_sc, float gsg, int Ng, __hip_bfloat16* yg,
     int M,
     int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* splitk_scratch = nullptr,
+    size_t splitk_scratch_floats = 0);
 
 void launch_mg_nvfp4_gate_up_swiglu(
     const __hip_bfloat16* x,
@@ -80,7 +82,9 @@ void launch_mg_nvfp4_gate_up_swiglu(
     int M,
     int inter,
     int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* splitk_scratch = nullptr,
+    size_t splitk_scratch_floats = 0);
 
 void launch_mg_swiglu(
     const __hip_bfloat16* gate,

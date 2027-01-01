@@ -685,7 +685,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         (size_t)std::max(I, D) * (size_t)std::max(I, D),
         std::max((size_t)(2 * Qdim + 2 * KVdim) * (size_t)D, (size_t)(2 * I) * (size_t)D));
     d_dequant_scratch = reinterpret_cast<__hip_bfloat16*>(gpu_alloc(max_w_elems * sizeof(__hip_bfloat16)));
-    splitk_scratch_floats = 64u * (size_t)std::max(I, D);
+    splitk_scratch_floats = (unified_memory_ ? 64u : 256u) * (size_t)std::max(I, D);
     d_splitk_scratch = reinterpret_cast<float*>(gpu_alloc(splitk_scratch_floats * sizeof(float)));
     attn_splitk.max_T = std::max(kMgAttnSplitkMaxT, max_slots);
     attn_splitk.max_Hq = (tp_q_heads_ > 0) ? tp_q_heads_ : cfg.num_attention_heads;
@@ -2153,7 +2153,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
                 lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
                 lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
-                T, D, stream);
+                T, D, stream, d_splitk_scratch, splitk_scratch_floats);
         } else if (use_fused_qkvg_prefill) {
             launch_mg_dequant_nvfp4_qkvg_to_bf16(
                 lw.qkvg_proj.fp4, lw.qkvg_proj.sc,
@@ -2340,7 +2340,7 @@ void MuseGlimmerModel::forward_tokens_gpu(
                 d_norm,
                 lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
                 lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
-                d_mlp_act, T, I, D, stream);
+                d_mlp_act, T, I, D, stream, d_splitk_scratch, splitk_scratch_floats);
         } else if (rocm_prefill_opts_.fused_gate_up && lw.mlp_gate_up_proj.fp4 != nullptr) {
             launch_mg_dequant_nvfp4_pair_to_bf16(
                 lw.mlp_gate_up_proj.fp4, lw.mlp_gate_up_proj.sc,
@@ -3040,7 +3040,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             lw.k_proj.fp4, lw.k_proj.sc, lw.k_proj.global_scale, KVdim, d_k,
             lw.v_proj.fp4, lw.v_proj.sc, lw.v_proj.global_scale, KVdim, d_v,
             lw.gate_proj.fp4, lw.gate_proj.sc, lw.gate_proj.global_scale, Qdim, d_gate,
-            B, D, stream);
+            B, D, stream, d_splitk_scratch, splitk_scratch_floats);
 
         const bool use_fp8 = (kv_dtype == GqaKvDtype::FP8) && !lw.is_sliding && cfg.is_nope(l) && d_batch_fp8_slots != nullptr;
         const bool use_skv = (kv_dtype == GqaKvDtype::INT4_BMS) && !lw.is_sliding && cfg.is_nope(l) && d_batch_sealkv_slots != nullptr;
@@ -3091,7 +3091,7 @@ void MuseGlimmerModel::forward_batch_decode_kernels_gpu(
             d_norm,
             lw.mlp_gate_proj.fp4, lw.mlp_gate_proj.sc, lw.mlp_gate_proj.global_scale,
             lw.mlp_up_proj.fp4, lw.mlp_up_proj.sc, lw.mlp_up_proj.global_scale,
-            d_mlp_act, B, I, D, stream);
+            d_mlp_act, B, I, D, stream, d_splitk_scratch, splitk_scratch_floats);
         linear_proj(B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
         if (tp_size > 1) {
             tp_comm.allreduce_sum_bf16(reinterpret_cast<uint16_t*>(d_sub_out), (size_t)B * (size_t)D, stream);

@@ -248,7 +248,8 @@ inline constexpr int muse_glimmer_rocm_choose_split_k(int N, int K, int rows_per
         min_pairs_per_split = 16;
         max_sk = 16;
     } else {
-        const int scaled = cu_count * 3;
+        const int mult = (K >= 8192) ? 6 : 3;
+        const int scaled = cu_count * mult;
         target_blocks = (scaled > 512) ? scaled : 512;
         min_pairs_per_split = 16;
         max_sk = 16;
@@ -1729,11 +1730,13 @@ inline constexpr bool muse_glimmer_df2_use_splitv_topk16(
 inline constexpr int muse_glimmer_rocm_wmma_split_k(int M, int N, int K, int cu_count) {
     if (M < 2 || M > 16 || N <= 0 || K < 1024 || (K & 255) != 0) return 1;
     const int blocks_n = (N + 63) / 64;
-    const int target = (cu_count > 0) ? (cu_count * 4) : 160;
+    const int target = (cu_count > 64) ? (cu_count * 6) : ((cu_count > 0) ? (cu_count * 4) : 160);
     if (blocks_n >= target) return 1;
     const int tiles_k = K >> 8;
+    const int max_sk = (cu_count > 64) ? 16 : 8;
+    const int min_tiles = (cu_count > 64) ? 2 : 4;
     int sk = 1;
-    while (blocks_n * sk < target && (tiles_k / (sk * 2)) >= 4 && sk < 8) {
+    while (blocks_n * sk < target && (tiles_k / (sk * 2)) >= min_tiles && sk < max_sk) {
         sk <<= 1;
     }
     return sk;

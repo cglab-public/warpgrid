@@ -36792,6 +36792,12 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ink::muse_glimmer_rocm_wmma_split_k(8, 6656, 4096, 40) >= 2);
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 19968, 6656, 40), 1);
         EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(8, 202048, 6656, 40), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(16, 6656, 19968, 256), 16);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(16, 8704, 6656, 256), 8);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(16, 19968, 6656, 256), 8);
+        EXPECT_EQ(ink::muse_glimmer_rocm_wmma_split_k(16, 202048, 6656, 256), 1);
+        EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(6656, 19968, 8, 256), 2);
+        EXPECT_EQ(ink::muse_glimmer_rocm_choose_split_k(6656, 4096, 8, 256), 1);
     });
     run_test("muse_glimmer_gqa_splitk_batch_and_single_dispatch", []() {
         EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(1, 32, 2, 128));
