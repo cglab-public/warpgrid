@@ -1,4 +1,5 @@
 #include "sealkv.cuh"
+#include "wavefit_splitk.hpp"
 #include <cmath>
 #include <algorithm>
 
@@ -839,6 +840,237 @@ __global__ void attention_int4_bms_batched_kernel(
     }
 }
 
+__global__ void wavefit_plan_sealkv_batched_kernel(
+    const int32_t* __restrict__ d_pos,
+    int B, int sm_count, int n_heads, int max_splits, int wave_fill_budget,
+    WaveFitPlan* __restrict__ d_plan)
+{
+    __shared__ int32_t sm_kv_lens[kWaveFitMaxBatch];
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int clamped_b = (B > kWaveFitMaxBatch) ? kWaveFitMaxBatch : B;
+    for (int b = 0; b < clamped_b; ++b) {
+        int32_t p = d_pos[b];
+        sm_kv_lens[b] = (p >= 0) ? (p + 1) : 0;
+    }
+    WaveFitConfig cfg{};
+    cfg.sm_count = sm_count;
+    cfg.n_heads = n_heads;
+    cfg.batch_size = clamped_b;
+    cfg.max_splits = max_splits;
+    cfg.wave_fill_budget = wave_fill_budget;
+    wavefit_plan_splits(cfg, sm_kv_lens, *d_plan);
+}
+
+__global__ void attention_int4_bms_batched_splitk_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const uint8_t* __restrict__ k_cache_i4,
+    const uint8_t* __restrict__ v_cache_i4,
+    const __half* __restrict__ k_scale_i4,
+    const __half* __restrict__ v_scale_i4,
+    const uint8_t* __restrict__ k_mu_i4,
+    const uint8_t* __restrict__ v_mu_i4,
+    const __half* __restrict__ k_mu_sc,
+    const __half* __restrict__ v_mu_sc,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ split_partials,
+    const int32_t* __restrict__ d_slots,
+    const int32_t* __restrict__ d_pos,
+    const WaveFitPlan* __restrict__ d_plan,
+    int n_heads, int n_kv_heads, int rel_extent,
+    const int32_t* __restrict__ block_tables, int max_blocks_per_seq)
+{
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    if (h >= n_heads || sp >= d_plan->total_splits) return;
+
+    int b = d_plan->split_seq[sp];
+    int k_start = d_plan->split_k_start[sp];
+    int k_end = d_plan->split_k_end[sp];
+    int q_pos = d_pos[b];
+    const int32_t* bt = block_tables + (int64_t)d_slots[b] * max_blocks_per_seq;
+
+    int kv_h = h / (n_heads / n_kv_heads);
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int nwarps = blockDim.x >> 5;
+
+    const __nv_bfloat16* q_ptr = Q + ((int64_t)b * n_heads + h) * 128;
+    const __nv_bfloat16* r_ptr = rel_logits + ((int64_t)b * n_heads + h) * rel_extent;
+    float qv0 = __bfloat162float(q_ptr[lane * 4 + 0]);
+    float qv1 = __bfloat162float(q_ptr[lane * 4 + 1]);
+    float qv2 = __bfloat162float(q_ptr[lane * 4 + 2]);
+    float qv3 = __bfloat162float(q_ptr[lane * 4 + 3]);
+    const float inv_sqrt_d = rsqrtf(128.0f);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (int kp = k_start + wid; kp < k_end; kp += nwarps) {
+        int64_t phys_blk = (int64_t)bt[kp >> 6];
+        int64_t phys_tok = phys_blk * 64 + (int64_t)(kp & 63);
+        int64_t phys_sb = phys_blk * 4 + (int64_t)((kp >> 4) & 3);
+        int64_t tok_idx = phys_tok * n_kv_heads + kv_h;
+        int64_t mu_idx = phys_sb * n_kv_heads + kv_h;
+
+        float ks = __half2float(k_scale_i4[tok_idx]);
+        float vs = __half2float(v_scale_i4[tok_idx]);
+        float mks = __half2float(k_mu_sc[mu_idx]);
+        float mvs = __half2float(v_mu_sc[mu_idx]);
+
+        uint8_t pk0 = k_cache_i4[tok_idx * 64 + lane * 2 + 0];
+        uint8_t pk1 = k_cache_i4[tok_idx * 64 + lane * 2 + 1];
+        uint8_t mk0 = k_mu_i4[mu_idx * 64 + lane * 2 + 0];
+        uint8_t mk1 = k_mu_i4[mu_idx * 64 + lane * 2 + 1];
+        float k0 = fmaf((float)((int)(pk0 & 0xFu) - 8), ks, (float)((int)(mk0 & 0xFu) - 8) * mks);
+        float k1 = fmaf((float)((int)(pk0 >> 4) - 8),   ks, (float)((int)(mk0 >> 4) - 8)   * mks);
+        float k2 = fmaf((float)((int)(pk1 & 0xFu) - 8), ks, (float)((int)(mk1 & 0xFu) - 8) * mks);
+        float k3 = fmaf((float)((int)(pk1 >> 4) - 8),   ks, (float)((int)(mk1 >> 4) - 8)   * mks);
+
+        float dot = fmaf(qv0, k0, fmaf(qv1, k1, fmaf(qv2, k2, qv3 * k3)));
+        dot = __shfl_sync(0xffffffffu, skv_warp_sum(dot), 0) * inv_sqrt_d;
+        int dist = q_pos - kp;
+        if (dist < rel_extent) dot += __bfloat162float(r_ptr[dist]);
+
+        uint8_t pv0 = v_cache_i4[tok_idx * 64 + lane * 2 + 0];
+        uint8_t pv1 = v_cache_i4[tok_idx * 64 + lane * 2 + 1];
+        uint8_t mv0 = v_mu_i4[mu_idx * 64 + lane * 2 + 0];
+        uint8_t mv1 = v_mu_i4[mu_idx * 64 + lane * 2 + 1];
+        float v0 = fmaf((float)((int)(pv0 & 0xFu) - 8), vs, (float)((int)(mv0 & 0xFu) - 8) * mvs);
+        float v1 = fmaf((float)((int)(pv0 >> 4) - 8),   vs, (float)((int)(mv0 >> 4) - 8)   * mvs);
+        float v2 = fmaf((float)((int)(pv1 & 0xFu) - 8), vs, (float)((int)(mv1 & 0xFu) - 8) * mvs);
+        float v3 = fmaf((float)((int)(pv1 >> 4) - 8),   vs, (float)((int)(mv1 >> 4) - 8)   * mvs);
+
+        float m_new = fmaxf(m_val, dot);
+        float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        float pr = expf(dot - m_new);
+        l_val = l_val * alpha + pr;
+        acc0 = acc0 * alpha + pr * v0;
+        acc1 = acc1 * alpha + pr * v1;
+        acc2 = acc2 * alpha + pr * v2;
+        acc3 = acc3 * alpha + pr * v3;
+        m_val = m_new;
+    }
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_acc[4][128];
+    if (lane == 0) {
+        sm_m[wid] = m_val;
+        sm_l[wid] = l_val;
+    }
+    sm_acc[wid][lane * 4 + 0] = acc0;
+    sm_acc[wid][lane * 4 + 1] = acc1;
+    sm_acc[wid][lane * 4 + 2] = acc2;
+    sm_acc[wid][lane * 4 + 3] = acc3;
+    __syncthreads();
+
+    if (wid == 0) {
+        if (!d_plan->use_splitk) {
+            float m_tot = __bfloat162float(sinks[(int64_t)b * n_heads + h]);
+            float l_tot = 1.0f;
+            float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+            for (int w = 0; w < nwarps; ++w) {
+                float lw = sm_l[w];
+                if (lw <= 0.0f) continue;
+                float mw = sm_m[w];
+                float m_new = fmaxf(m_tot, mw);
+                float a_old = expf(m_tot - m_new);
+                float a_new = expf(mw - m_new);
+                l_tot = l_tot * a_old + lw * a_new;
+                o0 = o0 * a_old + sm_acc[w][lane * 4 + 0] * a_new;
+                o1 = o1 * a_old + sm_acc[w][lane * 4 + 1] * a_new;
+                o2 = o2 * a_old + sm_acc[w][lane * 4 + 2] * a_new;
+                o3 = o3 * a_old + sm_acc[w][lane * 4 + 3] * a_new;
+                m_tot = m_new;
+            }
+            float inv_l = 1.0f / l_tot;
+            const __nv_bfloat16* gp = gate + ((int64_t)b * n_heads + h) * 128;
+            __nv_bfloat16* op = out + ((int64_t)b * n_heads + h) * 128;
+            op[lane * 4 + 0] = __float2bfloat16(o0 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 0]))));
+            op[lane * 4 + 1] = __float2bfloat16(o1 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 1]))));
+            op[lane * 4 + 2] = __float2bfloat16(o2 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 2]))));
+            op[lane * 4 + 3] = __float2bfloat16(o3 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 3]))));
+            return;
+        }
+        float m_tot = -1e30f;
+        float l_tot = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            float lw = sm_l[w];
+            if (lw <= 0.0f) continue;
+            float mw = sm_m[w];
+            float m_new = fmaxf(m_tot, mw);
+            float a_old = (l_tot > 0.0f) ? expf(m_tot - m_new) : 0.0f;
+            float a_new = expf(mw - m_new);
+            l_tot = l_tot * a_old + lw * a_new;
+            o0 = o0 * a_old + sm_acc[w][lane * 4 + 0] * a_new;
+            o1 = o1 * a_old + sm_acc[w][lane * 4 + 1] * a_new;
+            o2 = o2 * a_old + sm_acc[w][lane * 4 + 2] * a_new;
+            o3 = o3 * a_old + sm_acc[w][lane * 4 + 3] * a_new;
+            m_tot = m_new;
+        }
+        float* dst = split_partials + ((int64_t)sp * n_heads + h) * 130;
+        dst[lane * 4 + 0] = o0;
+        dst[lane * 4 + 1] = o1;
+        dst[lane * 4 + 2] = o2;
+        dst[lane * 4 + 3] = o3;
+        if (lane == 0) {
+            dst[128] = m_tot;
+            dst[129] = l_tot;
+        }
+    }
+}
+
+__global__ void attention_int4_bms_batched_merge_kernel(
+    const float* __restrict__ split_partials,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    const WaveFitPlan* __restrict__ d_plan,
+    int n_heads)
+{
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    if (!d_plan->use_splitk || h >= n_heads || b >= d_plan->batch_size) return;
+
+    int off = d_plan->seq_split_offset[b];
+    int cnt = d_plan->seq_split_count[b];
+
+    float m_tot = __bfloat162float(sinks[(int64_t)b * n_heads + h]);
+    float l_tot = 1.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int i = 0; i < cnt; ++i) {
+        int sp = off + i;
+        const float* src = split_partials + ((int64_t)sp * n_heads + h) * 130;
+        float ls = src[129];
+        if (ls <= 0.0f) continue;
+        float ms = src[128];
+        float m_new = fmaxf(m_tot, ms);
+        float a_old = expf(m_tot - m_new);
+        float a_new = expf(ms - m_new);
+        l_tot = l_tot * a_old + ls * a_new;
+        o0 = o0 * a_old + src[lane * 4 + 0] * a_new;
+        o1 = o1 * a_old + src[lane * 4 + 1] * a_new;
+        o2 = o2 * a_old + src[lane * 4 + 2] * a_new;
+        o3 = o3 * a_old + src[lane * 4 + 3] * a_new;
+        m_tot = m_new;
+    }
+
+    float inv_l = 1.0f / l_tot;
+    const __nv_bfloat16* gp = gate + ((int64_t)b * n_heads + h) * 128;
+    __nv_bfloat16* op = out + ((int64_t)b * n_heads + h) * 128;
+    op[lane * 4 + 0] = __float2bfloat16(o0 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 0]))));
+    op[lane * 4 + 1] = __float2bfloat16(o1 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 1]))));
+    op[lane * 4 + 2] = __float2bfloat16(o2 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 2]))));
+    op[lane * 4 + 3] = __float2bfloat16(o3 * inv_l / (1.0f + expf(-__bfloat162float(gp[lane * 4 + 3]))));
+}
+
 } // namespace
 
 void launch_attn_prep_sealkv(
@@ -977,10 +1209,67 @@ void launch_attention_sealkv_batched(
     __nv_bfloat16* out,
     const int32_t* d_slots, const int32_t* d_pos, int B,
     int n_heads, int n_kv_heads, int head_dim, int rel_extent,
-    const int32_t* block_tables, int max_blocks_per_seq, cudaStream_t stream)
+    const int32_t* block_tables, int max_blocks_per_seq, cudaStream_t stream,
+    float* split_scratch, size_t split_scratch_slots,
+    const int32_t* h_pos, int wave_fill_budget)
 {
     (void)head_dim;
     if (B <= 0) return;
+
+    size_t plan_slots = wavefit_plan_scratch_slots(n_heads, 128);
+    if (B >= 2 && B <= kWaveFitMaxBatch && n_heads > 0 &&
+        split_scratch != nullptr && plan_slots > 0 &&
+        split_scratch_slots > plan_slots + (size_t)B)
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int sm_count = 48;
+        if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0) {
+            sm_count = 48;
+        }
+        int usable_slots = (int)std::min<size_t>(split_scratch_slots - plan_slots, (size_t)kWaveFitMaxTotalSplits);
+        int grid_splits = wavefit_split_budget(sm_count, n_heads, B, usable_slots, wave_fill_budget);
+        if (grid_splits > B) {
+            bool launch_splitk = true;
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            bool is_capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                                 cap_status != cudaStreamCaptureStatusNone);
+            if (h_pos != nullptr && !is_capturing) {
+                int32_t kv_lens[kWaveFitMaxBatch];
+                for (int b = 0; b < B; ++b) {
+                    kv_lens[b] = (h_pos[b] >= 0) ? (h_pos[b] + 1) : 0;
+                }
+                WaveFitConfig cfg{};
+                cfg.sm_count = sm_count;
+                cfg.n_heads = n_heads;
+                cfg.batch_size = B;
+                cfg.max_splits = usable_slots;
+                cfg.wave_fill_budget = wave_fill_budget;
+                WaveFitPlan h_plan{};
+                wavefit_plan_splits(cfg, kv_lens, h_plan);
+                if (!h_plan.use_splitk) {
+                    launch_splitk = false;
+                } else {
+                    grid_splits = h_plan.total_splits;
+                }
+            }
+            if (launch_splitk) {
+                WaveFitPlan* d_plan = reinterpret_cast<WaveFitPlan*>(split_scratch);
+                float* d_partial = split_scratch + plan_slots * (size_t)n_heads * 130;
+                wavefit_plan_sealkv_batched_kernel<<<1, 1, 0, stream>>>(
+                    d_pos, B, sm_count, n_heads, usable_slots, wave_fill_budget, d_plan);
+                attention_int4_bms_batched_splitk_kernel<<<dim3(n_heads, grid_splits), 128, 0, stream>>>(
+                    Q, kv.k_cache, kv.v_cache, kv.k_scale, kv.v_scale,
+                    kv.k_mu, kv.v_mu, kv.k_mu_scale, kv.v_mu_scale,
+                    rel_logits, gate, sinks, out, d_partial, d_slots, d_pos, d_plan,
+                    n_heads, n_kv_heads, rel_extent, block_tables, max_blocks_per_seq);
+                attention_int4_bms_batched_merge_kernel<<<dim3(n_heads, B), 32, 0, stream>>>(
+                    d_partial, gate, sinks, out, d_plan, n_heads);
+                return;
+            }
+        }
+    }
+
     attention_int4_bms_batched_kernel<<<dim3(n_heads, B), 128, 0, stream>>>(
         Q, kv.k_cache, kv.v_cache, kv.k_scale, kv.v_scale,
         kv.k_mu, kv.v_mu, kv.k_mu_scale, kv.v_mu_scale,

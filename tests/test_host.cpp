@@ -118,6 +118,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ha_proxy.hpp"
 #include "../src/mesh_prefix_dir.hpp"
 #include "../src/warplink_ws.hpp"
+#include "../src/wavefit_splitk.hpp"
 #include "../src/pp_comm.hpp"
 #include "../src/pp_wan_scheduler.hpp"
 #include "../src/bf16x.hpp"
@@ -53237,6 +53238,160 @@ int main(int argc, char** argv) {
         std::filesystem::remove(llm_path);
         std::filesystem::remove(mm_clip_a);
         std::filesystem::remove(mm_clip_b);
+    });
+    run_test("wavefit_splitk_mixed_length_131k_plus_3x1k", []() {
+        auto verify_partition = [](const ink::WaveFitPlan& plan, const int32_t* kv_lens, int B) {
+            EXPECT_EQ(plan.batch_size, B);
+            int sum_splits = 0;
+            for (int b = 0; b < B; ++b) {
+                EXPECT_TRUE(plan.seq_split_count[b] >= 1);
+                EXPECT_EQ(plan.seq_split_offset[b], sum_splits);
+                int off = plan.seq_split_offset[b];
+                int cnt = plan.seq_split_count[b];
+                int cursor = 0;
+                for (int s = 0; s < cnt; ++s) {
+                    int idx = off + s;
+                    EXPECT_EQ(plan.split_seq[idx], b);
+                    EXPECT_EQ(plan.split_k_start[idx], cursor);
+                    EXPECT_TRUE(plan.split_k_end[idx] >= plan.split_k_start[idx]);
+                    if (kv_lens[b] >= cnt) {
+                        EXPECT_TRUE(plan.split_k_end[idx] > plan.split_k_start[idx]);
+                    }
+                    cursor = plan.split_k_end[idx];
+                }
+                EXPECT_EQ(cursor, kv_lens[b] > 0 ? kv_lens[b] : 0);
+                sum_splits += cnt;
+            }
+            EXPECT_EQ(plan.total_splits, sum_splits);
+        };
+
+        const int32_t kv_mixed[4] = {131072, 1024, 1024, 1024};
+        ink::WaveFitConfig cfg{};
+        cfg.sm_count = 48;
+        cfg.n_heads = 8;
+        cfg.batch_size = 4;
+        cfg.max_splits = 64;
+        cfg.wave_fill_budget = 2;
+        cfg.min_kv_per_split = 256;
+        cfg.max_splits_per_seq = 32;
+
+        ink::WaveFitPlan plan{};
+        ink::wavefit_plan_splits(cfg, kv_mixed, plan);
+        verify_partition(plan, kv_mixed, 4);
+        EXPECT_TRUE(plan.use_splitk);
+        EXPECT_EQ(plan.total_splits, 12);
+        EXPECT_EQ(plan.seq_split_count[0], 9);
+        EXPECT_EQ(plan.seq_split_count[1], 1);
+        EXPECT_EQ(plan.seq_split_count[2], 1);
+        EXPECT_EQ(plan.seq_split_count[3], 1);
+        EXPECT_EQ(plan.actual_waves, 2);
+        EXPECT_TRUE(plan.wave_utilization > 0.999f);
+        EXPECT_EQ(plan.max_work_per_split, (131072 + 8) / 9);
+
+        ink::WaveFitConfig cfg24 = cfg;
+        cfg24.n_heads = 24;
+        cfg24.wave_fill_budget = 4;
+        ink::WaveFitPlan plan24{};
+        ink::wavefit_plan_splits(cfg24, kv_mixed, plan24);
+        verify_partition(plan24, kv_mixed, 4);
+        EXPECT_TRUE(plan24.use_splitk);
+        EXPECT_EQ(plan24.total_splits, 8);
+        EXPECT_EQ(plan24.seq_split_count[0], 5);
+        EXPECT_EQ(plan24.seq_split_count[1], 1);
+        EXPECT_EQ(plan24.seq_split_count[2], 1);
+        EXPECT_EQ(plan24.seq_split_count[3], 1);
+        EXPECT_EQ(plan24.actual_waves, 4);
+        EXPECT_TRUE(plan24.wave_utilization > 0.999f);
+
+        ink::WaveFitConfig cfg_slack{};
+        cfg_slack.sm_count = 48;
+        cfg_slack.n_heads = 16;
+        cfg_slack.batch_size = 4;
+        cfg_slack.max_splits = 64;
+        cfg_slack.wave_fill_budget = 1;
+        ink::WaveFitPlan plan_slack{};
+        ink::wavefit_plan_splits(cfg_slack, kv_mixed, plan_slack);
+        verify_partition(plan_slack, kv_mixed, 4);
+        EXPECT_TRUE(plan_slack.use_splitk);
+        EXPECT_EQ(plan_slack.total_splits, 6);
+        EXPECT_EQ(plan_slack.seq_split_count[0], 3);
+        EXPECT_EQ(plan_slack.actual_waves, 2);
+        EXPECT_TRUE(plan_slack.wave_utilization > 0.999f);
+    });
+    run_test("wavefit_splitk_uniform_short_and_long_and_edges", []() {
+        const int32_t kv_short[4] = {128, 200, 64, 255};
+        ink::WaveFitConfig cfg{};
+        cfg.sm_count = 48;
+        cfg.n_heads = 8;
+        cfg.batch_size = 4;
+        cfg.max_splits = 64;
+        cfg.wave_fill_budget = 2;
+        cfg.min_kv_per_split = 256;
+        cfg.max_splits_per_seq = 32;
+
+        ink::WaveFitPlan p_short{};
+        ink::wavefit_plan_splits(cfg, kv_short, p_short);
+        EXPECT_TRUE(!p_short.use_splitk);
+        EXPECT_EQ(p_short.total_splits, 4);
+        for (int b = 0; b < 4; ++b) {
+            EXPECT_EQ(p_short.seq_split_count[b], 1);
+            EXPECT_EQ(p_short.split_k_start[b], 0);
+            EXPECT_EQ(p_short.split_k_end[b], kv_short[b]);
+        }
+
+        const int32_t kv_long[4] = {32768, 32768, 32768, 32768};
+        ink::WaveFitPlan p_long{};
+        ink::wavefit_plan_splits(cfg, kv_long, p_long);
+        EXPECT_TRUE(p_long.use_splitk);
+        EXPECT_EQ(p_long.total_splits, 12);
+        for (int b = 0; b < 4; ++b) {
+            EXPECT_EQ(p_long.seq_split_count[b], 3);
+        }
+        EXPECT_EQ(p_long.max_work_per_split, (32768 + 2) / 3);
+        EXPECT_TRUE(p_long.wave_utilization > 0.999f);
+
+        int fixed_budget_a = ink::wavefit_split_budget(48, 8, 4, 64, 2);
+        EXPECT_EQ(fixed_budget_a, 12);
+        EXPECT_TRUE(p_short.total_splits <= fixed_budget_a);
+        EXPECT_TRUE(p_long.total_splits <= fixed_budget_a);
+
+        ink::WaveFitConfig cfg_cap = cfg;
+        cfg_cap.max_splits_per_seq = 4;
+        const int32_t kv_one_huge[4] = {131072, 128, 128, 128};
+        ink::WaveFitPlan p_cap{};
+        ink::wavefit_plan_splits(cfg_cap, kv_one_huge, p_cap);
+        EXPECT_EQ(p_cap.seq_split_count[0], 4);
+        EXPECT_EQ(p_cap.total_splits, 7);
+
+        ink::WaveFitConfig cfg_zero = cfg;
+        const int32_t kv_with_zero[4] = {0, 8192, -5, 1024};
+        ink::WaveFitPlan p_zero{};
+        ink::wavefit_plan_splits(cfg_zero, kv_with_zero, p_zero);
+        EXPECT_TRUE(p_zero.use_splitk);
+        EXPECT_EQ(p_zero.seq_split_count[0], 1);
+        EXPECT_EQ(p_zero.split_k_start[p_zero.seq_split_offset[0]], 0);
+        EXPECT_EQ(p_zero.split_k_end[p_zero.seq_split_offset[0]], 0);
+        EXPECT_EQ(p_zero.seq_split_count[2], 1);
+        EXPECT_EQ(p_zero.split_k_end[p_zero.seq_split_offset[2]], 0);
+        EXPECT_TRUE(p_zero.seq_split_count[1] > p_zero.seq_split_count[3]);
+
+        ink::WaveFitConfig cfg_empty = cfg;
+        cfg_empty.batch_size = 0;
+        ink::WaveFitPlan p_empty{};
+        ink::wavefit_plan_splits(cfg_empty, kv_long, p_empty);
+        EXPECT_EQ(p_empty.total_splits, 0);
+        EXPECT_TRUE(!p_empty.use_splitk);
+
+        ink::WaveFitConfig cfg_small_cap = cfg;
+        cfg_small_cap.max_splits = 2;
+        ink::WaveFitPlan p_small_cap{};
+        ink::wavefit_plan_splits(cfg_small_cap, kv_long, p_small_cap);
+        EXPECT_EQ(p_small_cap.total_splits, 0);
+        EXPECT_TRUE(!p_small_cap.use_splitk);
+        EXPECT_EQ(ink::wavefit_split_budget(48, 8, 4, 2, 2), 0);
+
+        EXPECT_TRUE(ink::wavefit_plan_scratch_slots(24, 128) >= 1);
+        EXPECT_TRUE(ink::wavefit_plan_scratch_slots(4, 128) * 4 * 130 * sizeof(float) >= sizeof(ink::WaveFitPlan));
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
