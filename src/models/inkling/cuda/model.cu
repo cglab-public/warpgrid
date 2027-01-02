@@ -4321,7 +4321,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                 d_Q, vc.sealkv, d_rel_logits, d_gate, d_sinks, d_attn_raw,
                 d_batch_slots, d_batch_pos, B,
                 cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent,
-                d_block_tables, max_blocks_per_seq, stream);
+                d_block_tables, max_blocks_per_seq, stream,
+                d_split_scratch, split_scratch_slots);
         } else {
             launch_attention_batched(
                 d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,

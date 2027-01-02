@@ -74,7 +74,9 @@ void launch_attention_sealkv_batched(
     __nv_bfloat16* out,
     const int32_t* d_slots, const int32_t* d_pos, int B,
     int n_heads, int n_kv_heads, int head_dim, int rel_extent,
-    const int32_t* block_tables, int max_blocks_per_seq, cudaStream_t stream);
+    const int32_t* block_tables, int max_blocks_per_seq, cudaStream_t stream,
+    float* split_scratch = nullptr, size_t split_scratch_slots = 0,
+    const int32_t* h_pos = nullptr, int wave_fill_budget = 4);
 
 // Batch-verify global attention over SealKV INT4+BMS (B sequences x L tokens each).
 void launch_attention_sealkv_batch_verify(
