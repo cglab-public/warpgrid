@@ -452,7 +452,8 @@ void launch_mg_attn_gated_sparse(
     int compress_ratio,
     int n_sel,
     int n_pin,
-    hipStream_t stream);
+    hipStream_t stream,
+    const MuseGlimmerAttnSplitkScratch* splitk = nullptr);
 
 void launch_mg_qk_norm_inplace(
     __hip_bfloat16* q,

@@ -63,6 +63,7 @@ static void test_main_dispatch_muse_glimmer_options() {
     auto rocm_graph_on = ink::resolve_muse_glimmer_dispatch(
         ink::DispatchBackend::Rocm, 512, false, false, 0, 4,
         "", false, false, 16);
+    EXPECT_EQ(rocm_graph_on.prefill_chunk, 4096);
     EXPECT_EQ(rocm_graph_on.draft_k, 4);
     EXPECT_TRUE(rocm_graph_on.use_hip_graph);
 

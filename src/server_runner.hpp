@@ -93,7 +93,8 @@ inline MuseGlimmerDispatchOptions resolve_muse_glimmer_dispatch(
     bool no_graph,
     int max_draft_tokens) {
     MuseGlimmerDispatchOptions out;
-    out.prefill_chunk = max_chunk_explicit ? requested_chunk : 2048;
+    const int default_chunk = (backend == DispatchBackend::Rocm) ? 4096 : 2048;
+    out.prefill_chunk = max_chunk_explicit ? requested_chunk : default_chunk;
     if (backend == DispatchBackend::Rocm) {
         out.use_hip_graph = !no_graph;
     } else if (backend == DispatchBackend::Cuda) {

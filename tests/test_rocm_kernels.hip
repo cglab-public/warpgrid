@@ -7242,6 +7242,230 @@ static void test_muse_glimmer_rocm_kernels_parity() {
         CHECK_HIP(hipFree(dw)); CHECK_HIP(hipFree(dsc));
     }
 
+    {
+        const int T = 140, start_pos = 80, Hq = 32, Hkv = 2, HD = 128, kv_cap = 256;
+        std::vector<__hip_bfloat16> hq((size_t)T * Hq * HD), hg((size_t)T * Hq * HD);
+        std::vector<__hip_bfloat16> hkc((size_t)kv_cap * Hkv * HD), hvc((size_t)kv_cap * Hkv * HD);
+        for (auto& v : hq) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hg) v = h_f2bf(dist(rng));
+        for (auto& v : hkc) v = h_f2bf(dist(rng) * 0.5f);
+        for (auto& v : hvc) v = h_f2bf(dist(rng) * 0.5f);
+
+        __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dkc = nullptr, *dvc = nullptr, *dout = nullptr;
+        CHECK_HIP(hipMalloc(&dq, hq.size() * 2));
+        CHECK_HIP(hipMalloc(&dg, hg.size() * 2));
+        CHECK_HIP(hipMalloc(&dkc, hkc.size() * 2));
+        CHECK_HIP(hipMalloc(&dvc, hvc.size() * 2));
+        CHECK_HIP(hipMalloc(&dout, hq.size() * 2));
+        CHECK_HIP(hipMemcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg, hg.data(), hg.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dkc, hkc.data(), hkc.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dvc, hvc.data(), hvc.size() * 2, hipMemcpyHostToDevice));
+
+        const float scale = 1.0f / std::sqrt((float)HD);
+        for (int sw : {0, 64}) {
+            ink::launch_mg_attn_gated(
+                dq, dg, dkc, dvc, dout, nullptr, start_pos, T, Hq, Hkv, HD, kv_cap, sw, stream);
+            CHECK_HIP(hipStreamSynchronize(stream));
+            std::vector<__hip_bfloat16> ho(hq.size());
+            CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * 2, hipMemcpyDeviceToHost));
+            std::vector<float> got(hq.size()), ref(hq.size(), 0.0f);
+            for (size_t i = 0; i < hq.size(); ++i) got[i] = h_bf2f(ho[i]);
+            for (int t = 0; t < T; ++t) {
+                const int pos = start_pos + t;
+                const int k0 = (sw > 0 && pos >= sw) ? (pos - sw + 1) : 0;
+                for (int h = 0; h < Hq; ++h) {
+                    const int kvh = h / (Hq / Hkv);
+                    std::vector<float> sc(pos - k0 + 1);
+                    float mx = -1e30f;
+                    for (int kp = k0; kp <= pos; ++kp) {
+                        const int slot = kp % kv_cap;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD; ++d) {
+                            dot += h_bf2f(hq[((size_t)t * Hq + h) * HD + d]) *
+                                   h_bf2f(hkc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        sc[kp - k0] = dot * scale;
+                        if (sc[kp - k0] > mx) mx = sc[kp - k0];
+                    }
+                    float denom = 0.0f;
+                    for (float& s : sc) { s = std::exp(s - mx); denom += s; }
+                    for (int d = 0; d < HD; ++d) {
+                        float acc = 0.0f;
+                        for (int kp = k0; kp <= pos; ++kp) {
+                            const int slot = kp % kv_cap;
+                            acc += sc[kp - k0] * h_bf2f(hvc[((size_t)slot * Hkv + kvh) * HD + d]);
+                        }
+                        const size_t idx = ((size_t)t * Hq + h) * HD + d;
+                        const float gv = h_bf2f(hg[idx]);
+                        ref[idx] = (acc / denom) * (1.0f / (1.0f + std::exp(-gv)));
+                    }
+                }
+            }
+            check_close(sw == 0 ? "mg_attn_gated_prefill_gqa16_full" : "mg_attn_gated_prefill_gqa16_swa",
+                        got, ref, 3e-2f, 3e-2f);
+        }
+        CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg)); CHECK_HIP(hipFree(dkc));
+        CHECK_HIP(hipFree(dvc)); CHECK_HIP(hipFree(dout));
+    }
+
+    {
+        const int Hq = 32, Hkv = 2, HD = 128;
+        const int block_size = 64, sink_blocks = 2, local_blocks = 4, n_sel = 10;
+        const int total_blks = 80;
+        const int kv_len = total_blks * block_size;
+        const int start_pos = kv_len - 25;
+        const int max_pin0 = (start_pos + 15) / block_size - local_blocks;
+
+        std::vector<__hip_bfloat16> h_bk((size_t)total_blks * Hkv * HD);
+        std::vector<__hip_bfloat16> h_kc((size_t)kv_len * Hkv * HD), h_vc((size_t)kv_len * Hkv * HD);
+        for (auto& v : h_bk) v = h_f2bf(dist(rng) * 0.4f);
+        for (auto& v : h_kc) v = h_f2bf(dist(rng) * 0.4f);
+        for (auto& v : h_vc) v = h_f2bf(dist(rng) * 0.4f);
+
+        __hip_bfloat16 *d_bk = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+        CHECK_HIP(hipMalloc(&d_bk, h_bk.size() * 2));
+        CHECK_HIP(hipMalloc(&d_kc, h_kc.size() * 2));
+        CHECK_HIP(hipMalloc(&d_vc, h_vc.size() * 2));
+        CHECK_HIP(hipMemcpy(d_bk, h_bk.data(), h_bk.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_kc, h_kc.data(), h_kc.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_vc, h_vc.data(), h_vc.size() * 2, hipMemcpyHostToDevice));
+
+        ink::MuseGlimmerAttnSplitkScratch sk_bsa{};
+        sk_bsa.max_T = 16;
+        sk_bsa.max_Hq = Hq;
+        sk_bsa.max_splits = ink::kMgAttnRocmMaxSplits;
+        const size_t ml_bsa = (size_t)sk_bsa.max_T * (size_t)Hq * (size_t)sk_bsa.max_splits;
+        CHECK_HIP(hipMalloc(&sk_bsa.m, ml_bsa * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk_bsa.l, ml_bsa * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk_bsa.o, ml_bsa * (size_t)HD * sizeof(float)));
+
+        const float scale = 1.0f / std::sqrt((float)HD);
+        for (int T : {1, 16}) {
+            std::vector<__hip_bfloat16> hq((size_t)T * Hq * HD), hg((size_t)T * Hq * HD);
+            for (auto& v : hq) v = h_f2bf(dist(rng) * 0.4f);
+            for (auto& v : hg) v = h_f2bf(dist(rng));
+            std::vector<int32_t> h_sel((size_t)T * n_sel);
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < n_sel; ++j) {
+                    h_sel[(size_t)t * n_sel + j] = (j == n_sel - 1) ? -1 : ((j * 7 + t * 3) % max_pin0);
+                }
+            }
+            __hip_bfloat16 *dq = nullptr, *dg = nullptr, *dout = nullptr;
+            float* d_sc = nullptr;
+            int32_t* d_sel = nullptr;
+            CHECK_HIP(hipMalloc(&dq, hq.size() * 2));
+            CHECK_HIP(hipMalloc(&dg, hg.size() * 2));
+            CHECK_HIP(hipMalloc(&dout, hq.size() * 2));
+            CHECK_HIP(hipMalloc(&d_sc, (size_t)T * max_pin0 * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_sel, h_sel.size() * sizeof(int32_t)));
+            CHECK_HIP(hipMemcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(dg, hg.data(), hg.size() * 2, hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+
+            ink::launch_mg_bsa_score_blocks(
+                dq, d_bk, d_sc, T, start_pos, max_pin0, Hq, Hkv, HD, block_size, sink_blocks, local_blocks, stream);
+            ink::launch_mg_attn_gated_sparse(
+                dq, dg, d_kc, d_vc, d_sel, dout, T, start_pos, Hq, Hkv, HD, block_size, n_sel, local_blocks, stream, &sk_bsa);
+            CHECK_HIP(hipStreamSynchronize(stream));
+
+            std::vector<float> got_sc((size_t)T * max_pin0), ref_sc((size_t)T * max_pin0, -FLT_MAX);
+            CHECK_HIP(hipMemcpy(got_sc.data(), d_sc, got_sc.size() * sizeof(float), hipMemcpyDeviceToHost));
+            const int g_ratio = Hq / Hkv;
+            for (int t = 0; t < T; ++t) {
+                const int pos = start_pos + t;
+                const int own = pos / block_size;
+                const int pin0 = (own > local_blocks) ? (own - local_blocks) : 0;
+                const int eff_sink = (sink_blocks < pin0) ? sink_blocks : pin0;
+                for (int b = 0; b < max_pin0; ++b) {
+                    if (b < eff_sink || b >= pin0) {
+                        ref_sc[(size_t)t * max_pin0 + b] = -FLT_MAX;
+                        continue;
+                    }
+                    float best = -FLT_MAX;
+                    for (int kh = 0; kh < Hkv; ++kh) {
+                        for (int h = kh * g_ratio; h < (kh + 1) * g_ratio; ++h) {
+                            float dot = 0.0f;
+                            for (int d = 0; d < HD; ++d) {
+                                dot += h_bf2f(hq[((size_t)t * Hq + h) * HD + d]) *
+                                       h_bf2f(h_bk[((size_t)b * Hkv + kh) * HD + d]);
+                            }
+                            best = std::max(best, dot * scale);
+                        }
+                    }
+                    ref_sc[(size_t)t * max_pin0 + b] = best;
+                }
+            }
+            for (size_t i = 0; i < got_sc.size(); ++i) {
+                if (ref_sc[i] < -1e30f) {
+                    if (got_sc[i] > -1e30f) {
+                        fprintf(stderr, "FAIL: mg_bsa_score_blocks masked entry %zu got=%g\n", i, got_sc[i]);
+                        std::exit(1);
+                    }
+                } else if (std::fabs(got_sc[i] - ref_sc[i]) > 3e-2f) {
+                    fprintf(stderr, "FAIL: mg_bsa_score_blocks entry %zu got=%g ref=%g\n", i, got_sc[i], ref_sc[i]);
+                    std::exit(1);
+                }
+            }
+
+            std::vector<__hip_bfloat16> ho(hq.size());
+            CHECK_HIP(hipMemcpy(ho.data(), dout, ho.size() * 2, hipMemcpyDeviceToHost));
+            std::vector<float> got_o(hq.size()), ref_o(hq.size(), 0.0f);
+            for (size_t i = 0; i < hq.size(); ++i) got_o[i] = h_bf2f(ho[i]);
+            for (int t = 0; t < T; ++t) {
+                const int pos = start_pos + t;
+                const int own = pos / block_size;
+                const int pin0 = (own > local_blocks) ? (own - local_blocks) : 0;
+                const int eff_sel = (pin0 < n_sel) ? pin0 : n_sel;
+                const int eff_pin = own - pin0;
+                const int total_b = eff_sel + eff_pin + 1;
+                for (int h = 0; h < Hq; ++h) {
+                    const int kvh = h / g_ratio;
+                    std::vector<int> toks;
+                    for (int bi = 0; bi < total_b; ++bi) {
+                        int32_t blk_i = own;
+                        if (bi < eff_sel) blk_i = h_sel[(size_t)t * n_sel + bi];
+                        else if (bi < eff_sel + eff_pin) blk_i = pin0 + (bi - eff_sel);
+                        if (blk_i < 0) continue;
+                        const int tok0 = blk_i * block_size;
+                        const int tok_end = std::min(pos + 1, tok0 + block_size);
+                        for (int k = tok0; k < tok_end; ++k) toks.push_back(k);
+                    }
+                    std::vector<float> sc(toks.size());
+                    float mx = -1e30f;
+                    for (size_t ki = 0; ki < toks.size(); ++ki) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD; ++d) {
+                            dot += h_bf2f(hq[((size_t)t * Hq + h) * HD + d]) *
+                                   h_bf2f(h_kc[((size_t)toks[ki] * Hkv + kvh) * HD + d]);
+                        }
+                        sc[ki] = dot * scale;
+                        if (sc[ki] > mx) mx = sc[ki];
+                    }
+                    float denom = 0.0f;
+                    for (float& s : sc) { s = std::exp(s - mx); denom += s; }
+                    for (int d = 0; d < HD; ++d) {
+                        float acc = 0.0f;
+                        for (size_t ki = 0; ki < toks.size(); ++ki) {
+                            acc += sc[ki] * h_bf2f(h_vc[((size_t)toks[ki] * Hkv + kvh) * HD + d]);
+                        }
+                        const size_t idx = ((size_t)t * Hq + h) * HD + d;
+                        const float gv = h_bf2f(hg[idx]);
+                        ref_o[idx] = (acc / denom) * (1.0f / (1.0f + std::exp(-gv)));
+                    }
+                }
+            }
+            check_close(T == 1 ? "mg_attn_gated_sparse_wmma_t1" : "mg_attn_gated_sparse_wmma_t16",
+                        got_o, ref_o, 3e-2f, 3e-2f);
+
+            CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dg)); CHECK_HIP(hipFree(dout));
+            CHECK_HIP(hipFree(d_sc)); CHECK_HIP(hipFree(d_sel));
+        }
+
+        CHECK_HIP(hipFree(sk_bsa.m)); CHECK_HIP(hipFree(sk_bsa.l)); CHECK_HIP(hipFree(sk_bsa.o));
+        CHECK_HIP(hipFree(d_bk)); CHECK_HIP(hipFree(d_kc)); CHECK_HIP(hipFree(d_vc));
+    }
+
     CHECK_HIP(hipStreamDestroy(stream));
 }
 
