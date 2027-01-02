@@ -48791,6 +48791,31 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_vision::should_load_vision(false, false, true));
         EXPECT_TRUE(ink::muse_glimmer_vision::should_load_vision(false, true, true));
     });
+    run_test("muse_glimmer_cuda_swa_rewind", []() {
+        ink::MuseGlimmerConfig cfg;
+        cfg.is_sliding_layer.assign(52, false);
+        for (int i = 0; i < 52; ++i) cfg.is_sliding_layer[i] = (i % 4 != 3);
+        EXPECT_EQ(cfg.cuda_swa_slack(nullptr, true), 8192);
+        EXPECT_EQ(cfg.cuda_swa_slack("1", false), 8192);
+        EXPECT_EQ(cfg.cuda_swa_slack("10", true), 8192);
+        EXPECT_EQ(cfg.cuda_swa_slack("0", true), 8192);
+        const int keep = cfg.cuda_swa_slack("1", true);
+        EXPECT_EQ(keep, 16384);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(98304, 4096), 10240);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(98304, 4096, keep), 18432);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(98304, 4096, keep), 16384);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(18432, 4096, keep), 18432);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(18433, 4096, keep), 16384);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(98304, 32768, keep), 32768);
+        const auto plan = ink::MuseGlimmerTpPlan::make(cfg, 1, 0);
+        EXPECT_EQ(plan.kv_bytes_per_rank(cfg, 98304, 4096, 16, keep) -
+                  plan.kv_bytes_per_rank(cfg, 98304, 4096, 16), 39ull * 8192 * 1024 * 16);
+        cfg.sliding_window = std::numeric_limits<int>::min();
+        bool rejected = false;
+        try { (void)cfg.sliding_kv_cap_for(98304, 4096); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        EXPECT_TRUE(rejected);
+    });
     run_test("muse_glimmer_tp_plan", []() {
         ink::MuseGlimmerConfig cfg;
         cfg.is_sliding_layer.assign(cfg.num_hidden_layers, false);

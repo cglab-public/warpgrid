@@ -72,12 +72,23 @@ struct MuseGlimmerConfig {
 
     static constexpr int kDefaultSwaSlack = 8192;
 
-    int sliding_kv_cap_for(int max_seq_len, int max_batch_tokens) const {
-        return std::min(max_seq_len, sliding_window + std::max(max_batch_tokens, kDefaultSwaSlack));
+    // Extra retained tokens affect the sliding KV ring only, never activation buffers.
+    static int cuda_swa_slack(const char* value, bool eligible) {
+        return eligible && value && std::strcmp(value, "1") == 0 ? 16384 : kDefaultSwaSlack;
     }
 
-    int inplace_max_truncate_for(int max_seq_len, int max_batch_tokens) const {
-        const int cap = sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+    int sliding_kv_cap_for(int max_seq_len, int max_batch_tokens,
+                           int slack = kDefaultSwaSlack) const {
+        if (sliding_window < 0) throw std::invalid_argument("Negative Muse sliding_window");
+        const int keep = std::max(max_batch_tokens, std::max(slack, kDefaultSwaSlack));
+        if (sliding_window >= max_seq_len || keep >= max_seq_len - sliding_window)
+            return max_seq_len;
+        return sliding_window + keep;
+    }
+
+    int inplace_max_truncate_for(int max_seq_len, int max_batch_tokens,
+                                 int slack = kDefaultSwaSlack) const {
+        const int cap = sliding_kv_cap_for(max_seq_len, max_batch_tokens, slack);
         return (cap >= max_seq_len) ? max_seq_len : std::max(0, cap - sliding_window);
     }
 
@@ -1882,9 +1893,10 @@ struct MuseGlimmerTpPlan {
         const MuseGlimmerConfig& cfg,
         int max_seq_len,
         int max_batch_tokens,
-        int n_slots) const {
+        int n_slots,
+        int slack = MuseGlimmerConfig::kDefaultSwaSlack) const {
         if (max_seq_len <= 0 || n_slots <= 0) return 0u;
-        const size_t sliding_cap = static_cast<size_t>(cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens));
+        const size_t sliding_cap = static_cast<size_t>(cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens, slack));
         const size_t full_cap = static_cast<size_t>(max_seq_len);
         const size_t n_sliding = static_cast<size_t>(cfg.num_sliding_layers());
         const size_t n_full = static_cast<size_t>(cfg.num_full_layers());

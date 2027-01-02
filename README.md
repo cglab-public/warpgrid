@@ -197,6 +197,16 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--bench-prefill <N>` | `0` | Run synthetic `N`-token prefill benchmark |
 | `--profile` / `--no-graph` | `false` | Per-stage GPU timing breakdown |
 
+For long Muse-Glimmer sessions on a single CUDA GPU, set
+`WARPGRID_MG_SWA_REWIND_16K=1` before startup to retain 16,384 tokens of
+sliding-window history beyond the active window (normally 8,192). The ring
+still covers at least one prefill chunk and is capped at the context length.
+This leaves `--max-chunk` unchanged. It requires dense BF16 KV, no speculative
+decoding and no TP or PP. Other modes retain the existing sizing.
+For the 30B model at 98,304 context and chunk 4,096 this costs 312 MiB per
+slot, which can reduce resident projections. Reuse still requires a matching
+prefix in the same slot. Measure both append and rewind latency.
+
 ---
 
 ## Roadmap

@@ -789,9 +789,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const int Qdim = tp_q_heads_ * cfg.head_dim;
     const int KVdim = tp_kv_heads_ * cfg.head_dim;
 
-    const int swa_slack = 8192;
-    const int sliding_kv_cap = std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, swa_slack));
-    inplace_max_trunc_ = (sliding_kv_cap >= max_seq_len) ? max_seq_len : std::max(0, sliding_kv_cap - cfg.sliding_window);
+    const bool can_extend_swa = !has_spec && tp_size == 1 && !pp_cfg.enabled() &&
+        !kv_int2 && kv_dtype == GqaKvDtype::BF16 && !kvqsa_cfg.enabled() && !block_sparse_cfg.enabled;
+    const int swa_slack = cfg.cuda_swa_slack(std::getenv("WARPGRID_MG_SWA_REWIND_16K"), can_extend_swa);
+    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens, swa_slack);
+    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens, swa_slack);
+    if (swa_slack > cfg.kDefaultSwaSlack) {
+        fprintf(stderr, "[warpgrid] Muse CUDA sliding KV cap=%d rewind=%d chunk=%d\n",
+                sliding_kv_cap, inplace_max_trunc_, max_batch_tokens);
+    }
 
     pp_layer_start = 0;
     pp_layer_end = cfg.num_hidden_layers - 1;
