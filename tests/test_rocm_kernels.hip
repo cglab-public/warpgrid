@@ -6803,6 +6803,438 @@ static void test_muse_glimmer_rocm_kernels_parity() {
     }
 
     {
+        const int Hq = 32, Hkv = 2, HD = 128, kv_cap = 2560, T_kv = 2113;
+        const float eps = 1e-5f, qk_scale = 3.87f;
+        std::vector<__hip_bfloat16> hq_all((size_t)T_kv * Hq * HD);
+        std::vector<__hip_bfloat16> hk_all((size_t)T_kv * Hkv * HD);
+        std::vector<__hip_bfloat16> hv_all((size_t)T_kv * Hkv * HD);
+        std::vector<__hip_bfloat16> hg_all((size_t)T_kv * Hq * HD);
+        for (auto& v : hq_all) v = h_f2bf(dist(rng) * 0.45f);
+        for (auto& v : hk_all) v = h_f2bf(dist(rng) * 0.45f + 0.30f);
+        for (auto& v : hv_all) v = h_f2bf(dist(rng) * 0.45f);
+        for (auto& v : hg_all) v = h_f2bf(dist(rng));
+
+        __hip_bfloat16 *dq_all = nullptr, *dk_all = nullptr, *dv_all = nullptr, *dg_all = nullptr;
+        uint16_t *d_mu = nullptr, *dk_sc = nullptr, *dv_sc = nullptr;
+        uint8_t *dk_i2 = nullptr, *dv_i2 = nullptr;
+        CHECK_HIP(hipMalloc(&dq_all, hq_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dk_all, hk_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dv_all, hv_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dg_all, hg_all.size() * 2));
+        CHECK_HIP(hipMalloc(&d_mu, (size_t)Hkv * HD * 2));
+        CHECK_HIP(hipMalloc(&dk_i2, (size_t)kv_cap * Hkv * 32));
+        CHECK_HIP(hipMalloc(&dv_i2, (size_t)kv_cap * Hkv * 32));
+        CHECK_HIP(hipMalloc(&dk_sc, (size_t)kv_cap * Hkv * 2));
+        CHECK_HIP(hipMalloc(&dv_sc, (size_t)kv_cap * Hkv * 2));
+        CHECK_HIP(hipMemcpy(dq_all, hq_all.data(), hq_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dk_all, hk_all.data(), hk_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dv_all, hv_all.data(), hv_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg_all, hg_all.data(), hg_all.size() * 2, hipMemcpyHostToDevice));
+
+        ink::launch_mg_pinforge_compute_mu_k(dk_all, d_mu, 512, Hkv, HD, eps, stream);
+        ink::launch_mg_qk_norm_pinforge_kv_write(
+            dq_all, dk_all, dv_all, d_mu, dk_i2, dv_i2, dk_sc, dv_sc,
+            nullptr, 0, T_kv, Hq, Hkv, HD, kv_cap, eps, qk_scale, stream);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<__hip_bfloat16> hq_normed((size_t)T_kv * Hq * HD);
+        std::vector<uint16_t> h_mu_gpu((size_t)Hkv * HD);
+        std::vector<uint8_t> hk_i2_gpu((size_t)T_kv * Hkv * 32), hv_i2_gpu((size_t)T_kv * Hkv * 32);
+        std::vector<uint16_t> hk_sc_gpu((size_t)T_kv * Hkv), hv_sc_gpu((size_t)T_kv * Hkv);
+        CHECK_HIP(hipMemcpy(hq_normed.data(), dq_all, hq_normed.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(h_mu_gpu.data(), d_mu, h_mu_gpu.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk_i2_gpu.data(), dk_i2, hk_i2_gpu.size(), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hv_i2_gpu.data(), dv_i2, hv_i2_gpu.size(), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk_sc_gpu.data(), dk_sc, hk_sc_gpu.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hv_sc_gpu.data(), dv_sc, hv_sc_gpu.size() * 2, hipMemcpyDeviceToHost));
+
+        auto cpu_pf_row = [&](int q_row, int pos, bool use_mu) {
+            std::vector<float> ref((size_t)Hq * HD, 0.0f);
+            const float attn_scale = 1.0f / std::sqrt((float)HD);
+            for (int h = 0; h < Hq; ++h) {
+                const int kvh = h / (Hq / Hkv);
+                float q_raw[128], q_rot[128];
+                float q_dot_mu = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    q_raw[d] = h_bf2f(hq_normed[((size_t)q_row * Hq + h) * 128 + d]);
+                    if (use_mu) q_dot_mu += q_raw[d] * ink::pinforge_f16_to_f32(h_mu_gpu[kvh * 128 + d]);
+                }
+                ink::pinforge_rotate128(q_raw, q_rot);
+                std::vector<float> scores((size_t)pos + 1);
+                float max_s = -1e30f;
+                for (int t = 0; t <= pos; ++t) {
+                    const size_t idx = (size_t)t * Hkv + kvh;
+                    float s = ink::pinforge_dot_nolu_rotated_128(
+                        q_rot, hk_i2_gpu.data() + idx * 32, hk_sc_gpu[idx], q_dot_mu) * attn_scale;
+                    scores[(size_t)t] = s;
+                    if (s > max_s) max_s = s;
+                }
+                float sum_e = 0.0f;
+                float acc_rot[128] = {};
+                for (int t = 0; t <= pos; ++t) {
+                    float w = std::exp(scores[(size_t)t] - max_s);
+                    sum_e += w;
+                    const size_t idx = (size_t)t * Hkv + kvh;
+                    float v_rot[128];
+                    ink::pinforge_decode_nolu_rotated_128(hv_i2_gpu.data() + idx * 32, hv_sc_gpu[idx], v_rot);
+                    for (int d = 0; d < 128; ++d) acc_rot[d] += w * v_rot[d];
+                }
+                for (int d = 0; d < 128; ++d) acc_rot[d] /= sum_e;
+                float out_d[128];
+                ink::pinforge_unrotate128(acc_rot, out_d);
+                for (int d = 0; d < 128; ++d) {
+                    float g = h_bf2f(hg_all[((size_t)q_row * Hq + h) * 128 + d]);
+                    ref[(size_t)h * 128 + d] = out_d[d] / (1.0f + std::exp(-g));
+                }
+            }
+            return ref;
+        };
+
+        ink::MuseGlimmerAttnSplitkScratch sk{};
+        sk.max_T = 16;
+        sk.max_Hq = Hq;
+        sk.max_splits = ink::kMgAttnRocmMaxSplits;
+        CHECK_HIP(hipMalloc(&sk.m, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.l, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.o, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * HD * sizeof(float)));
+
+        const int q_t1 = T_kv - 1;
+        __hip_bfloat16 *dout_t1_sk = nullptr, *dout_t1_nosk = nullptr, *dout_t1_nomu = nullptr;
+        CHECK_HIP(hipMalloc(&dout_t1_sk, (size_t)Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&dout_t1_nosk, (size_t)Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&dout_t1_nomu, (size_t)Hq * HD * 2));
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all + (size_t)q_t1 * Hq * HD, dg_all + (size_t)q_t1 * Hq * HD,
+            d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_t1_sk,
+            nullptr, q_t1, 1, Hq, Hkv, HD, kv_cap, stream, &sk);
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all + (size_t)q_t1 * Hq * HD, dg_all + (size_t)q_t1 * Hq * HD,
+            d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_t1_nosk,
+            nullptr, q_t1, 1, Hq, Hkv, HD, kv_cap, stream, nullptr);
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all + (size_t)q_t1 * Hq * HD, dg_all + (size_t)q_t1 * Hq * HD,
+            nullptr, dk_i2, dv_i2, dk_sc, dv_sc, dout_t1_nomu,
+            nullptr, q_t1, 1, Hq, Hkv, HD, kv_cap, stream, &sk);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        auto rd_bf = [](const __hip_bfloat16* p, size_t n) {
+            std::vector<__hip_bfloat16> h(n);
+            CHECK_HIP(hipMemcpy(h.data(), p, n * 2, hipMemcpyDeviceToHost));
+            std::vector<float> f(n);
+            for (size_t i = 0; i < n; ++i) f[i] = h_bf2f(h[i]);
+            return f;
+        };
+        auto ref_t1 = cpu_pf_row(q_t1, q_t1, true);
+        auto ref_t1_nomu = cpu_pf_row(q_t1, q_t1, false);
+        check_close("mg_pinforge_cdna_t1_splitk_long", rd_bf(dout_t1_sk, (size_t)Hq * HD), ref_t1, 2.5e-2f, 2.5e-2f);
+        check_close("mg_pinforge_cdna_t1_nosk_long", rd_bf(dout_t1_nosk, (size_t)Hq * HD), ref_t1, 2.5e-2f, 2.5e-2f);
+        check_close("mg_pinforge_cdna_t1_null_mu", rd_bf(dout_t1_nomu, (size_t)Hq * HD), ref_t1_nomu, 2.5e-2f, 2.5e-2f);
+
+        const int T_ver = 8;
+        const int sp_ver = T_kv - T_ver;
+        int32_t* d_sp_ver = nullptr;
+        __hip_bfloat16* dout_ver = nullptr;
+        CHECK_HIP(hipMalloc(&d_sp_ver, sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&dout_ver, (size_t)T_ver * Hq * HD * 2));
+        CHECK_HIP(hipMemcpy(d_sp_ver, &sp_ver, sizeof(int32_t), hipMemcpyHostToDevice));
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all + (size_t)sp_ver * Hq * HD, dg_all + (size_t)sp_ver * Hq * HD,
+            d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_ver,
+            d_sp_ver, 0, T_ver, Hq, Hkv, HD, kv_cap, stream, &sk);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        auto got_ver = rd_bf(dout_ver, (size_t)T_ver * Hq * HD);
+        std::vector<float> got_ver_last(got_ver.begin() + (size_t)(T_ver - 1) * Hq * HD, got_ver.end());
+        check_close("mg_pinforge_cdna_dflash2_verify_t8_splitk", got_ver_last, ref_t1, 2.5e-2f, 2.5e-2f);
+
+        const int T_pre0 = 80;
+        __hip_bfloat16* dout_pre0 = nullptr;
+        CHECK_HIP(hipMalloc(&dout_pre0, (size_t)T_pre0 * Hq * HD * 2));
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all, dg_all, d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_pre0,
+            nullptr, 0, T_pre0, Hq, Hkv, HD, kv_cap, stream, &sk);
+        const int sp_pre1 = 512;
+        const int T_pre1 = 130;
+        __hip_bfloat16* dout_pre1 = nullptr;
+        CHECK_HIP(hipMalloc(&dout_pre1, (size_t)T_pre1 * Hq * HD * 2));
+        ink::launch_mg_pinforge_attn_gated(
+            dq_all + (size_t)sp_pre1 * Hq * HD, dg_all + (size_t)sp_pre1 * Hq * HD,
+            d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_pre1,
+            nullptr, sp_pre1, T_pre1, Hq, Hkv, HD, kv_cap, stream, &sk);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        auto got_pre0 = rd_bf(dout_pre0, (size_t)T_pre0 * Hq * HD);
+        auto got_pre1 = rd_bf(dout_pre1, (size_t)T_pre1 * Hq * HD);
+        for (int sidx : {0, 31, 63, 79}) {
+            std::vector<float> slice(
+                got_pre0.begin() + (size_t)sidx * Hq * HD,
+                got_pre0.begin() + (size_t)(sidx + 1) * Hq * HD);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mg_pinforge_cdna_prefill0_t%d", sidx);
+            check_close(lbl, slice, cpu_pf_row(sidx, sidx, true), 2.5e-2f, 2.5e-2f);
+        }
+        for (int sidx : {0, 64, 129}) {
+            std::vector<float> slice(
+                got_pre1.begin() + (size_t)sidx * Hq * HD,
+                got_pre1.begin() + (size_t)(sidx + 1) * Hq * HD);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mg_pinforge_cdna_prefill1_t%d", sidx);
+            check_close(lbl, slice, cpu_pf_row(sp_pre1 + sidx, sp_pre1 + sidx, true), 2.5e-2f, 2.5e-2f);
+        }
+
+        const int B_pf16 = 16;
+        const int32_t h_pos16[16] = {
+            19, 32, 63, 64, 127, 255, 513, 777,
+            1024, 1025, 1500, 1800, 2047, 2048, 2100, 2112
+        };
+        std::vector<__hip_bfloat16> hq_b16((size_t)B_pf16 * Hq * HD), hg_b16((size_t)B_pf16 * Hq * HD);
+        for (int b = 0; b < B_pf16; ++b) {
+            const int r = h_pos16[b];
+            std::copy_n(hq_normed.data() + (size_t)r * Hq * HD, (size_t)Hq * HD, hq_b16.data() + (size_t)b * Hq * HD);
+            std::copy_n(hg_all.data() + (size_t)r * Hq * HD, (size_t)Hq * HD, hg_b16.data() + (size_t)b * Hq * HD);
+        }
+        __hip_bfloat16 *dq_b16 = nullptr, *dg_b16 = nullptr, *dout_b16 = nullptr;
+        uint16_t **d_mu_p16 = nullptr, **d_ksc_p16 = nullptr, **d_vsc_p16 = nullptr;
+        uint8_t **d_ki2_p16 = nullptr, **d_vi2_p16 = nullptr;
+        int32_t* d_pos16 = nullptr;
+        CHECK_HIP(hipMalloc(&dq_b16, hq_b16.size() * 2));
+        CHECK_HIP(hipMalloc(&dg_b16, hg_b16.size() * 2));
+        CHECK_HIP(hipMalloc(&dout_b16, hq_b16.size() * 2));
+        CHECK_HIP(hipMalloc(&d_mu_p16, B_pf16 * sizeof(void*)));
+        CHECK_HIP(hipMalloc(&d_ki2_p16, B_pf16 * sizeof(void*)));
+        CHECK_HIP(hipMalloc(&d_vi2_p16, B_pf16 * sizeof(void*)));
+        CHECK_HIP(hipMalloc(&d_ksc_p16, B_pf16 * sizeof(void*)));
+        CHECK_HIP(hipMalloc(&d_vsc_p16, B_pf16 * sizeof(void*)));
+        CHECK_HIP(hipMalloc(&d_pos16, B_pf16 * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(dq_b16, hq_b16.data(), hq_b16.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg_b16, hg_b16.data(), hg_b16.size() * 2, hipMemcpyHostToDevice));
+        std::vector<uint16_t*> h_mu16(B_pf16, d_mu), h_ksc16(B_pf16, dk_sc), h_vsc16(B_pf16, dv_sc);
+        std::vector<uint8_t*> h_ki2_16(B_pf16, dk_i2), h_vi2_16(B_pf16, dv_i2);
+        CHECK_HIP(hipMemcpy(d_mu_p16, h_mu16.data(), B_pf16 * sizeof(void*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ki2_p16, h_ki2_16.data(), B_pf16 * sizeof(void*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_vi2_p16, h_vi2_16.data(), B_pf16 * sizeof(void*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_ksc_p16, h_ksc16.data(), B_pf16 * sizeof(void*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_vsc_p16, h_vsc16.data(), B_pf16 * sizeof(void*), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_pos16, h_pos16, B_pf16 * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        ink::launch_mg_pinforge_attn_gated_batch(
+            dq_b16, dg_b16, d_mu_p16, d_ki2_p16, d_vi2_p16, d_ksc_p16, d_vsc_p16,
+            dout_b16, d_pos16, B_pf16, Hq, Hkv, HD, kv_cap, stream, &sk);
+        CHECK_HIP(hipStreamSynchronize(stream));
+        auto got_b16 = rd_bf(dout_b16, (size_t)B_pf16 * Hq * HD);
+        for (int b : {0, 6, 13, 15}) {
+            std::vector<float> slice(
+                got_b16.begin() + (size_t)b * Hq * HD,
+                got_b16.begin() + (size_t)(b + 1) * Hq * HD);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mg_pinforge_cdna_batch_b16_slot%d", b);
+            check_close(lbl, slice, cpu_pf_row(h_pos16[b], h_pos16[b], true), 2.5e-2f, 2.5e-2f);
+        }
+
+        CHECK_HIP(hipFree(dq_all)); CHECK_HIP(hipFree(dk_all)); CHECK_HIP(hipFree(dv_all)); CHECK_HIP(hipFree(dg_all));
+        CHECK_HIP(hipFree(d_mu)); CHECK_HIP(hipFree(dk_i2)); CHECK_HIP(hipFree(dv_i2));
+        CHECK_HIP(hipFree(dk_sc)); CHECK_HIP(hipFree(dv_sc));
+        CHECK_HIP(hipFree(dout_t1_sk)); CHECK_HIP(hipFree(dout_t1_nosk)); CHECK_HIP(hipFree(dout_t1_nomu));
+        CHECK_HIP(hipFree(d_sp_ver)); CHECK_HIP(hipFree(dout_ver));
+        CHECK_HIP(hipFree(dout_pre0)); CHECK_HIP(hipFree(dout_pre1));
+        CHECK_HIP(hipFree(dq_b16)); CHECK_HIP(hipFree(dg_b16)); CHECK_HIP(hipFree(dout_b16));
+        CHECK_HIP(hipFree(d_mu_p16)); CHECK_HIP(hipFree(d_ki2_p16)); CHECK_HIP(hipFree(d_vi2_p16));
+        CHECK_HIP(hipFree(d_ksc_p16)); CHECK_HIP(hipFree(d_vsc_p16)); CHECK_HIP(hipFree(d_pos16));
+        CHECK_HIP(hipFree(sk.m)); CHECK_HIP(hipFree(sk.l)); CHECK_HIP(hipFree(sk.o));
+    }
+
+    {
+        const int Hq = 32, Hkv = 2, HD = 128;
+        const int prefix_cap = ink::kMgPinForgeBf16PrefixCap;
+        const int T1 = 15;
+        const int T2 = prefix_cap - T1;
+        const int T3 = 128;
+        const int T_tot = prefix_cap + T3;
+        const int kv_cap = 4096;
+        const float eps = 1e-5f, qk_scale = 3.87f;
+
+        std::vector<__hip_bfloat16> hq_all((size_t)T_tot * Hq * HD);
+        std::vector<__hip_bfloat16> hk_all((size_t)T_tot * Hkv * HD);
+        std::vector<__hip_bfloat16> hv_all((size_t)T_tot * Hkv * HD);
+        std::vector<__hip_bfloat16> hg_all((size_t)T_tot * Hq * HD);
+        for (int t = 0; t < T_tot; ++t) {
+            const float shift = (t < T1) ? -0.60f : 0.45f;
+            for (int i = 0; i < Hkv * HD; ++i) {
+                hk_all[(size_t)t * Hkv * HD + i] = h_f2bf(dist(rng) * 0.35f + shift);
+                hv_all[(size_t)t * Hkv * HD + i] = h_f2bf(dist(rng) * 0.40f);
+            }
+            for (int i = 0; i < Hq * HD; ++i) {
+                hq_all[(size_t)t * Hq * HD + i] = h_f2bf(dist(rng) * 0.40f);
+                hg_all[(size_t)t * Hq * HD + i] = h_f2bf(dist(rng));
+            }
+        }
+        const int needle_pos = 500;
+        for (int kvh = 0; kvh < Hkv; ++kvh) {
+            for (int d = 0; d < HD; ++d) {
+                const float pat = ((d & 1) == 0 ? 1.0f : -1.0f) * (kvh == 0 ? 1.5f : -1.5f);
+                hk_all[((size_t)needle_pos * Hkv + kvh) * HD + d] = h_f2bf(pat + 0.45f);
+                hv_all[((size_t)needle_pos * Hkv + kvh) * HD + d] = h_f2bf(((d & 3) == 0) ? 2.0f : -0.5f);
+            }
+            for (int g = 0; g < Hq / Hkv; ++g) {
+                const int h = kvh * (Hq / Hkv) + g;
+                for (int d = 0; d < HD; ++d) {
+                    const float pat = ((d & 1) == 0 ? 1.0f : -1.0f) * (kvh == 0 ? 1.5f : -1.5f);
+                    hq_all[((size_t)(T_tot - 1) * Hq + h) * HD + d] = h_f2bf(pat);
+                }
+            }
+        }
+
+        __hip_bfloat16 *dq = nullptr, *dk = nullptr, *dv = nullptr, *dg = nullptr;
+        __hip_bfloat16 *dk_bf16 = nullptr, *dv_bf16 = nullptr, *dout_pf = nullptr, *dout_bf = nullptr;
+        uint16_t *d_mu = nullptr, *dk_sc = nullptr, *dv_sc = nullptr;
+        uint8_t *dk_i2 = nullptr, *dv_i2 = nullptr;
+        CHECK_HIP(hipMalloc(&dq, hq_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dk, hk_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dv, hv_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dg, hg_all.size() * 2));
+        CHECK_HIP(hipMalloc(&dk_bf16, (size_t)kv_cap * Hkv * HD * 2));
+        CHECK_HIP(hipMalloc(&dv_bf16, (size_t)kv_cap * Hkv * HD * 2));
+        CHECK_HIP(hipMalloc(&dout_pf, (size_t)Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&dout_bf, (size_t)Hq * HD * 2));
+        CHECK_HIP(hipMalloc(&d_mu, (size_t)Hkv * HD * 2));
+        CHECK_HIP(hipMalloc(&dk_i2, (size_t)kv_cap * Hkv * 32));
+        CHECK_HIP(hipMalloc(&dv_i2, (size_t)kv_cap * Hkv * 32));
+        CHECK_HIP(hipMalloc(&dk_sc, (size_t)kv_cap * Hkv * 2));
+        CHECK_HIP(hipMalloc(&dv_sc, (size_t)kv_cap * Hkv * 2));
+        CHECK_HIP(hipMemcpy(dq, hq_all.data(), hq_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dk, hk_all.data(), hk_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dv, hv_all.data(), hv_all.size() * 2, hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(dg, hg_all.data(), hg_all.size() * 2, hipMemcpyHostToDevice));
+
+        ink::launch_mg_pinforge_compute_mu_k(dk, d_mu, T1, Hkv, HD, eps, stream);
+        ink::launch_mg_qk_norm_pinforge_kv_write(
+            nullptr, dk, dv, d_mu, dk_i2, dv_i2, dk_sc, dv_sc,
+            nullptr, 0, T1, Hq, Hkv, HD, kv_cap, eps, qk_scale, stream);
+        ink::launch_mg_qk_norm_rope_kv_write(
+            dq, dk, dv, dk_bf16, dv_bf16,
+            nullptr, 0, T1, Hq, Hkv, HD, kv_cap, 0.0f, eps, qk_scale, stream);
+
+        ink::launch_mg_qk_norm_pinforge_kv_write(
+            nullptr, dk + (size_t)T1 * Hkv * HD, dv + (size_t)T1 * Hkv * HD, d_mu, dk_i2, dv_i2, dk_sc, dv_sc,
+            nullptr, T1, T2, Hq, Hkv, HD, kv_cap, eps, qk_scale, stream);
+        ink::launch_mg_qk_norm_rope_kv_write(
+            dq + (size_t)T1 * Hq * HD, dk + (size_t)T1 * Hkv * HD, dv + (size_t)T1 * Hkv * HD, dk_bf16, dv_bf16,
+            nullptr, T1, T2, Hq, Hkv, HD, kv_cap, 0.0f, eps, qk_scale, stream);
+
+        ink::launch_mg_pinforge_refresh_k_from_bf16(
+            dk_bf16, d_mu, dk_i2, dk_sc, prefix_cap, Hkv, HD, kv_cap, stream);
+
+        ink::launch_mg_qk_norm_pinforge_kv_write(
+            nullptr, dk + (size_t)prefix_cap * Hkv * HD, dv + (size_t)prefix_cap * Hkv * HD, d_mu, dk_i2, dv_i2, dk_sc, dv_sc,
+            nullptr, prefix_cap, T3, Hq, Hkv, HD, kv_cap, eps, qk_scale, stream);
+        ink::launch_mg_qk_norm_rope_kv_write(
+            dq + (size_t)prefix_cap * Hq * HD, dk + (size_t)prefix_cap * Hkv * HD, dv + (size_t)prefix_cap * Hkv * HD, dk_bf16, dv_bf16,
+            nullptr, prefix_cap, T3, Hq, Hkv, HD, kv_cap, 0.0f, eps, qk_scale, stream);
+
+        ink::MuseGlimmerAttnSplitkScratch sk{};
+        sk.max_T = 16;
+        sk.max_Hq = Hq;
+        sk.max_splits = ink::kMgAttnRocmMaxSplits;
+        CHECK_HIP(hipMalloc(&sk.m, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.l, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * sizeof(float)));
+        CHECK_HIP(hipMalloc(&sk.o, (size_t)sk.max_T * sk.max_Hq * sk.max_splits * HD * sizeof(float)));
+
+        const int q_pos = T_tot - 1;
+        ink::launch_mg_pinforge_attn_gated(
+            dq + (size_t)q_pos * Hq * HD, dg + (size_t)q_pos * Hq * HD,
+            d_mu, dk_i2, dv_i2, dk_sc, dv_sc, dout_pf,
+            nullptr, q_pos, 1, Hq, Hkv, HD, kv_cap, stream, &sk);
+        ink::launch_mg_attn_gated(
+            dq + (size_t)q_pos * Hq * HD, dg + (size_t)q_pos * Hq * HD,
+            dk_bf16, dv_bf16, dout_bf,
+            nullptr, q_pos, 1, Hq, Hkv, HD, kv_cap, 0, stream, &sk);
+        CHECK_HIP(hipStreamSynchronize(stream));
+
+        std::vector<uint16_t> h_mu_gpu((size_t)Hkv * HD);
+        std::vector<__hip_bfloat16> hk_bf16_gpu((size_t)prefix_cap * Hkv * HD);
+        std::vector<__hip_bfloat16> hq_last((size_t)Hq * HD), hout_pf((size_t)Hq * HD), hout_bf((size_t)Hq * HD);
+        std::vector<uint8_t> hk_i2_gpu((size_t)T_tot * Hkv * 32), hv_i2_gpu((size_t)T_tot * Hkv * 32);
+        std::vector<uint16_t> hk_sc_gpu((size_t)T_tot * Hkv), hv_sc_gpu((size_t)T_tot * Hkv);
+        CHECK_HIP(hipMemcpy(h_mu_gpu.data(), d_mu, h_mu_gpu.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk_bf16_gpu.data(), dk_bf16, hk_bf16_gpu.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hq_last.data(), dq + (size_t)q_pos * Hq * HD, hq_last.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hout_pf.data(), dout_pf, hout_pf.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hout_bf.data(), dout_bf, hout_bf.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk_i2_gpu.data(), dk_i2, hk_i2_gpu.size(), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hv_i2_gpu.data(), dv_i2, hv_i2_gpu.size(), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hk_sc_gpu.data(), dk_sc, hk_sc_gpu.size() * 2, hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hv_sc_gpu.data(), dv_sc, hv_sc_gpu.size() * 2, hipMemcpyDeviceToHost));
+
+        std::vector<float> ref_mu((size_t)Hkv * HD, 0.0f), got_mu((size_t)Hkv * HD, 0.0f);
+        for (int t = 0; t < prefix_cap; ++t) {
+            for (int i = 0; i < Hkv * HD; ++i) {
+                ref_mu[i] += h_bf2f(hk_bf16_gpu[(size_t)t * Hkv * HD + i]);
+            }
+        }
+        for (int i = 0; i < Hkv * HD; ++i) {
+            ref_mu[i] /= (float)prefix_cap;
+            got_mu[i] = ink::pinforge_f16_to_f32(h_mu_gpu[i]);
+        }
+        check_close("mg_pinforge_refresh_mu_k_mean", got_mu, ref_mu, 5e-3f, 5e-3f);
+
+        std::vector<float> ref_pf((size_t)Hq * HD, 0.0f);
+        const float attn_scale = 1.0f / std::sqrt((float)HD);
+        for (int h = 0; h < Hq; ++h) {
+            const int kvh = h / (Hq / Hkv);
+            float q_raw[128], q_rot[128];
+            float q_dot_mu = 0.0f;
+            for (int d = 0; d < 128; ++d) {
+                q_raw[d] = h_bf2f(hq_last[(size_t)h * 128 + d]);
+                q_dot_mu += q_raw[d] * got_mu[(size_t)kvh * 128 + d];
+            }
+            ink::pinforge_rotate128(q_raw, q_rot);
+            std::vector<float> scores((size_t)T_tot);
+            float max_s = -1e30f;
+            for (int t = 0; t < T_tot; ++t) {
+                const size_t idx = (size_t)t * Hkv + kvh;
+                float s = ink::pinforge_dot_nolu_rotated_128(
+                    q_rot, hk_i2_gpu.data() + idx * 32, hk_sc_gpu[idx], q_dot_mu) * attn_scale;
+                scores[(size_t)t] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum_e = 0.0f;
+            float acc_rot[128] = {};
+            for (int t = 0; t < T_tot; ++t) {
+                float w = std::exp(scores[(size_t)t] - max_s);
+                sum_e += w;
+                const size_t idx = (size_t)t * Hkv + kvh;
+                float v_rot[128];
+                ink::pinforge_decode_nolu_rotated_128(hv_i2_gpu.data() + idx * 32, hv_sc_gpu[idx], v_rot);
+                for (int d = 0; d < 128; ++d) acc_rot[d] += w * v_rot[d];
+            }
+            for (int d = 0; d < 128; ++d) acc_rot[d] /= sum_e;
+            float out_d[128];
+            ink::pinforge_unrotate128(acc_rot, out_d);
+            for (int d = 0; d < 128; ++d) {
+                float g = h_bf2f(hg_all[((size_t)q_pos * Hq + h) * 128 + d]);
+                ref_pf[(size_t)h * 128 + d] = out_d[d] / (1.0f + std::exp(-g));
+            }
+        }
+        std::vector<float> got_pf((size_t)Hq * HD), got_bf((size_t)Hq * HD);
+        double dot_pb = 0.0, n_p = 0.0, n_b = 0.0;
+        for (size_t i = 0; i < got_pf.size(); ++i) {
+            got_pf[i] = h_bf2f(hout_pf[i]);
+            got_bf[i] = h_bf2f(hout_bf[i]);
+            dot_pb += (double)got_pf[i] * (double)got_bf[i];
+            n_p += (double)got_pf[i] * (double)got_pf[i];
+            n_b += (double)got_bf[i] * (double)got_bf[i];
+        }
+        check_close("mg_pinforge_refresh_15_to_3200_parity", got_pf, ref_pf, 2.5e-2f, 2.5e-2f);
+        const double cos_pb = dot_pb / (std::sqrt(n_p * n_b) + 1e-12);
+        check_true("mg_pinforge_refresh_15_to_3200_vs_bf16_cos", cos_pb > 0.90);
+
+        CHECK_HIP(hipFree(dq)); CHECK_HIP(hipFree(dk)); CHECK_HIP(hipFree(dv)); CHECK_HIP(hipFree(dg));
+        CHECK_HIP(hipFree(dk_bf16)); CHECK_HIP(hipFree(dv_bf16));
+        CHECK_HIP(hipFree(dout_pf)); CHECK_HIP(hipFree(dout_bf));
+        CHECK_HIP(hipFree(d_mu)); CHECK_HIP(hipFree(dk_i2)); CHECK_HIP(hipFree(dv_i2));
+        CHECK_HIP(hipFree(dk_sc)); CHECK_HIP(hipFree(dv_sc));
+        CHECK_HIP(hipFree(sk.m)); CHECK_HIP(hipFree(sk.l)); CHECK_HIP(hipFree(sk.o));
+    }
+
+    {
         const int N = 4096;
         std::vector<__hip_bfloat16> ha(N), hb(N);
         std::vector<float> ref(N);

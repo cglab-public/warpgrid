@@ -49208,6 +49208,28 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 500000.0f, 128));
         EXPECT_TRUE(!ink::muse_glimmer_rocm_pinforge_global_kv_eligible(true, false, 0.0f, 64));
 
+        EXPECT_EQ(ink::kMgPinForgeBf16PrefixCap, 3072);
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, true, 150, false));
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, true, 3072, false));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, true, 3073, false));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, true, 0, false));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, true, 150, true));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(true, true, false, 150, false));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(true, false, true, 150, false));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_use_bf16_prefix(false, true, true, 150, false));
+
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 15, 3072, 1));
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 15, 3060, 16));
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 512, 3072, 512));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 15, 15, 200));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 3072, 3072, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 0, 0, 3200));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, false, 15, 3072, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, false, true, 15, 3072, 1));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(false, true, true, 15, 3072, 1));
+        EXPECT_TRUE(ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 15, 150, 1, true));
+        EXPECT_TRUE(!ink::muse_glimmer_pinforge_needs_mu_k_refresh(true, true, true, 150, 150, 1, true));
+
         EXPECT_TRUE(ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 1024, 0, 32, 2, 128, true));
         EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(1, 1024, 0, 32, 2, 128, true));
         EXPECT_TRUE(!ink::muse_glimmer_rocm_cascade_prefix_eligible(4, 256, 0, 32, 2, 128, true));

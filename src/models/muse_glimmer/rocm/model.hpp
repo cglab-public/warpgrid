@@ -78,6 +78,8 @@ struct MuseGlimmerSlotCacheRocm {
     std::vector<uint16_t*> k_scales_i2;
     std::vector<uint16_t*> v_scales_i2;
     std::vector<uint16_t*> mu_k_i2;
+    bool pf_bf16_prefix_valid = true;
+    int pf_mu_k_tokens = 0;
     std::vector<GqaFp8KvSlotRocm> fp8_slots;
     std::vector<GqaSealKvSlotRocm> sealkv_slots;
     std::vector<__hip_bfloat16*> kvqsa_k_tails;
@@ -552,7 +554,8 @@ private:
     void forward_batch_decode_kernels_gpu(int B, int layer_begin = 0, int layer_end = -1,
                                           bool run_embed = true, bool run_lm_head = true,
                                           int aux_tok_offset = 0, const std::vector<uint16_t>* pp_tap_layers = nullptr,
-                                          int common_prefix_len = 0);
+                                          int common_prefix_len = 0, bool batch_use_pf_bf16 = false);
+    void refresh_pinforge_mu_k_if_needed(int slot_id, int start_pos, int T, bool force_int2 = false);
     void forward_batch_decode_gpu(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                   int B, bool do_argmax,
                                   int layer_begin = 0, int layer_end = -1,

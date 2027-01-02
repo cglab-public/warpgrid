@@ -486,6 +486,24 @@ inline constexpr bool muse_glimmer_rocm_pinforge_global_kv_eligible(
     return g <= 4 || g == 8 || g == 16;
 }
 
+inline constexpr int kMgPinForgeBf16PrefixCap = 3072;
+
+inline constexpr bool muse_glimmer_pinforge_use_bf16_prefix(
+    bool use_pf, bool has_bf16_prefix, bool prefix_valid,
+    int max_end_pos, bool graph_capture) {
+    return use_pf && has_bf16_prefix && prefix_valid && !graph_capture &&
+           max_end_pos > 0 && max_end_pos <= kMgPinForgeBf16PrefixCap;
+}
+
+inline constexpr bool muse_glimmer_pinforge_needs_mu_k_refresh(
+    bool use_pf, bool has_bf16_prefix, bool prefix_valid,
+    int mu_k_tokens, int start_pos, int T, bool force_int2 = false) {
+    if (!use_pf || !has_bf16_prefix || !prefix_valid) return false;
+    if (start_pos <= 0 || T <= 0) return false;
+    const int prefix_len = (start_pos < kMgPinForgeBf16PrefixCap) ? start_pos : kMgPinForgeBf16PrefixCap;
+    return mu_k_tokens < prefix_len && (force_int2 || (start_pos + T) > kMgPinForgeBf16PrefixCap);
+}
+
 inline constexpr bool muse_glimmer_rocm_cascade_prefix_eligible(
     int B, int common_prefix_len, int sliding_window, int Hq, int Hkv, int HD, bool is_gfx11_wmma) {
     return is_gfx11_wmma && B >= 2 && B <= kMgAttnSplitkMaxT && sliding_window == 0 &&

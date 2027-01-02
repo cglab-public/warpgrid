@@ -220,6 +220,17 @@ void launch_mg_pinforge_compute_mu_k(
     float eps,
     hipStream_t stream);
 
+void launch_mg_pinforge_refresh_k_from_bf16(
+    const __hip_bfloat16* k_bf16_normed,
+    uint16_t* mu_k_f16,
+    uint8_t* k_cache_i2,
+    uint16_t* k_scale_i2,
+    int prefix_len,
+    int Hkv,
+    int HD,
+    int kv_cap,
+    hipStream_t stream);
+
 void launch_mg_qk_norm_pinforge_kv_write(
     __hip_bfloat16* q,
     const __hip_bfloat16* k_in,
