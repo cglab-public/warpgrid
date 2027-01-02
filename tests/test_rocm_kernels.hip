@@ -8,6 +8,7 @@
 #include "exl3_format.hpp"
 #include "rocm/kernels_exl3.hpp"
 #include "rocm/deepseek_v41_kernels.hpp"
+#include "rocm/deepseek_v41_vision.hiph"
 #include "models/nemochonk/config.hpp"
 #include "models/nemochonk/rocm/kernels.hpp"
 #include "models/nemochonk/rocm/dsa_kernels.hpp"
@@ -12159,6 +12160,479 @@ int main() {
         CHECK_HIP(hipFree(d_su)); CHECK_HIP(hipFree(d_sv)); CHECK_HIP(hipFree(d_x));
         CHECK_HIP(hipFree(d_w)); CHECK_HIP(hipFree(d_ids)); CHECK_HIP(hipFree(d_act));
         CHECK_HIP(hipFree(d_out)); CHECK_HIP(hipFree(d_ref));
+    }
+
+    {
+        const int M = 9, D = 1024;
+        std::vector<float> h_x((size_t)M * D), h_proj((size_t)M * D), h_b((size_t)D);
+        for (int i = 0; i < M * D; ++i) {
+            h_x[i] = 0.25f * std::sin(0.019f * (float)i + 0.1f);
+            h_proj[i] = 0.15f * std::cos(0.013f * (float)i - 0.3f);
+        }
+        for (int d = 0; d < D; ++d) h_b[d] = 0.05f * std::sin(0.07f * (float)d);
+
+        std::vector<float> ref_bias(h_x), ref_res(h_x);
+        for (int m = 0; m < M; ++m) {
+            for (int d = 0; d < D; ++d) {
+                ref_bias[(size_t)m * D + d] += h_b[d];
+                ref_res[(size_t)m * D + d] = ref_bias[(size_t)m * D + d] + h_proj[(size_t)m * D + d] + h_b[d];
+            }
+        }
+        float *d_x = nullptr, *d_p = nullptr, *d_b = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_p, h_proj.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_b, h_b.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_p, h_proj.data(), h_proj.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), hipMemcpyHostToDevice));
+        const int blocks = ((M * D) + 255) / 256;
+        ink::rocm_ds_vision::ds_vision_add_bias_kernel<<<blocks, 256>>>(d_x, d_b, M, D);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_bias(h_x.size());
+        CHECK_HIP(hipMemcpy(got_bias.data(), d_x, got_bias.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_add_bias", got_bias, ref_bias, 1e-6f, 1e-6f);
+
+        ink::rocm_ds_vision::ds_vision_add_bias_residual_kernel<<<blocks, 256>>>(d_x, d_p, d_b, M, D);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_res(h_x.size());
+        CHECK_HIP(hipMemcpy(got_res.data(), d_x, got_res.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_add_bias_residual", got_res, ref_res, 1e-6f, 1e-6f);
+        CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_p)); CHECK_HIP(hipFree(d_b));
+    }
+
+    {
+        const int M = 9, D = 1024;
+        const float eps = 1e-6f;
+        std::vector<float> h_x((size_t)M * D), h_w((size_t)D), ref((size_t)M * D);
+        for (int i = 0; i < M * D; ++i) h_x[i] = 0.6f * std::sin(0.021f * (float)i + 0.2f);
+        for (int d = 0; d < D; ++d) h_w[d] = 0.8f + 0.2f * std::cos(0.05f * (float)d);
+        for (int m = 0; m < M; ++m) {
+            double ss = 0.0;
+            for (int d = 0; d < D; ++d) {
+                double v = h_x[(size_t)m * D + d];
+                ss += v * v;
+            }
+            float inv = 1.0f / std::sqrt((float)(ss / (double)D) + eps);
+            for (int d = 0; d < D; ++d) ref[(size_t)m * D + d] = h_x[(size_t)m * D + d] * inv * h_w[d];
+        }
+        float *d_x = nullptr, *d_w = nullptr, *d_out = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out, ref.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_rmsnorm_kernel<<<M, 256>>>(d_x, d_w, d_out, M, D, eps);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got(ref.size());
+        CHECK_HIP(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_rmsnorm", got, ref, 1e-5f, 1e-5f);
+        CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_w)); CHECK_HIP(hipFree(d_out));
+    }
+
+    {
+        const int S = 18, D = 256;
+        std::vector<float> h_qkv((size_t)S * 3 * D), h_b((size_t)3 * D);
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = 0.4f * std::sin(0.011f * (float)i);
+        for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = 0.1f * std::cos(0.03f * (float)i);
+        std::vector<float> ref_q((size_t)S * D), ref_k((size_t)S * D), ref_v((size_t)S * D);
+        for (int s = 0; s < S; ++s) {
+            for (int d = 0; d < D; ++d) {
+                ref_q[(size_t)s * D + d] = h_qkv[(size_t)s * 3 * D + d] + h_b[d];
+                ref_k[(size_t)s * D + d] = h_qkv[(size_t)s * 3 * D + D + d] + h_b[D + d];
+                ref_v[(size_t)s * D + d] = h_qkv[(size_t)s * 3 * D + 2 * D + d] + h_b[2 * D + d];
+            }
+        }
+        float *d_qkv = nullptr, *d_b = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+        CHECK_HIP(hipMalloc(&d_qkv, h_qkv.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_b, h_b.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_q, ref_q.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k, ref_k.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_v, ref_v.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_split_qkv_add_bias_kernel<<<((S * D) + 255) / 256, 256>>>(
+            d_qkv, d_b, d_q, d_k, d_v, S, D);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_q(ref_q.size()), got_k(ref_k.size()), got_v(ref_v.size());
+        CHECK_HIP(hipMemcpy(got_q.data(), d_q, got_q.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_k.data(), d_k, got_k.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_v.data(), d_v, got_v.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_split_qkv_Q", got_q, ref_q, 1e-6f, 1e-6f);
+        check_close("ds_vision_split_qkv_K", got_k, ref_k, 1e-6f, 1e-6f);
+        check_close("ds_vision_split_qkv_V", got_v, ref_v, 1e-6f, 1e-6f);
+        CHECK_HIP(hipFree(d_qkv)); CHECK_HIP(hipFree(d_b));
+        CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v));
+    }
+
+    {
+        const int n_vit_h = 6, n_vit_w = 9, n_heads = 4, head_dim = 64;
+        const float rope_theta = 10000.0f;
+        const int S = n_vit_h * n_vit_w, D = n_heads * head_dim;
+        std::vector<float> h_q((size_t)S * D), h_k((size_t)S * D);
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = 0.5f * std::sin(0.017f * (float)i + 0.1f);
+            h_k[i] = 0.5f * std::cos(0.023f * (float)i - 0.2f);
+        }
+        std::vector<float> ref_q(h_q), ref_k(h_k);
+        const int half = head_dim / 2;
+        const int quarter = half / 2;
+        for (int s = 0; s < S; ++s) {
+            int py = s / n_vit_w;
+            int px = s - py * n_vit_w;
+            for (int h = 0; h < n_heads; ++h) {
+                for (int i = 0; i < half; ++i) {
+                    bool is_w = (i >= quarter);
+                    int f_idx = is_w ? (i - quarter) : i;
+                    float pos = is_w ? (float)px : (float)py;
+                    float inv_freq = std::pow(rope_theta, -2.0f * (float)f_idx / (float)half);
+                    float ang = pos * inv_freq;
+                    float c = std::cos(ang), sn = std::sin(ang);
+                    size_t base = (size_t)s * D + h * head_dim;
+                    float q1 = ref_q[base + i], q2 = ref_q[base + i + half];
+                    ref_q[base + i] = q1 * c - q2 * sn;
+                    ref_q[base + i + half] = q2 * c + q1 * sn;
+                    float k1 = ref_k[base + i], k2 = ref_k[base + i + half];
+                    ref_k[base + i] = k1 * c - k2 * sn;
+                    ref_k[base + i + half] = k2 * c + k1 * sn;
+                }
+            }
+        }
+        float *d_q = nullptr, *d_k = nullptr;
+        CHECK_HIP(hipMalloc(&d_q, h_q.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_k, h_k.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_2d_rope_kernel<<<dim3(n_heads, S), head_dim / 2>>>(
+            d_q, d_k, n_vit_h, n_vit_w, n_heads, head_dim, rope_theta);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_q(h_q.size()), got_k(h_k.size());
+        CHECK_HIP(hipMemcpy(got_q.data(), d_q, got_q.size() * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(got_k.data(), d_k, got_k.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_2d_rope_Q", got_q, ref_q, 1e-5f, 1e-5f);
+        check_close("ds_vision_2d_rope_K", got_k, ref_k, 1e-5f, 1e-5f);
+        CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_k));
+    }
+
+    {
+        const int n_heads = 2;
+        const int head_dim = 64;
+        const int D = n_heads * head_dim;
+        const int sizes[] = {1, 37, 64, 65, 129};
+        for (int si = 0; si < (int)(sizeof(sizes) / sizeof(sizes[0])); ++si) {
+            const int S = sizes[si];
+            const size_t elems = (size_t)S * D;
+            std::vector<float> h_q(elems), h_k(elems), h_v(elems), h_out(elems), ref(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                h_q[i] = 0.5f * std::sin(0.013f * (float)i + 0.1f);
+                h_k[i] = 0.5f * std::cos(0.017f * (float)i - 0.2f);
+                h_v[i] = 0.5f * std::sin(0.011f * (float)i + 0.3f);
+            }
+            float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_out = nullptr;
+            CHECK_HIP(hipMalloc(&d_q, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_k, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_v, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_out, elems * sizeof(float)));
+            CHECK_HIP(hipMemcpy(d_q, h_q.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_k, h_k.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_v, h_v.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            ink::rocm_ds_vision::launch_ds_vision_bidir_attn(d_q, d_k, d_v, d_out, S, n_heads, head_dim, nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_out.data(), d_out, elems * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v)); CHECK_HIP(hipFree(d_out));
+
+            const float scale = 1.0f / std::sqrt((float)head_dim);
+            for (int h = 0; h < n_heads; ++h) {
+                for (int qi = 0; qi < S; ++qi) {
+                    std::vector<float> sc((size_t)S);
+                    float mx = -1e30f;
+                    for (int ki = 0; ki < S; ++ki) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < head_dim; ++d) {
+                            dot += h_q[(size_t)qi * D + h * head_dim + d] * h_k[(size_t)ki * D + h * head_dim + d];
+                        }
+                        sc[(size_t)ki] = dot * scale;
+                        if (sc[(size_t)ki] > mx) mx = sc[(size_t)ki];
+                    }
+                    float lsum = 0.0f;
+                    for (int ki = 0; ki < S; ++ki) {
+                        sc[(size_t)ki] = std::exp(sc[(size_t)ki] - mx);
+                        lsum += sc[(size_t)ki];
+                    }
+                    for (int d = 0; d < head_dim; ++d) {
+                        float acc = 0.0f;
+                        for (int ki = 0; ki < S; ++ki) {
+                            acc += (sc[(size_t)ki] / lsum) * h_v[(size_t)ki * D + h * head_dim + d];
+                        }
+                        ref[(size_t)qi * D + h * head_dim + d] = acc;
+                    }
+                }
+            }
+            char label[64];
+            snprintf(label, sizeof(label), "ds_vision_bidir_attn_tiled_S%d", S);
+            check_close(label, h_out, ref, 1e-4f, 1e-4f);
+        }
+    }
+
+    {
+        const int n_heads = 2;
+        const int head_dims[] = {48, 96};
+        for (int hi = 0; hi < 2; ++hi) {
+            const int head_dim = head_dims[hi];
+            const int S = 19;
+            const int D = n_heads * head_dim;
+            const size_t elems = (size_t)S * D;
+            std::vector<float> h_q(elems), h_k(elems), h_v(elems), h_out(elems), ref(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                h_q[i] = 0.4f * std::sin(0.015f * (float)i + 0.2f);
+                h_k[i] = 0.4f * std::cos(0.019f * (float)i - 0.1f);
+                h_v[i] = 0.4f * std::sin(0.009f * (float)i + 0.4f);
+            }
+            float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_out = nullptr;
+            CHECK_HIP(hipMalloc(&d_q, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_k, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_v, elems * sizeof(float)));
+            CHECK_HIP(hipMalloc(&d_out, elems * sizeof(float)));
+            CHECK_HIP(hipMemcpy(d_q, h_q.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_k, h_k.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_v, h_v.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+            ink::rocm_ds_vision::launch_ds_vision_bidir_attn(d_q, d_k, d_v, d_out, S, n_heads, head_dim, nullptr);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_out.data(), d_out, elems * sizeof(float), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipFree(d_q)); CHECK_HIP(hipFree(d_k)); CHECK_HIP(hipFree(d_v)); CHECK_HIP(hipFree(d_out));
+
+            const float scale = 1.0f / std::sqrt((float)head_dim);
+            for (int h = 0; h < n_heads; ++h) {
+                for (int qi = 0; qi < S; ++qi) {
+                    std::vector<float> sc((size_t)S);
+                    float mx = -1e30f;
+                    for (int ki = 0; ki < S; ++ki) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < head_dim; ++d) {
+                            dot += h_q[(size_t)qi * D + h * head_dim + d] * h_k[(size_t)ki * D + h * head_dim + d];
+                        }
+                        sc[(size_t)ki] = dot * scale;
+                        if (sc[(size_t)ki] > mx) mx = sc[(size_t)ki];
+                    }
+                    float lsum = 0.0f;
+                    for (int ki = 0; ki < S; ++ki) {
+                        sc[(size_t)ki] = std::exp(sc[(size_t)ki] - mx);
+                        lsum += sc[(size_t)ki];
+                    }
+                    for (int d = 0; d < head_dim; ++d) {
+                        float acc = 0.0f;
+                        for (int ki = 0; ki < S; ++ki) {
+                            acc += (sc[(size_t)ki] / lsum) * h_v[(size_t)ki * D + h * head_dim + d];
+                        }
+                        ref[(size_t)qi * D + h * head_dim + d] = acc;
+                    }
+                }
+            }
+            char label[64];
+            snprintf(label, sizeof(label), "ds_vision_bidir_attn_fallback_hd%d", head_dim);
+            check_close(label, h_out, ref, 1e-4f, 1e-4f);
+        }
+    }
+
+    {
+        const int M = 11, inter = 128;
+        std::vector<float> h_g((size_t)M * inter), h_u((size_t)M * inter), h_w1((size_t)M * 2 * inter);
+        std::vector<float> ref((size_t)M * inter);
+        for (int m = 0; m < M; ++m) {
+            for (int d = 0; d < inter; ++d) {
+                float g = 1.5f * std::sin(0.03f * (float)(m * inter + d));
+                float u = 0.8f * std::cos(0.02f * (float)(m * inter + d));
+                h_g[(size_t)m * inter + d] = g;
+                h_u[(size_t)m * inter + d] = u;
+                h_w1[(size_t)m * 2 * inter + d] = g;
+                h_w1[(size_t)m * 2 * inter + inter + d] = u;
+                ref[(size_t)m * inter + d] = (g / (1.0f + std::exp(-g))) * u;
+            }
+        }
+        float *d_g = nullptr, *d_u = nullptr, *d_w1 = nullptr, *d_out = nullptr;
+        CHECK_HIP(hipMalloc(&d_g, h_g.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_u, h_u.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_w1, h_w1.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out, ref.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_g, h_g.data(), h_g.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_u, h_u.data(), h_u.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_w1, h_w1.data(), h_w1.size() * sizeof(float), hipMemcpyHostToDevice));
+        const int blocks = ((M * inter) + 255) / 256;
+        ink::rocm_ds_vision::ds_vision_swiglu_kernel<<<blocks, 256>>>(d_g, d_u, d_out, (int64_t)M * inter);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_split(ref.size()), got_fused(ref.size());
+        CHECK_HIP(hipMemcpy(got_split.data(), d_out, got_split.size() * sizeof(float), hipMemcpyDeviceToHost));
+        ink::rocm_ds_vision::ds_vision_fused_swiglu_kernel<<<blocks, 256>>>(d_w1, d_out, M, inter);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(got_fused.data(), d_out, got_fused.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_swiglu", got_split, ref, 1e-5f, 1e-5f);
+        check_close("ds_vision_fused_swiglu", got_fused, ref, 1e-5f, 1e-5f);
+        CHECK_HIP(hipFree(d_g)); CHECK_HIP(hipFree(d_u)); CHECK_HIP(hipFree(d_w1)); CHECK_HIP(hipFree(d_out));
+    }
+
+    {
+        const int n_vit_h = 7, n_vit_w = 8, r = 3, D = 32;
+        const int n_llm_h = (n_vit_h + r - 1) / r;
+        const int n_llm_w = (n_vit_w + r - 1) / r;
+        const int M_llm = n_llm_h * n_llm_w;
+        const int rr = r * r;
+        const int out_dim = D * rr;
+        std::vector<float> h_x((size_t)n_vit_h * n_vit_w * D), ref((size_t)M_llm * out_dim, 0.0f);
+        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.01f * (float)(i + 1);
+        for (int mh = 0; mh < n_llm_h; ++mh) {
+            for (int mw = 0; mw < n_llm_w; ++mw) {
+                int mt = mh * n_llm_w + mw;
+                for (int c = 0; c < D; ++c) {
+                    for (int dy = 0; dy < r; ++dy) {
+                        for (int dx = 0; dx < r; ++dx) {
+                            int vy = mh * r + dy;
+                            int vx = mw * r + dx;
+                            float v = (vy < n_vit_h && vx < n_vit_w) ? h_x[(size_t)(vy * n_vit_w + vx) * D + c] : 0.0f;
+                            ref[(size_t)mt * out_dim + c * rr + dy * r + dx] = v;
+                        }
+                    }
+                }
+            }
+        }
+        float *d_x = nullptr, *d_out = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_out, ref.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_aligner_unfold_kernel<<<M_llm, 256>>>(
+            d_x, d_out, n_vit_h, n_vit_w, n_llm_h, n_llm_w, r, D);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got(ref.size());
+        CHECK_HIP(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_aligner_unfold", got, ref, 1e-6f, 1e-6f);
+        CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_out));
+    }
+
+    {
+        const int M = 12, N = 256;
+        std::vector<float> h_x((size_t)M * N), h_b((size_t)N), ref((size_t)M * N);
+        for (int i = 0; i < M * N; ++i) h_x[i] = 2.0f * std::sin(0.017f * (float)i);
+        for (int n = 0; n < N; ++n) h_b[n] = 0.25f * std::cos(0.05f * (float)n);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float v = h_x[(size_t)m * N + n] + h_b[n];
+                ref[(size_t)m * N + n] = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475244f));
+            }
+        }
+        float *d_x = nullptr, *d_b = nullptr;
+        CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_b, h_b.size() * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_bias_gelu_kernel<<<((M * N) + 255) / 256, 256>>>(d_x, d_b, M, N);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got(ref.size());
+        CHECK_HIP(hipMemcpy(got.data(), d_x, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_bias_gelu", got, ref, 1e-5f, 1e-5f);
+        CHECK_HIP(hipFree(d_x)); CHECK_HIP(hipFree(d_b));
+    }
+
+    {
+        const int n_llm_h = 2, n_llm_w = 3, text_D = 64;
+        const int M_llm = n_llm_h * n_llm_w;
+        const int span_rows = n_llm_h * (n_llm_w + 1) + 2;
+        std::vector<float> h_al((size_t)M_llm * text_D);
+        std::vector<float> h_start(text_D), h_nl(text_D), h_end(text_D);
+        for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = 0.5f * std::sin(0.03f * (float)i + 0.1f);
+        for (int d = 0; d < text_D; ++d) {
+            h_start[d] = 1.0f + 0.01f * (float)d;
+            h_nl[d] = -0.5f - 0.01f * (float)d;
+            h_end[d] = 2.0f + 0.01f * (float)d;
+        }
+        float *d_al = nullptr, *d_st = nullptr, *d_nl = nullptr, *d_en = nullptr;
+        uint16_t* d_span = nullptr;
+        CHECK_HIP(hipMalloc(&d_al, h_al.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_st, text_D * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_nl, text_D * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_en, text_D * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_span, (size_t)span_rows * text_D * sizeof(uint16_t)));
+        CHECK_HIP(hipMemcpy(d_al, h_al.data(), h_al.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_st, h_start.data(), text_D * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_nl, h_nl.data(), text_D * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_en, h_end.data(), text_D * sizeof(float), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_assemble_span_bf16_kernel<<<span_rows, 256>>>(
+            d_al, d_st, d_nl, d_en, d_span, n_llm_h, n_llm_w, text_D);
+
+        const int start_pos = 4, T = 8;
+        std::vector<int32_t> h_pos((size_t)span_rows);
+        for (int k = 0; k < span_rows; ++k) h_pos[k] = 2 + k;
+        std::vector<float> h_hidden((size_t)T * text_D, -7.0f);
+        std::vector<float> ref_hidden(h_hidden);
+        auto bf16_round = [](float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            u &= 0xFFFF0000u;
+            float out = 0.0f;
+            std::memcpy(&out, &u, sizeof(out));
+            return out;
+        };
+        for (int k = 0; k < span_rows; ++k) {
+            int pos = h_pos[k];
+            if (pos < start_pos || pos >= start_pos + T) continue;
+            const float* src = nullptr;
+            if (k == 0) src = h_start.data();
+            else if (k == span_rows - 1) src = h_end.data();
+            else {
+                int inner = k - 1;
+                int ri = inner / (n_llm_w + 1);
+                int ci = inner - ri * (n_llm_w + 1);
+                src = (ci == n_llm_w) ? h_nl.data() : (h_al.data() + (size_t)(ri * n_llm_w + ci) * text_D);
+            }
+            for (int d = 0; d < text_D; ++d) {
+                ref_hidden[(size_t)(pos - start_pos) * text_D + d] = bf16_round(src[d]);
+            }
+        }
+        float* d_hidden = nullptr;
+        int32_t* d_pos = nullptr;
+        CHECK_HIP(hipMalloc(&d_hidden, h_hidden.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_pos, h_pos.size() * sizeof(int32_t)));
+        CHECK_HIP(hipMemcpy(d_hidden, h_hidden.data(), h_hidden.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        ink::rocm_ds_vision::ds_vision_scatter_bf16_to_f32_kernel<<<span_rows, 256>>>(
+            d_hidden, d_span, d_pos, span_rows, start_pos, T, text_D);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<float> got_hidden(h_hidden.size());
+        CHECK_HIP(hipMemcpy(got_hidden.data(), d_hidden, got_hidden.size() * sizeof(float), hipMemcpyDeviceToHost));
+        check_close("ds_vision_assemble_and_scatter", got_hidden, ref_hidden, 1e-6f, 1e-6f);
+        CHECK_HIP(hipFree(d_al)); CHECK_HIP(hipFree(d_st)); CHECK_HIP(hipFree(d_nl)); CHECK_HIP(hipFree(d_en));
+        CHECK_HIP(hipFree(d_span)); CHECK_HIP(hipFree(d_hidden)); CHECK_HIP(hipFree(d_pos));
+    }
+
+    {
+        const uint32_t T = 2, E = 16, top_k = 2;
+        std::vector<float> h_logits((size_t)T * E, 0.0f);
+        std::vector<float> h_bias(E, 0.0f), h_bias_vl(E, 0.0f);
+        h_bias[3] = 5.0f;
+        h_bias[7] = 4.0f;
+        h_bias_vl[11] = 6.0f;
+        h_bias_vl[14] = 5.5f;
+        std::vector<uint8_t> h_mask = {0u, 1u};
+        float *d_logits = nullptr, *d_bias = nullptr, *d_bias_vl = nullptr, *d_w = nullptr;
+        int32_t* d_ids = nullptr;
+        uint8_t* d_mask = nullptr;
+        CHECK_HIP(hipMalloc(&d_logits, h_logits.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_bias, h_bias.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_bias_vl, h_bias_vl.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&d_mask, h_mask.size() * sizeof(uint8_t)));
+        CHECK_HIP(hipMalloc(&d_ids, (size_t)T * top_k * sizeof(int32_t)));
+        CHECK_HIP(hipMalloc(&d_w, (size_t)T * top_k * sizeof(float)));
+        CHECK_HIP(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_bias_vl, h_bias_vl.data(), h_bias_vl.size() * sizeof(float), hipMemcpyHostToDevice));
+        CHECK_HIP(hipMemcpy(d_mask, h_mask.data(), h_mask.size() * sizeof(uint8_t), hipMemcpyHostToDevice));
+        ink::rocm_ds41::launch_router_sqrtsoftplus_topk(
+            d_logits, d_bias, d_ids, d_w, T, E, top_k, 1u, 1.0f, nullptr, 1.0f, 0u, d_mask, d_bias_vl);
+        CHECK_HIP(hipDeviceSynchronize());
+        std::vector<int32_t> got_ids((size_t)T * top_k);
+        CHECK_HIP(hipMemcpy(got_ids.data(), d_ids, got_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        check_true("ds_vision_router_bias_vl_text_row", got_ids[0] == 3 && got_ids[1] == 7);
+        check_true("ds_vision_router_bias_vl_image_row", got_ids[2] == 11 && got_ids[3] == 14);
+        CHECK_HIP(hipFree(d_logits)); CHECK_HIP(hipFree(d_bias)); CHECK_HIP(hipFree(d_bias_vl));
+        CHECK_HIP(hipFree(d_mask)); CHECK_HIP(hipFree(d_ids)); CHECK_HIP(hipFree(d_w));
     }
 
     printf("=== Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

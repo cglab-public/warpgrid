@@ -1,0 +1,421 @@
+#pragma once
+#include "kernel_primitives.hiph"
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace ink {
+namespace rocm_ds_vision {
+
+__device__ __forceinline__ uint16_t ds_vis_f32_to_bf16_bits(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu)) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ float ds_vis_bf16_bits_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+__global__ void ds_vision_add_bias_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ bias,
+    int M, int N)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)M * N;
+    if (idx >= total || !bias) return;
+    int n = (int)(idx % N);
+    x[idx] += bias[n];
+}
+
+__global__ void ds_vision_add_bias_residual_kernel(
+    float* __restrict__ hidden,
+    const float* __restrict__ proj,
+    const float* __restrict__ bias,
+    int M, int D)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)M * D;
+    if (idx >= total) return;
+    int d = (int)(idx % D);
+    float b = bias ? bias[d] : 0.0f;
+    hidden[idx] += proj[idx] + b;
+}
+
+__global__ void ds_vision_rmsnorm_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int M, int D, float eps)
+{
+    int row = (int)blockIdx.x;
+    if (row >= M) return;
+    const float* xr = x + (int64_t)row * D;
+    float* yr = out + (int64_t)row * D;
+
+    float sum_sq = 0.0f;
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        float v = xr[d];
+        sum_sq += v * v;
+    }
+    __shared__ float sm[32];
+    float total_sq = wg_block_reduce_sum_down(sum_sq, sm);
+    float inv = rsqrtf(total_sq / (float)D + eps);
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        yr[d] = xr[d] * inv * w[d];
+    }
+}
+
+__global__ void ds_vision_split_qkv_add_bias_kernel(
+    const float* __restrict__ qkv,
+    const float* __restrict__ bias,
+    float* __restrict__ Q,
+    float* __restrict__ K,
+    float* __restrict__ V,
+    int S, int D)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)S * D;
+    if (idx >= total) return;
+    int s = (int)(idx / D);
+    int d = (int)(idx - (int64_t)s * D);
+    const float* src = qkv + (int64_t)s * (3 * D);
+    float bq = bias ? bias[d] : 0.0f;
+    float bk = bias ? bias[D + d] : 0.0f;
+    float bv = bias ? bias[2 * D + d] : 0.0f;
+    Q[idx] = src[d] + bq;
+    K[idx] = src[D + d] + bk;
+    V[idx] = src[2 * D + d] + bv;
+}
+
+__global__ void ds_vision_2d_rope_kernel(
+    float* __restrict__ Q,
+    float* __restrict__ K,
+    int n_vit_h, int n_vit_w,
+    int n_heads, int head_dim, float rope_theta)
+{
+    int s = (int)blockIdx.y;
+    int h = (int)blockIdx.x;
+    int i = (int)threadIdx.x;
+    int half = head_dim >> 1;
+    int S = n_vit_h * n_vit_w;
+    if (s >= S || h >= n_heads || i >= half) return;
+
+    int py = s / n_vit_w;
+    int px = s - py * n_vit_w;
+    int quarter = half >> 1;
+    bool is_w = (i >= quarter);
+    int f_idx = is_w ? (i - quarter) : i;
+    float pos = is_w ? (float)px : (float)py;
+    float inv_freq = exp2f(-log2f(rope_theta) * (float)(2 * f_idx) / (float)half);
+    float ang = pos * inv_freq;
+    float sin_v, cos_v;
+    sincosf(ang, &sin_v, &cos_v);
+
+    int D = n_heads * head_dim;
+    int64_t base = (int64_t)s * D + h * head_dim;
+    float q1 = Q[base + i];
+    float q2 = Q[base + i + half];
+    Q[base + i] = q1 * cos_v - q2 * sin_v;
+    Q[base + i + half] = q2 * cos_v + q1 * sin_v;
+
+    float k1 = K[base + i];
+    float k2 = K[base + i + half];
+    K[base + i] = k1 * cos_v - k2 * sin_v;
+    K[base + i + half] = k2 * cos_v + k1 * sin_v;
+}
+
+__global__ void ds_vision_bidir_attn_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ out,
+    int S, int n_heads, int head_dim)
+{
+    int h = (int)blockIdx.x;
+    int qi = (int)blockIdx.y;
+    int d = (int)threadIdx.x;
+    if (h >= n_heads || qi >= S) return;
+
+    int D = n_heads * head_dim;
+    bool active_d = (d < head_dim);
+    float qv = active_d ? Q[(int64_t)qi * D + h * head_dim + d] : 0.0f;
+    float scale = rsqrtf((float)head_dim);
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float acc = 0.0f;
+
+    __shared__ float sm_w[32];
+
+    for (int ki = 0; ki < S; ++ki) {
+        float kv = active_d ? K[(int64_t)ki * D + h * head_dim + d] : 0.0f;
+        float dot = wg_block_reduce_sum_xor(qv * kv, sm_w) * scale;
+        float m_new = fmaxf(m_val, dot);
+        float alpha = expf(m_val - m_new);
+        float p = expf(dot - m_new);
+        float vv = active_d ? V[(int64_t)ki * D + h * head_dim + d] : 0.0f;
+        acc = acc * alpha + p * vv;
+        l_val = l_val * alpha + p;
+        m_val = m_new;
+    }
+    if (active_d) {
+        out[(int64_t)qi * D + h * head_dim + d] = acc / l_val;
+    }
+}
+
+__global__ void ds_vision_bidir_attn_tiled_kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ out,
+    int S, int n_heads, int head_dim)
+{
+    constexpr int kQueryTile = 64;
+    constexpr int kKeyTile = 64;
+    constexpr int kHeadDim = 64;
+    constexpr int kMaxQPerWave = 16;
+    if (head_dim != kHeadDim) return;
+
+    const int h = (int)blockIdx.x;
+    if (h >= n_heads) return;
+
+    const int ws = warpSize;
+    const int lane = (int)threadIdx.x & (ws - 1);
+    const int wave = (int)threadIdx.x / ws;
+    const int n_waves = (int)blockDim.x / ws;
+    const int q_per_wave = kQueryTile / n_waves;
+    if (ws > kHeadDim || q_per_wave > kMaxQPerWave) return;
+
+    const bool two_elems = (ws < kHeadDim);
+    const int D = n_heads * head_dim;
+    const int q_base = (int)blockIdx.y * kQueryTile + wave * q_per_wave;
+    const int h_off = h * kHeadDim;
+
+    __shared__ float sK[kKeyTile * kHeadDim];
+    __shared__ float sV[kKeyTile * kHeadDim];
+
+    float q0[kMaxQPerWave], q1[kMaxQPerWave];
+    float acc0[kMaxQPerWave], acc1[kMaxQPerWave];
+    float m[kMaxQPerWave], l[kMaxQPerWave];
+    for (int r = 0; r < q_per_wave; ++r) {
+        const int qi = q_base + r;
+        q0[r] = 0.0f;
+        q1[r] = 0.0f;
+        if (qi < S) {
+            const float* qp = Q + (int64_t)qi * D + h_off;
+            q0[r] = qp[lane];
+            if (two_elems) q1[r] = qp[lane + ws];
+        }
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        m[r] = -1e30f;
+        l[r] = 0.0f;
+    }
+
+    const float scale = rsqrtf((float)kHeadDim);
+    for (int kt = 0; kt < S; kt += kKeyTile) {
+        int rows = S - kt;
+        if (rows > kKeyTile) rows = kKeyTile;
+        constexpr int kVecsPerRow = kHeadDim / 4;
+        const int tile_vecs = rows * kVecsPerRow;
+        for (int idx = (int)threadIdx.x; idx < tile_vecs; idx += (int)blockDim.x) {
+            const int r = idx / kVecsPerRow;
+            const int d = (idx % kVecsPerRow) * 4;
+            const int64_t src = (int64_t)(kt + r) * D + h_off + d;
+            const float4 kv = *reinterpret_cast<const float4*>(K + src);
+            const float4 vv = *reinterpret_cast<const float4*>(V + src);
+            const int dst = r * kHeadDim + d;
+            sK[dst] = kv.x;
+            sK[dst + 1] = kv.y;
+            sK[dst + 2] = kv.z;
+            sK[dst + 3] = kv.w;
+            sV[dst] = vv.x;
+            sV[dst + 1] = vv.y;
+            sV[dst + 2] = vv.z;
+            sV[dst + 3] = vv.w;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < rows; ++j) {
+            const int jk = j * kHeadDim;
+            const float k0 = sK[jk + lane];
+            const float k1 = two_elems ? sK[jk + lane + ws] : 0.0f;
+            const float v0 = sV[jk + lane];
+            const float v1 = two_elems ? sV[jk + lane + ws] : 0.0f;
+            for (int r = 0; r < q_per_wave; ++r) {
+                if (q_base + r >= S) continue;
+                float dot = q0[r] * k0 + (two_elems ? (q1[r] * k1) : 0.0f);
+                dot = wg_wave_reduce_sum_xor(dot) * scale;
+                const float m_new = fmaxf(m[r], dot);
+                const float alpha = expf(m[r] - m_new);
+                const float p = expf(dot - m_new);
+                acc0[r] = acc0[r] * alpha + p * v0;
+                if (two_elems) acc1[r] = acc1[r] * alpha + p * v1;
+                l[r] = l[r] * alpha + p;
+                m[r] = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int r = 0; r < q_per_wave; ++r) {
+        const int qi = q_base + r;
+        if (qi < S) {
+            const float inv = 1.0f / l[r];
+            float* op = out + (int64_t)qi * D + h_off;
+            op[lane] = acc0[r] * inv;
+            if (two_elems) op[lane + ws] = acc1[r] * inv;
+        }
+    }
+}
+
+inline void launch_ds_vision_bidir_attn(
+    const float* Q,
+    const float* K,
+    const float* V,
+    float* out,
+    int S, int n_heads, int head_dim,
+    hipStream_t stream)
+{
+    if (S <= 0 || n_heads <= 0 || head_dim <= 0) return;
+    if (head_dim == 64) {
+        const int q_tiles = (S + 63) / 64;
+        ds_vision_bidir_attn_tiled_kernel<<<dim3(n_heads, q_tiles), 256, 0, stream>>>(
+            Q, K, V, out, S, n_heads, head_dim);
+    } else {
+        const int threads = std::min(1024, ((head_dim + 63) / 64) * 64);
+        ds_vision_bidir_attn_kernel<<<dim3(n_heads, S), threads, 0, stream>>>(
+            Q, K, V, out, S, n_heads, head_dim);
+    }
+}
+
+__global__ void ds_vision_swiglu_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int64_t total)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float g = gate[idx];
+    float silu_g = g / (1.0f + expf(-g));
+    out[idx] = silu_g * up[idx];
+}
+
+__global__ void ds_vision_fused_swiglu_kernel(
+    const float* __restrict__ w1_out,
+    float* __restrict__ out,
+    int M, int inter)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)M * inter;
+    if (idx >= total) return;
+    int m = (int)(idx / inter);
+    int d = (int)(idx - (int64_t)m * inter);
+    const float* row = w1_out + (int64_t)m * (2 * inter);
+    float g = row[d];
+    float u = row[inter + d];
+    out[idx] = (g / (1.0f + expf(-g))) * u;
+}
+
+__global__ void ds_vision_aligner_unfold_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_vit_h, int n_vit_w,
+    int n_llm_h, int n_llm_w,
+    int r, int D)
+{
+    int mt = (int)blockIdx.x;
+    int total_m = n_llm_h * n_llm_w;
+    if (mt >= total_m) return;
+    int mh = mt / n_llm_w;
+    int mw = mt - mh * n_llm_w;
+    int rr = r * r;
+    int out_dim = D * rr;
+    float* dst = out + (int64_t)mt * out_dim;
+
+    for (int idx = (int)threadIdx.x; idx < out_dim; idx += (int)blockDim.x) {
+        int c = idx / rr;
+        int sub = idx - c * rr;
+        int dy = sub / r;
+        int dx = sub - dy * r;
+        int vy = mh * r + dy;
+        int vx = mw * r + dx;
+        float v = 0.0f;
+        if (vy < n_vit_h && vx < n_vit_w) {
+            v = x[(int64_t)(vy * n_vit_w + vx) * D + c];
+        }
+        dst[idx] = v;
+    }
+}
+
+__global__ void ds_vision_bias_gelu_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ bias,
+    int M, int N)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)M * N;
+    if (idx >= total) return;
+    int n = (int)(idx % N);
+    float v = x[idx] + (bias ? bias[n] : 0.0f);
+    x[idx] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
+}
+
+__global__ void ds_vision_assemble_span_bf16_kernel(
+    const float* __restrict__ aligner_out,
+    const float* __restrict__ img_start,
+    const float* __restrict__ img_newline,
+    const float* __restrict__ img_end,
+    uint16_t* __restrict__ out_bf16,
+    int n_llm_h, int n_llm_w, int text_D)
+{
+    int row = (int)blockIdx.x;
+    int total_rows = n_llm_h * (n_llm_w + 1) + 2;
+    if (row >= total_rows) return;
+
+    const float* src = nullptr;
+    if (row == 0) {
+        src = img_start;
+    } else if (row == total_rows - 1) {
+        src = img_end;
+    } else {
+        int inner = row - 1;
+        int r_idx = inner / (n_llm_w + 1);
+        int c_idx = inner - r_idx * (n_llm_w + 1);
+        if (c_idx == n_llm_w) {
+            src = img_newline;
+        } else {
+            src = aligner_out + (int64_t)(r_idx * n_llm_w + c_idx) * text_D;
+        }
+    }
+
+    uint16_t* dst = out_bf16 + (int64_t)row * text_D;
+    for (int d = (int)threadIdx.x; d < text_D; d += (int)blockDim.x) {
+        dst[d] = ds_vis_f32_to_bf16_bits(src[d]);
+    }
+}
+
+__global__ void ds_vision_scatter_bf16_to_f32_kernel(
+    float* __restrict__ b_hidden,
+    const uint16_t* __restrict__ slot_embeds_bf16,
+    const int32_t* __restrict__ slot_positions,
+    int n_img_toks, int start_pos, int T, int text_D)
+{
+    int k = (int)blockIdx.x;
+    if (k >= n_img_toks) return;
+    int pos = slot_positions[k];
+    if (pos < start_pos || pos >= start_pos + T) return;
+    int t = pos - start_pos;
+    const uint16_t* src = slot_embeds_bf16 + (int64_t)k * text_D;
+    float* dst = b_hidden + (int64_t)t * text_D;
+    for (int d = (int)threadIdx.x; d < text_D; d += (int)blockDim.x) {
+        dst[d] = ds_vis_bf16_bits_to_f32(src[d]);
+    }
+}
+
+}
+}
