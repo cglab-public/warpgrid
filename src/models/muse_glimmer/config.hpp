@@ -456,6 +456,15 @@ inline constexpr bool muse_glimmer_rocm_use_cdna_mfma_nvfp4(int M, int N, int K,
     return is_cdna_mfma && M >= 2 && M <= 64 && N > 0 && K > 0 && (K & 31) == 0;
 }
 
+inline constexpr int muse_glimmer_rocm_default_max_chunk(
+    int current_max_batch, bool max_chunk_explicit, bool is_cdna_large_vram, uint64_t total_global_mem) {
+    if (!max_chunk_explicit && current_max_batch == 2048 && is_cdna_large_vram &&
+        total_global_mem >= (96ull << 30)) {
+        return 4096;
+    }
+    return current_max_batch;
+}
+
 inline constexpr bool muse_glimmer_rocm_sampled_verify_gpu_eligible(int L, float min_p) {
     return L >= 1 && L <= kSampledVerifyMaxRows && min_p <= 0.0f;
 }

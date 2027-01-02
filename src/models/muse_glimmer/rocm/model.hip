@@ -394,11 +394,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     MG_CHECK_HIP(hipGetDevice(&dev));
     hipDeviceProp_t prop{};
     MG_CHECK_HIP(hipGetDeviceProperties(&prop, dev));
-    if (!max_chunk_explicit && max_batch_tokens == 2048 &&
-        std::strncmp(prop.gcnArchName, "gfx950", 6) == 0 &&
-        prop.totalGlobalMem >= (96ull << 30)) {
-        max_batch_tokens = 4096;
-    }
+    const bool is_cdna_large_vram =
+        std::strncmp(prop.gcnArchName, "gfx950", 6) == 0 ||
+        std::strncmp(prop.gcnArchName, "gfx942", 6) == 0;
+    max_batch_tokens = muse_glimmer_rocm_default_max_chunk(
+        max_batch_tokens, max_chunk_explicit, is_cdna_large_vram, prop.totalGlobalMem);
     gpu_name_ = prop.name;
     vram_total_mib_ = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
     unified_memory_ = (prop.integrated != 0);
