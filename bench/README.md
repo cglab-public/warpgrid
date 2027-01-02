@@ -171,3 +171,113 @@ Unsupported layers retain per-slot projections. The BF16 packing flag applies
 only to exact mode. Check the shutdown counter `nvfp4_layers` and compare
 quality separately. The CUDA model test measures logit drift and checks
 isolation by changing one sequence while holding the second fixed.
+
+## Coding quality under concurrent load with gBench
+
+For real programming questions use gBench's LiveCodeBench suite. Run the
+client with a matching tokenizer, the dataset available and gBench's code
+sandbox enabled. Use a trusted, isolated sandbox for generated programs.
+The example targets a dedicated server with 16 slots and reasoning off.
+Use a fresh output directory. Keep the full traces private.
+
+```sh
+set -eu
+export GBENCH_LCB_VERSION=release_v6 GBENCH_LCB_TEMPERATURE=0.2
+export GBENCH_LCB_INCLUDE_TEST_GEN=1 GBENCH_LCB_INCLUDE_SELF_REPAIR=0
+out=$(mktemp -d)
+for n in 4 16; do
+  gbench --evals-only --remote-endpoint http://127.0.0.1:8888/v1 \
+    --models muse --tokenizer "$TOKENIZER_DIR" --evals lcb --eval-limit 6 \
+    --max-output-tokens 2000 --eval-concurrency "$n" --sandboxes "$n" \
+    --results-dir "$out/c$n"
+done
+python3 -m bench.compare_muse_lcb "$out"/c4/*/eval_lcb_*.json "$out"/c16/*/eval_lcb_*.json
+```
+
+Use gBench with full sample traces and an eval limit plan. The check pairs
+question keys, messages and attempt numbers independently of completion
+order. It fails on missing attempts or mismatched inputs. A zero exit means
+the reports paired successfully. Inspect gBench's scores for **each** scenario
+and the number of truncated responses, even on successful runs. This small
+pilot uses two questions per scenario and ten draws per question. The 60
+draws are not 60 independent problems. Concurrency is a client limit. Duration
+includes transport and grading. Cache state, stochastic decoding and request
+order can affect results. For performance comparisons restart and warm the
+server identically and repeat in reverse order.
+
+The synthetic workloads below isolate cache behavior and request scheduling.
+They do not measure programming skill.
+
+## Concurrent developer replay
+
+Run against an idle Muse-Glimmer server with at least as many slots as clients.
+This optional diagnostic uses independent synthetic issue histories. The existing
+`bench_muse_sessions.py` benchmark covers staggered sessions with a shared prefix.
+
+```sh
+python3 -m bench.bench_muse_developers --model muse --developers 4 \
+  --base-url http://127.0.0.1:8888 --lines 128 --extra-lines 64 > replay.json
+```
+
+Each developer reads a ticket, requests a one-line fix after additional CI logs,
+then replays the original request byte for byte. All clients start each phase
+together and wait for the slowest response before the next phase. Set the model
+name to the served ID. Increase both line counts for long-context tests and
+check actual prompt lengths in the report against the server context limit.
+Use a fresh server for each cold comparison and keep the seed, client count,
+model, cache settings and generation budget fixed across runs.
+
+The command uses greedy decoding with reasoning disabled. A successful run
+requires overlapping requests from all clients in each phase, exact answers
+after stripping outer whitespace, normal stops and complete usage counters.
+Generated code is compared as text. Cache hits are observations, never required.
+The process exits nonzero on failure. A matching answer alone cannot certify KV
+or logit parity. A server may batch fewer requests than the client peak.
+
+Each phase reports output tokens per second over the entire wave, token-weighted
+prefix reuse, p95 latency and time to first visible content in seconds. The
+latter excludes empty responses, counted separately via `visible`. p95 uses
+nearest rank and equals the maximum for fewer than 20 clients. Row timestamps
+use the client's monotonic clock. The largest interval between nonempty stream
+deltas (`max_sse_gap_s`) includes reasoning and may span multiple tokens.
+
+### Staggered developer capacity sweep
+
+Run this client against a dedicated Muse-Glimmer server. The following example
+sets illustrative per-stage budgets of 5 s for first visible text and 45 s for
+the full response. Choose budgets before collecting results.
+
+```sh
+python3 -m bench.bench_muse_capacity --model muse --levels 1 4 8 16 \
+  --stagger 0.25 --cycles 2 --seconds 60 --functions 24 --max-tokens 1024 \
+  --ttft-slo 5 --latency-slo 45 --energy-gpu 0 > capacity.json
+```
+
+Each closed-loop client starts after its own stagger delay. It completes at
+least the specified number of cycles and runs for at least the requested
+seconds, finishing the last cycle. A cycle reads a private issue, asks for a
+series of threshold functions, returns a local CI result in the conversation,
+then replays the first prompt. Histories rotate through 1x, 2x and 3x
+`--lines` per client and cycle. Increase `--functions` and `--max-tokens`
+together for longer output. Check actual lengths in the JSON. Keep room for
+all turns within the context window. The timeout is a socket timeout.
+
+The local test tool recognizes a literal `run_tests()` on the last line. It
+checks the restricted function syntax and tests each extracted threshold at
+the boundary and on both sides. It never imports or runs model code. A
+simulated delay of up to `--pause` seconds precedes CI feedback. This is a
+text-based tool protocol, independent of native tool calling.
+
+`--energy-gpu` requires Linux NVML on the same host as the server and takes
+a **physical** device index. Omit it on remote clients. The device counter
+includes idle time and other GPU activity across the entire level, including
+stagger and pauses. Missing or non-increasing requested counters abort the
+sweep. If a level fails to complete, the report retains earlier levels and
+marks the failed level incomplete. Without metering the energy fields are null.
+
+`highest_passing_level` stops at the first missed level. Each level requires
+all client requests to overlap at least once, correct answers and tests, and
+both p95 budgets met in every stage. A miss exits nonzero and is retained in
+the JSON. Levels share a server and may reuse prefixes. The result describes
+the sampled bursts and durations only. Inspect the actual overlap, generation
+lengths, cache fraction and pauses before interpreting it as sustained load.

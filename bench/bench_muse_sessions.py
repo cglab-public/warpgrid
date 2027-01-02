@@ -65,10 +65,12 @@ def post_chat_sync(
     max_tokens: int,
     temp: float,
     timeout: float = 300.0,
+    *,
+    checked: bool = False,
 ) -> dict:
     """Send one streaming chat completion request and return latency and usage statistics."""
     api_base = normalize_base_url(base_url)
-    payload = json.dumps({
+    body = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
@@ -77,7 +79,11 @@ def post_chat_sync(
         "top_k": 64,
         "stream": True,
         "stream_options": {"include_usage": True},
-    }).encode("utf-8")
+    }
+    if checked:
+        # Keep the system prefix stable across output budgets.
+        body["reasoning_effort"] = "none"
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"{api_base}/chat/completions",
         data=payload,
@@ -87,47 +93,82 @@ def post_chat_sync(
     ttft = None
     content_parts: list[str] = []
     usage: dict = {}
+    visible_ttft = finish = previous = max_gap = None
+    looped = False
     saw_done = False
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw in resp:
-            line = raw.decode("utf-8", errors="ignore").strip()
-            if not line.startswith("data: "):
+            line = raw.decode("utf-8", errors="strict" if checked else "ignore").strip()
+            if not line.startswith("data:"):
                 continue
-            data = line[6:]
+            data = line[5:].lstrip(" ")
             if data == "[DONE]":
                 saw_done = True
                 break
             chunk = json.loads(data)
             if chunk.get("error"):
                 raise RuntimeError(f"SSE error response: {chunk['error']}")
+            if checked and chunk.get("usage") is not None:
+                if not isinstance(chunk["usage"], dict) or not chunk["usage"]:
+                    raise RuntimeError("Malformed SSE usage")
+                if usage and chunk["usage"] != usage:
+                    raise RuntimeError("Conflicting SSE usage")
             if chunk.get("usage"):
                 usage = chunk["usage"]
+            looped |= bool(chunk.get("warpgrid_loop"))
             choices = chunk.get("choices") or []
             if choices:
+                if checked and (len(choices) != 1 or finish is not None):
+                    raise RuntimeError("Unexpected SSE choice or content after finish")
                 delta = choices[0].get("delta") or {}
                 tok_txt = (
                     (delta.get("content") or "")
                     + (delta.get("reasoning_content") or "")
                     + (delta.get("reasoning") or "")
                 )
-                if tok_txt and ttft is None:
-                    ttft = time.monotonic() - t0
+                choice = choices[0]
+                looped |= bool(choice.get("warpgrid_loop") or delta.get("warpgrid_loop"))
+                finish = choice.get("finish_reason") or finish
+                if tok_txt:
+                    now = time.monotonic()
+                    if ttft is None:
+                        ttft = now - t0
+                    if previous is not None:
+                        max_gap = max(max_gap or 0.0, now - previous)
+                    previous = now
+                    if (delta.get("content") or "").strip() and visible_ttft is None:
+                        visible_ttft = now - t0
                 if delta.get("content"):
                     content_parts.append(delta["content"])
     if not saw_done:
         raise RuntimeError("Incomplete SSE stream: missing [DONE] terminator")
     if not usage or "completion_tokens" not in usage:
         raise RuntimeError("Incomplete SSE stream: missing usage payload")
-    wall = time.monotonic() - t0
-    if ttft is None:
+    end = time.monotonic()
+    wall = end - t0
+    if checked:
+        prompt = usage.get("prompt_tokens")
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        generated = usage["completion_tokens"]
+        total = usage.get("total_tokens")
+        if (not all(type(n) is int for n in (prompt, cached, generated, total))
+                or total != prompt + generated
+                or not 0 <= cached <= prompt or prompt == 0 or not 0 < generated <= max_tokens):
+            raise RuntimeError("Invalid or incomplete token accounting")
+    elif ttft is None:
         ttft = wall
     return {
+        **({"start": t0, "end": end} if checked else {}),
         "wall": wall,
         "ttft": ttft,
         "prompt_tokens": usage.get("prompt_tokens", 0),
         "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
         "completion_tokens": usage.get("completion_tokens", 0),
         "text": "".join(content_parts),
+        "visible_ttft": visible_ttft,
+        "max_gap": max_gap,
+        "finish": finish,
+        "looped": looped,
     }
 
 
