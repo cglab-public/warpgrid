@@ -1494,13 +1494,28 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_gate_up_cdna(
     uint32_t count = (uint32_t)tile_count[tidx];
     if (count == 0u) return;
 
-    constexpr int NM = TILE_M / 16;
     const uint32_t tid = threadIdx.x;
     const uint32_t sw = tid >> 5;
     const uint32_t lane32 = tid & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(
+        is_up ? (up_trellis_base + (size_t)le * up_stride_bytes)
+              : (gate_trellis_base + (size_t)le * gate_stride_bytes));
+    const uint16_t* svh = (is_up ? up_svh_base : gate_svh_base) + (size_t)le * N;
+    const uint16_t* xh = is_up ? xh_u : xh_g;
+    float* y_out = is_up ? up_out : gate_out;
+
+    if (count <= 8u) {
+        __shared__ float smem_y[512];
+        moe_grouped_active_body<BITS_X2, false>(
+            xh, sorted_slots, trellis, svh, y_out, smem_y,
+            start, count, n_blk, sw, lane32, N, K, n_major, 0.0f);
+        return;
+    }
+
+    constexpr int NM = TILE_M / 16;
     const uint32_t w64 = tid >> 6;
     const uint32_t lane64 = tid & 63u;
-    const uint32_t n_blk = blockIdx.x;
 
     const uint32_t tiles_k = K >> 4;
     const uint32_t tiles_n = N >> 4;
@@ -1510,15 +1525,11 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_gate_up_cdna(
     typename Exl3TrellisDecoder<BITS_X2>::Plan plan(lane32);
     constexpr size_t kTileWords = Exl3TrellisDecoder<BITS_X2>::kTileWords;
     const size_t stride_words = (n_major ? 8ull : (size_t)tiles_n) * kTileWords;
-    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(
-        is_up ? (up_trellis_base + (size_t)le * up_stride_bytes)
-              : (gate_trellis_base + (size_t)le * gate_stride_bytes));
     const uint32_t* tile_ptr = trellis + rocm_quant::tile16_f16_tile_index(
         n_blk, sw, tn_dec, 0u, tiles_k, tiles_n, n_major) * kTileWords;
 
     const uint32_t m_row = lane64 & 15u;
     const uint32_t k_grp = (lane64 >> 4) * 4u;
-    const uint16_t* xh = is_up ? xh_u : xh_g;
 
     const uint16_t* a_ptr[NM];
     #pragma unroll
@@ -1570,8 +1581,6 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_gate_up_cdna(
     }
 
     __shared__ float sm_y[16][128];
-    const uint16_t* svh = (is_up ? up_svh_base : gate_svh_base) + (size_t)le * N;
-    float* y_out = is_up ? up_out : gate_out;
     const uint32_t n_col = lane64 & 15u;
     const uint32_t c_row0 = (lane64 >> 4) * 4u;
     for (int im = 0; im < NM; ++im) {
@@ -1645,13 +1654,24 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_down_cdna(
     uint32_t count = (uint32_t)tile_count[tidx];
     if (count == 0u) return;
 
-    constexpr int NM = TILE_M / 16;
     const uint32_t tid = threadIdx.x;
     const uint32_t sw = tid >> 5;
     const uint32_t lane32 = tid & 31u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)le * expert_stride_bytes);
+    const uint16_t* svh = svh_base + (size_t)le * N;
+
+    if (count <= 8u) {
+        __shared__ float smem_y[512];
+        moe_grouped_active_body<BITS_X2, false>(
+            xh_f16, sorted_slots, trellis, svh, y_out, smem_y,
+            start, count, n_blk, sw, lane32, N, K, n_major, 0.0f);
+        return;
+    }
+
+    constexpr int NM = TILE_M / 16;
     const uint32_t w64 = tid >> 6;
     const uint32_t lane64 = tid & 63u;
-    const uint32_t n_blk = blockIdx.x;
 
     const uint32_t tiles_k = K >> 4;
     const uint32_t tiles_n = N >> 4;
@@ -1661,7 +1681,6 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_down_cdna(
     typename Exl3TrellisDecoder<BITS_X2>::Plan plan(lane32);
     constexpr size_t kTileWords = Exl3TrellisDecoder<BITS_X2>::kTileWords;
     const size_t stride_words = (n_major ? 8ull : (size_t)tiles_n) * kTileWords;
-    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(trellis_base + (size_t)le * expert_stride_bytes);
     const uint32_t* tile_ptr = trellis + rocm_quant::tile16_f16_tile_index(
         n_blk, sw, tn_dec, 0u, tiles_k, tiles_n, n_major) * kTileWords;
 
@@ -1718,7 +1737,6 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_down_cdna(
     }
 
     __shared__ float sm_y[16][128];
-    const uint16_t* svh = svh_base + (size_t)le * N;
     const uint32_t n_col = lane64 & 15u;
     const uint32_t c_row0 = (lane64 >> 4) * 4u;
     for (int im = 0; im < NM; ++im) {
@@ -1760,6 +1778,128 @@ __global__ __launch_bounds__(256) void k_exl3_moe_mfma_down_cdna(
         xh_f16, sorted_slots, trellis, svh, y_out, smem_y,
         start, count, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31u,
         N, K, n_major, 0.0f);
+#endif
+}
+
+template <int BITS_X2, int TILE_M, bool TO_BF16, bool BETA_ADD>
+__global__ __launch_bounds__(256) void k_exl3_dense_mfma_cdna(
+    const uint16_t* __restrict__ xh_f16,
+    const uint32_t* __restrict__ trellis,
+    const uint16_t* __restrict__ svh,
+    void* __restrict__ y_raw,
+    uint32_t M, uint32_t N, uint32_t K, bool n_major) {
+#if defined(__gfx950__) || defined(__gfx942__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx9_4_generic__)
+    using f16x4_t = _Float16 __attribute__((ext_vector_type(4)));
+    using f32x4_t = float __attribute__((ext_vector_type(4)));
+    constexpr int NM = TILE_M / 16;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sw = tid >> 5;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t w64 = tid >> 6;
+    const uint32_t lane64 = tid & 63u;
+    const uint32_t n_blk = blockIdx.x;
+    const uint32_t m_base = blockIdx.y * (uint32_t)TILE_M;
+    if (m_base >= M) return;
+
+    const uint32_t tiles_k = K >> 4;
+    const uint32_t tiles_n = N >> 4;
+    const uint32_t tn_dec = n_blk * 8u + sw;
+    const uint32_t r0 = (lane32 & 3u) * 2u;
+    const uint32_t c0 = lane32 >> 2u;
+    typename Exl3TrellisDecoder<BITS_X2>::Plan plan(lane32);
+    constexpr size_t kTileWords = Exl3TrellisDecoder<BITS_X2>::kTileWords;
+    const size_t stride_words = (n_major ? 8ull : (size_t)tiles_n) * kTileWords;
+    const uint32_t* tile_ptr = trellis + rocm_quant::tile16_f16_tile_index(
+        n_blk, sw, tn_dec, 0u, tiles_k, tiles_n, n_major) * kTileWords;
+
+    const uint32_t m_row = lane64 & 15u;
+    const uint32_t k_grp = (lane64 >> 4) * 4u;
+    const uint16_t* a_ptr[NM];
+    #pragma unroll
+    for (int im = 0; im < NM; ++im) {
+        uint32_t m = m_base + (uint32_t)(im * 16) + m_row;
+        a_ptr[im] = (m < M) ? (xh_f16 + (size_t)m * K + k_grp) : nullptr;
+    }
+
+    __shared__ uint16_t sm_b[8][16][18];
+    f32x4_t acc0[NM];
+    f32x4_t acc1[NM];
+    #pragma unroll
+    for (int im = 0; im < NM; ++im) {
+        acc0[im] = f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+        acc1[im] = f32x4_t{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    for (uint32_t tk = 0u; tk < tiles_k; ++tk) {
+        if (tn_dec < tiles_n) {
+            auto raw = plan.load_raw(tile_ptr, lane32);
+            __half2 h01, h23, h45, h67;
+            plan.decode_h2(raw, lane32, h01, h23, h45, h67);
+            *reinterpret_cast<uint32_t*>(&sm_b[sw][c0][r0]) = *reinterpret_cast<const uint32_t*>(&h01);
+            *reinterpret_cast<uint32_t*>(&sm_b[sw][c0][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h23);
+            *reinterpret_cast<uint32_t*>(&sm_b[sw][c0 + 8u][r0]) = *reinterpret_cast<const uint32_t*>(&h45);
+            *reinterpret_cast<uint32_t*>(&sm_b[sw][c0 + 8u][r0 + 8u]) = *reinterpret_cast<const uint32_t*>(&h67);
+        }
+        tile_ptr += stride_words;
+        __builtin_amdgcn_wave_barrier();
+
+        uint64_t b0_raw = *reinterpret_cast<const uint64_t*>(&sm_b[w64 * 2u + 0u][m_row][k_grp]);
+        uint64_t b1_raw = *reinterpret_cast<const uint64_t*>(&sm_b[w64 * 2u + 1u][m_row][k_grp]);
+        f16x4_t b0 = __builtin_bit_cast(f16x4_t, b0_raw);
+        f16x4_t b1 = __builtin_bit_cast(f16x4_t, b1_raw);
+        const uint32_t k_off = tk * 16u;
+        #pragma unroll
+        for (int im = 0; im < NM; ++im) {
+            uint64_t a_raw = a_ptr[im] ? *reinterpret_cast<const uint64_t*>(a_ptr[im] + k_off) : 0ull;
+            f16x4_t a = __builtin_bit_cast(f16x4_t, a_raw);
+            acc0[im] = __builtin_amdgcn_mfma_f32_16x16x16f16(a, b0, acc0[im], 0, 0, 0);
+            acc1[im] = __builtin_amdgcn_mfma_f32_16x16x16f16(a, b1, acc1[im], 0, 0, 0);
+        }
+    }
+
+    __shared__ float sm_y[16][128];
+    const uint32_t n_col = lane64 & 15u;
+    const uint32_t c_row0 = (lane64 >> 4) * 4u;
+    for (int im = 0; im < NM; ++im) {
+        if (m_base + (uint32_t)(im * 16) >= M) break;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sm_y[c_row0 + i][w64 * 32u + n_col] = acc0[im][i];
+            sm_y[c_row0 + i][w64 * 32u + 16u + n_col] = acc1[im][i];
+        }
+        __syncthreads();
+        for (uint32_t r = sw; r < 16u; r += 8u) {
+            uint32_t m = m_base + (uint32_t)(im * 16) + r;
+            uint32_t n0 = n_blk * 128u + lane32 * 4u;
+            if (m < M && n0 < N) {
+                float v0 = sm_y[r][lane32 * 4u + 0u];
+                float v1 = sm_y[r][lane32 * 4u + 1u];
+                float v2 = sm_y[r][lane32 * 4u + 2u];
+                float v3 = sm_y[r][lane32 * 4u + 3u];
+                subwarp_fwht128_f4(v0, v1, v2, v3, (int)lane32);
+                float4 sv = load_h4_as_f4(svh + n0);
+                v0 *= sv.x; v1 *= sv.y; v2 *= sv.z; v3 *= sv.w;
+                if constexpr (TO_BF16) {
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(y_raw) + (size_t)m * N + n0;
+                    if constexpr (BETA_ADD) {
+                        float4 prev = load_bf16_4_as_f4(dst);
+                        v0 += prev.x; v1 += prev.y; v2 += prev.z; v3 += prev.w;
+                    }
+                    store_f4_as_bf16_4(dst, v0, v1, v2, v3);
+                } else {
+                    float* dst = reinterpret_cast<float*>(y_raw) + (size_t)m * N + n0;
+                    if constexpr (BETA_ADD) {
+                        float4 prev = *reinterpret_cast<const float4*>(dst);
+                        v0 += prev.x; v1 += prev.y; v2 += prev.z; v3 += prev.w;
+                    }
+                    *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)xh_f16; (void)trellis; (void)svh; (void)y_raw; (void)M; (void)N; (void)K; (void)n_major;
 #endif
 }
 
@@ -4115,6 +4255,26 @@ static void exl3_gemv_from_xh_f16_impl(const uint16_t* xh_f16, const uint8_t* tr
     int dev = 0;
     auto& sc = get_scratch(&dev);
     uint32_t cu_count = sc.get_cu_count(dev);
+    if (!sc.is_gfx11_wmma(dev) && cu_count >= 128u && clamp_scale == 0.0f &&
+        M >= 9u && M <= 128u && (N & 127u) == 0u && (K & 127u) == 0u && (N >> 7) >= cu_count) {
+        const uint32_t* t32 = reinterpret_cast<const uint32_t*>(trellis);
+        dispatch_bits_x2(bits_x2, [&]<int BX2>() {
+            if (M <= 16u) {
+                dim3 g(N >> 7, 1u);
+                if (beta_add) k_exl3_dense_mfma_cdna<BX2, 16, TO_BF16, true><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+                else          k_exl3_dense_mfma_cdna<BX2, 16, TO_BF16, false><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+            } else if (M <= 32u) {
+                dim3 g(N >> 7, 1u);
+                if (beta_add) k_exl3_dense_mfma_cdna<BX2, 32, TO_BF16, true><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+                else          k_exl3_dense_mfma_cdna<BX2, 32, TO_BF16, false><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+            } else {
+                dim3 g(N >> 7, (M + 63u) >> 6);
+                if (beta_add) k_exl3_dense_mfma_cdna<BX2, 64, TO_BF16, true><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+                else          k_exl3_dense_mfma_cdna<BX2, 64, TO_BF16, false><<<g, 256u, 0, stream>>>(xh_f16, t32, svh_f16, y_raw, M, N, K, n_major);
+            }
+        });
+        return;
+    }
     if (M >= 16u || exl3_rocm_dense_use_gfx11_wmma(sc.is_gfx11_wmma(dev), M, N, K, cu_count)) {
         if constexpr (TO_BF16) {
             uint16_t* y_bf16 = reinterpret_cast<uint16_t*>(y_raw);

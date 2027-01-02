@@ -154,6 +154,20 @@ void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf
                                  float* out_logits, uint32_t V, uint32_t R, uint32_t V_w1,
                                  hipStream_t stream);
 
+void launch_dspark_mqa_sink_attn_batched(const float* q, const float* kv_rings_base, const float* kv_blk_all,
+                                         const float* sinks, float* out, uint32_t S, uint32_t B, uint32_t n_heads,
+                                         uint32_t head_dim, const int32_t* d_slots, const int32_t* d_anchor_pos,
+                                         uint32_t n_swa, float scale, hipStream_t stream);
+
+void launch_markov_bias_add_bf16_batched(const float* base_logits, const uint16_t* w1_bf16,
+                                         const uint16_t* w2_bf16, const int32_t* prev_tok_buf,
+                                         float* out_logits, uint32_t S, uint32_t B, uint32_t step_i,
+                                         uint32_t tok_stride, uint32_t V, uint32_t R, uint32_t V_w1,
+                                         hipStream_t stream);
+
+void launch_argmax_batch_strided(const float* logits, int32_t* out_toks, uint32_t S, uint32_t vocab_size,
+                                 uint32_t out_stride, uint32_t out_offset, hipStream_t stream);
+
 void launch_rope_partial_batched(float* x, const int32_t* d_pos, uint32_t N_tot,
                                  uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
                                  uint32_t n_rot, uint32_t inverse, float freq_base,

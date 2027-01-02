@@ -652,6 +652,110 @@ __global__ void k_comp_group_reduce(const float* __restrict__ raw_kv, const floa
     comp_kv_f16[(size_t)(start_comp + b) * head_dim + d] = f32_to_f16(out_v);
 }
 
+__device__ __forceinline__ void indexer_score_h32_d128_mfma_impl(
+    const float* __restrict__ qt, const uint16_t* __restrict__ comp_ik,
+    const float* __restrict__ wt, float* __restrict__ st,
+    uint32_t n_eligible, uint32_t n_write, float iw_scale) {
+#if defined(__gfx950__) || defined(__gfx942__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx9_4_generic__)
+    using f16x4_t = _Float16 __attribute__((ext_vector_type(4)));
+    using f32x4_t = float __attribute__((ext_vector_type(4)));
+    __shared__ uint16_t sm_q[32][132];
+    __shared__ float sm_w[32];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t idx = tid; idx < 32u * 128u; idx += 256u) {
+        uint32_t h = idx >> 7;
+        uint32_t d = idx & 127u;
+        sm_q[h][d] = f32_to_f16(qt[idx]);
+    }
+    if (tid < 32u) sm_w[tid] = wt[tid] * iw_scale;
+    __syncthreads();
+
+    const uint32_t w64 = tid >> 6;
+    const uint32_t lane64 = tid & 63u;
+    const uint32_t m_row = lane64 & 15u;
+    const uint32_t k_grp = (lane64 >> 4) * 4u;
+    const uint32_t n_col = lane64 & 15u;
+    const uint32_t c_row0 = (lane64 >> 4) * 4u;
+
+    for (uint32_t c_blk = blockIdx.x * 64u; c_blk < n_write; c_blk += gridDim.x * 64u) {
+        uint32_t c_base = c_blk + w64 * 16u;
+        uint32_t c_idx = c_base + n_col;
+        bool valid_c = (c_idx < n_eligible);
+        if (c_base < n_eligible) {
+            f32x4_t acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+            f32x4_t acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+            const uint16_t* k_row = valid_c ? (comp_ik + (size_t)c_idx * 128u + k_grp) : nullptr;
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
+                uint64_t b_raw = k_row ? *reinterpret_cast<const uint64_t*>(k_row + ks) : 0ull;
+                f16x4_t b = __builtin_bit_cast(f16x4_t, b_raw);
+                uint64_t a0_raw = *reinterpret_cast<const uint64_t*>(&sm_q[m_row][ks + k_grp]);
+                uint64_t a1_raw = *reinterpret_cast<const uint64_t*>(&sm_q[16u + m_row][ks + k_grp]);
+                f16x4_t a0 = __builtin_bit_cast(f16x4_t, a0_raw);
+                f16x4_t a1 = __builtin_bit_cast(f16x4_t, a1_raw);
+                acc0 = __builtin_amdgcn_mfma_f32_16x16x16f16(a0, b, acc0, 0, 0, 0);
+                acc1 = __builtin_amdgcn_mfma_f32_16x16x16f16(a1, b, acc1, 0, 0, 0);
+            }
+            float p = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                p = fmaf(sm_w[c_row0 + (uint32_t)i], fmaxf(acc0[i], 0.0f), p);
+                p = fmaf(sm_w[16u + c_row0 + (uint32_t)i], fmaxf(acc1[i], 0.0f), p);
+            }
+            p += __shfl_xor(p, 16, 64);
+            p += __shfl_xor(p, 32, 64);
+            if (lane64 < 16u && c_idx < n_write) {
+                st[c_idx] = valid_c ? p : -FLT_MAX;
+            }
+        } else if (lane64 < 16u && c_idx < n_write) {
+            st[c_idx] = -FLT_MAX;
+        }
+    }
+#else
+    (void)qt; (void)comp_ik; (void)wt; (void)st; (void)n_eligible; (void)n_write; (void)iw_scale;
+#endif
+}
+
+__global__ __launch_bounds__(256) void k_indexer_score_mfma_cdna(
+    const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik,
+    const float* __restrict__ idx_w, float* __restrict__ scores,
+    uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
+    uint32_t ratio, float iw_scale) {
+    uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    uint32_t qpos = start_pos + t;
+    uint32_t n_eligible = min((qpos + 1u) / ratio, n_comp);
+    indexer_score_h32_d128_mfma_impl(
+        idx_q + (size_t)t * 32u * 128u, comp_ik, idx_w + (size_t)t * 32u,
+        scores + (size_t)t * max_comp, n_eligible, n_comp, iw_scale);
+}
+
+__global__ __launch_bounds__(256) void k_indexer_score_dpos_mfma_cdna(
+    const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik,
+    const float* __restrict__ idx_w, float* __restrict__ scores,
+    const int32_t* __restrict__ d_pos, uint32_t max_comp,
+    uint32_t ratio, float iw_scale) {
+    uint32_t qpos = (uint32_t)(*d_pos);
+    uint32_t n_eligible = min((qpos + 1u) / ratio, max_comp);
+    if (blockIdx.x * 64u >= n_eligible) return;
+    indexer_score_h32_d128_mfma_impl(idx_q, comp_ik, idx_w, scores, n_eligible, n_eligible, iw_scale);
+}
+
+__global__ __launch_bounds__(256) void k_indexer_score_batched_mfma_cdna(
+    const float* __restrict__ idx_q, uint16_t* const* __restrict__ comp_ik_ptrs,
+    const float* __restrict__ idx_w, float* __restrict__ scores,
+    const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_pos,
+    uint32_t N_tot, uint32_t max_comp, uint32_t ratio, float iw_scale) {
+    uint32_t t = blockIdx.y;
+    if (t >= N_tot) return;
+    uint32_t qpos = (uint32_t)d_pos[t];
+    uint32_t n_eligible = min((qpos + 1u) / ratio, max_comp);
+    if (blockIdx.x * 64u >= n_eligible) return;
+    indexer_score_h32_d128_mfma_impl(
+        idx_q + (size_t)t * 32u * 128u, comp_ik_ptrs[d_slots[t]], idx_w + (size_t)t * 32u,
+        scores + (size_t)t * max_comp, n_eligible, n_eligible, iw_scale);
+}
+
 __global__ void k_indexer_score(const float* __restrict__ idx_q, const uint16_t* __restrict__ comp_ik,
                                 const float* __restrict__ idx_w, float* __restrict__ scores,
                                 uint32_t T, uint32_t start_pos, uint32_t n_comp, uint32_t max_comp,
@@ -1499,6 +1603,177 @@ __global__ void k_rope_partial_dpos_seq(float* __restrict__ x, uint32_t T, const
     p[2u * i + 1u] = a * s + b * c;
 }
 
+__global__ void k_dspark_mqa_sink_attn_batched_hd512(const float* __restrict__ q, const float* __restrict__ kv_rings_base,
+                                                     const float* __restrict__ kv_blk_all, const float* __restrict__ sinks,
+                                                     float* __restrict__ out, uint32_t S, uint32_t B, uint32_t n_heads,
+                                                     const int32_t* __restrict__ d_slots, const int32_t* __restrict__ d_anchor_pos,
+                                                     uint32_t n_swa, float scale) {
+    uint32_t h = blockIdx.x;
+    uint32_t sb = blockIdx.y;
+    if (h >= n_heads || sb >= S * B) return;
+    uint32_t s = sb / B;
+    uint32_t b = sb - s * B;
+    uint32_t slot = (uint32_t)d_slots[s];
+    uint32_t anchor_pos = (uint32_t)d_anchor_pos[s];
+    const float* kv_ring = kv_rings_base + (size_t)slot * (size_t)n_swa * 512u;
+    const float* kv_blk = kv_blk_all + (size_t)(s * B) * 512u;
+    uint32_t w = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t d_base = lane * 16u;
+
+    const float* qh = q + ((size_t)sb * n_heads + h) * 512u;
+    float qv[16];
+    const float4* q4 = reinterpret_cast<const float4*>(qh + d_base);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 v = q4[i];
+        qv[i * 4 + 0] = v.x; qv[i * 4 + 1] = v.y; qv[i * 4 + 2] = v.z; qv[i * 4 + 3] = v.w;
+    }
+
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+
+    auto step_row = [&](const float* row) {
+        const float4* r4 = reinterpret_cast<const float4*>(row + d_base);
+        float kv[16];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 v = r4[i];
+            kv[i * 4 + 0] = v.x; kv[i * 4 + 1] = v.y; kv[i * 4 + 2] = v.z; kv[i * 4 + 3] = v.w;
+        }
+        float pd = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) pd = fmaf(qv[i], kv[i], pd);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) pd += __shfl_xor(pd, off, 32);
+        float dot = pd * scale;
+        float nm = fmaxf(m_max, dot);
+        float alpha = (l_sum > 0.0f) ? expf(m_max - nm) : 0.0f;
+        float beta = expf(dot - nm);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] = fmaf(acc[i], alpha, beta * kv[i]);
+        l_sum = fmaf(l_sum, alpha, beta);
+        m_max = nm;
+    };
+
+    uint32_t hist_len = (anchor_pos < n_swa) ? anchor_pos : n_swa;
+    uint32_t hist_start = anchor_pos - hist_len;
+    for (uint32_t p = hist_start + w; p < anchor_pos; p += 8u) {
+        step_row(kv_ring + (size_t)(p % n_swa) * 512u);
+    }
+    for (uint32_t j = w; j <= b; j += 8u) {
+        step_row(kv_blk + (size_t)j * 512u);
+    }
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_acc[8][512];
+    if (lane == 0u) { sm_m[w] = m_max; sm_l[w] = l_sum; }
+    __syncthreads();
+
+    float g_m = sinks ? sinks[h] : -FLT_MAX;
+    #pragma unroll
+    for (int sw = 0; sw < 8; ++sw) {
+        if (sm_l[sw] > 0.0f && sm_m[sw] > g_m) g_m = sm_m[sw];
+    }
+    float g_l = sinks ? expf(sinks[h] - g_m) : 0.0f;
+    #pragma unroll
+    for (int sw = 0; sw < 8; ++sw) {
+        if (sm_l[sw] > 0.0f) g_l += sm_l[sw] * expf(sm_m[sw] - g_m);
+    }
+    float scale_w = (l_sum > 0.0f && g_l > 0.0f) ? (expf(m_max - g_m) / g_l) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) sm_acc[w][d_base + (uint32_t)i] = acc[i] * scale_w;
+    __syncthreads();
+
+    float* out_h = out + ((size_t)sb * n_heads + h) * 512u;
+    for (uint32_t d = threadIdx.x; d < 512u; d += 256u) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int sw = 0; sw < 8; ++sw) sum += sm_acc[sw][d];
+        out_h[d] = sum;
+    }
+}
+
+__global__ void k_markov_bias_add_bf16_batched(const float* __restrict__ base_logits,
+                                               const uint16_t* __restrict__ W1,
+                                               const uint16_t* __restrict__ W2,
+                                               const int32_t* __restrict__ prev_tok_buf,
+                                               float* __restrict__ out_logits,
+                                               uint32_t S, uint32_t B, uint32_t step_i,
+                                               uint32_t tok_stride, uint32_t V, uint32_t R, uint32_t V_w1) {
+    uint32_t s = blockIdx.y;
+    if (s >= S) return;
+    __shared__ float s_w1[512];
+    int32_t prev = prev_tok_buf[s * tok_stride + step_i];
+    uint32_t pt = (prev >= 0 && (uint32_t)prev < V_w1) ? (uint32_t)prev : 0u;
+    const uint16_t* w1p = W1 + (size_t)pt * R;
+    for (uint32_t r = threadIdx.x; r < R; r += blockDim.x) {
+        s_w1[r] = bf16_to_f32(w1p[r]);
+    }
+    __syncthreads();
+
+    uint32_t sub = threadIdx.x >> 3;
+    uint32_t sl = threadIdx.x & 7u;
+    uint32_t v = blockIdx.x * 16u + sub;
+    if (v >= V) return;
+
+    const uint4* w2p = reinterpret_cast<const uint4*>(W2 + (size_t)v * R);
+    uint32_t r8 = R >> 3;
+    float acc = 0.0f;
+    for (uint32_t i = sl; i < r8; i += 8u) {
+        uint4 wv = w2p[i];
+        uint32_t rb = i << 3;
+        acc = fmaf(s_w1[rb + 0u], bf16_to_f32((uint16_t)(wv.x & 0xFFFFu)), acc);
+        acc = fmaf(s_w1[rb + 1u], bf16_to_f32((uint16_t)(wv.x >> 16)), acc);
+        acc = fmaf(s_w1[rb + 2u], bf16_to_f32((uint16_t)(wv.y & 0xFFFFu)), acc);
+        acc = fmaf(s_w1[rb + 3u], bf16_to_f32((uint16_t)(wv.y >> 16)), acc);
+        acc = fmaf(s_w1[rb + 4u], bf16_to_f32((uint16_t)(wv.z & 0xFFFFu)), acc);
+        acc = fmaf(s_w1[rb + 5u], bf16_to_f32((uint16_t)(wv.z >> 16)), acc);
+        acc = fmaf(s_w1[rb + 6u], bf16_to_f32((uint16_t)(wv.w & 0xFFFFu)), acc);
+        acc = fmaf(s_w1[rb + 7u], bf16_to_f32((uint16_t)(wv.w >> 16)), acc);
+    }
+    acc += __shfl_xor(acc, 4, 8);
+    acc += __shfl_xor(acc, 2, 8);
+    acc += __shfl_xor(acc, 1, 8);
+    if (sl == 0u) {
+        out_logits[(size_t)s * V + v] = base_logits[(size_t)(s * B + step_i) * V + v] + acc;
+    }
+}
+
+__global__ void k_argmax_batch_strided(const float* __restrict__ logits, int32_t* __restrict__ out_toks,
+                                       uint32_t S, uint32_t vocab_size, uint32_t out_stride, uint32_t out_offset) {
+    uint32_t b = blockIdx.x;
+    if (b >= S) return;
+    const float* row = logits + (size_t)b * vocab_size;
+    float best_v = -FLT_MAX;
+    uint32_t best_i = 0u;
+    for (uint32_t i = threadIdx.x; i < vocab_size; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    __shared__ float sm_v[256];
+    __shared__ uint32_t sm_i[256];
+    sm_v[threadIdx.x] = best_v;
+    sm_i[threadIdx.x] = best_i;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            float ov = sm_v[threadIdx.x + stride];
+            uint32_t oi = sm_i[threadIdx.x + stride];
+            if (ov > sm_v[threadIdx.x] || (ov == sm_v[threadIdx.x] && oi < sm_i[threadIdx.x])) {
+                sm_v[threadIdx.x] = ov;
+                sm_i[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) out_toks[b * out_stride + out_offset] = (int32_t)sm_i[0];
+}
+
 __global__ void k_dspark_mqa_sink_attn_dpos_hd512(const float* __restrict__ q, const float* __restrict__ kv_ring,
                                                   const float* __restrict__ kv_blk, const float* __restrict__ sinks,
                                                   float* __restrict__ out, uint32_t B, uint32_t n_heads,
@@ -2319,10 +2594,21 @@ void launch_indexer_score_topk(const float* idx_q, const uint16_t* comp_ik, cons
                                uint32_t sliding_window, uint32_t top_k, float iw_scale, hipStream_t stream) {
     if (T == 0u || top_k == 0u) return;
     if (n_comp > 0u) {
-        dim3 grid((n_comp + 63u) / 64u, T);
-        k_indexer_score<<<grid, 64u, 0, stream>>>(
-            idx_q, comp_ik, idx_w, scratch_scores, T, start_pos, n_comp, max_comp,
-            n_idx_head, idx_dim, ratio, sliding_window, iw_scale);
+        int dev = 0, cu = 0, warp_sz = 64;
+        (void)hipGetDevice(&dev);
+        (void)hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev);
+        (void)hipDeviceGetAttribute(&warp_sz, hipDeviceAttributeWarpSize, dev);
+        if (warp_sz == 64 && cu >= 128 && n_idx_head == 32u && idx_dim == 128u) {
+            uint32_t gx = std::min<uint32_t>((n_comp + 63u) / 64u, 256u);
+            dim3 grid(gx, T);
+            k_indexer_score_mfma_cdna<<<grid, 256u, 0, stream>>>(
+                idx_q, comp_ik, idx_w, scratch_scores, T, start_pos, n_comp, max_comp, ratio, iw_scale);
+        } else {
+            dim3 grid((n_comp + 63u) / 64u, T);
+            k_indexer_score<<<grid, 64u, 0, stream>>>(
+                idx_q, comp_ik, idx_w, scratch_scores, T, start_pos, n_comp, max_comp,
+                n_idx_head, idx_dim, ratio, sliding_window, iw_scale);
+        }
     }
     k_indexer_select_topk<<<T, 256u, 0, stream>>>(scratch_scores, out_topk, T, n_comp, max_comp, top_k);
 }
@@ -2333,9 +2619,19 @@ void launch_indexer_score_topk_dpos(const float* idx_q, const uint16_t* comp_ik,
                                     uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
                                     uint32_t, uint32_t top_k, float iw_scale, hipStream_t stream) {
     if (top_k == 0u || max_comp == 0u) return;
-    uint32_t gx = std::min<uint32_t>(max_comp, 512u);
-    k_indexer_score_dpos<<<gx, 256u, 0, stream>>>(
-        idx_q, comp_ik, idx_w, scratch_scores, d_pos, max_comp, n_idx_head, idx_dim, ratio, iw_scale);
+    int dev = 0, cu = 0, warp_sz = 64;
+    (void)hipGetDevice(&dev);
+    (void)hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev);
+    (void)hipDeviceGetAttribute(&warp_sz, hipDeviceAttributeWarpSize, dev);
+    if (warp_sz == 64 && cu >= 128 && n_idx_head == 32u && idx_dim == 128u) {
+        uint32_t gx = std::min<uint32_t>((max_comp + 63u) / 64u, 512u);
+        k_indexer_score_dpos_mfma_cdna<<<gx, 256u, 0, stream>>>(
+            idx_q, comp_ik, idx_w, scratch_scores, d_pos, max_comp, ratio, iw_scale);
+    } else {
+        uint32_t gx = std::min<uint32_t>(max_comp, 512u);
+        k_indexer_score_dpos<<<gx, 256u, 0, stream>>>(
+            idx_q, comp_ik, idx_w, scratch_scores, d_pos, max_comp, n_idx_head, idx_dim, ratio, iw_scale);
+    }
     k_indexer_select_topk_dpos<<<1u, 256u, 0, stream>>>(scratch_scores, out_topk, d_pos, ratio, max_comp, top_k);
 }
 
@@ -2578,6 +2874,33 @@ void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf
         base_logits, w1_bf16, w2_bf16, prev_tok_buf, out_logits, V, R, V_w1);
 }
 
+void launch_dspark_mqa_sink_attn_batched(const float* q, const float* kv_rings_base, const float* kv_blk_all,
+                                         const float* sinks, float* out, uint32_t S, uint32_t B, uint32_t n_heads,
+                                         uint32_t head_dim, const int32_t* d_slots, const int32_t* d_anchor_pos,
+                                         uint32_t n_swa, float scale, hipStream_t stream) {
+    if (S == 0u || B == 0u || n_heads == 0u || head_dim != 512u) return;
+    dim3 grid(n_heads, S * B);
+    k_dspark_mqa_sink_attn_batched_hd512<<<grid, 256u, 0, stream>>>(
+        q, kv_rings_base, kv_blk_all, sinks, out, S, B, n_heads, d_slots, d_anchor_pos, n_swa, scale);
+}
+
+void launch_markov_bias_add_bf16_batched(const float* base_logits, const uint16_t* w1_bf16,
+                                         const uint16_t* w2_bf16, const int32_t* prev_tok_buf,
+                                         float* out_logits, uint32_t S, uint32_t B, uint32_t step_i,
+                                         uint32_t tok_stride, uint32_t V, uint32_t R, uint32_t V_w1,
+                                         hipStream_t stream) {
+    if (S == 0u || V == 0u || R == 0u) return;
+    dim3 grid((V + 15u) / 16u, S);
+    k_markov_bias_add_bf16_batched<<<grid, 128u, 0, stream>>>(
+        base_logits, w1_bf16, w2_bf16, prev_tok_buf, out_logits, S, B, step_i, tok_stride, V, R, V_w1);
+}
+
+void launch_argmax_batch_strided(const float* logits, int32_t* out_toks, uint32_t S, uint32_t vocab_size,
+                                 uint32_t out_stride, uint32_t out_offset, hipStream_t stream) {
+    if (S == 0u || vocab_size == 0u) return;
+    k_argmax_batch_strided<<<S, 256u, 0, stream>>>(logits, out_toks, S, vocab_size, out_stride, out_offset);
+}
+
 void launch_rope_partial_batched(float* x, const int32_t* d_pos, uint32_t N_tot,
                                  uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
                                  uint32_t n_rot, uint32_t inverse, float freq_base,
@@ -2639,11 +2962,23 @@ void launch_indexer_score_topk_batched(const float* idx_q, uint16_t* const* comp
                                        uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio,
                                        uint32_t top_k, float iw_scale, hipStream_t stream) {
     if (N_tot == 0u || top_k == 0u || max_comp == 0u) return;
-    uint32_t gx = std::min<uint32_t>(max_comp, 256u);
-    dim3 sgrid(gx, N_tot);
-    k_indexer_score_batched<<<sgrid, 256u, 0, stream>>>(
-        idx_q, comp_ik_ptrs, idx_w, scratch_scores, d_slots, d_pos,
-        N_tot, max_comp, n_idx_head, idx_dim, ratio, iw_scale);
+    int dev = 0, cu = 0, warp_sz = 64;
+    (void)hipGetDevice(&dev);
+    (void)hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev);
+    (void)hipDeviceGetAttribute(&warp_sz, hipDeviceAttributeWarpSize, dev);
+    if (warp_sz == 64 && cu >= 128 && n_idx_head == 32u && idx_dim == 128u) {
+        uint32_t gx = std::min<uint32_t>((max_comp + 63u) / 64u, 256u);
+        dim3 sgrid(gx, N_tot);
+        k_indexer_score_batched_mfma_cdna<<<sgrid, 256u, 0, stream>>>(
+            idx_q, comp_ik_ptrs, idx_w, scratch_scores, d_slots, d_pos,
+            N_tot, max_comp, ratio, iw_scale);
+    } else {
+        uint32_t gx = std::min<uint32_t>(max_comp, 256u);
+        dim3 sgrid(gx, N_tot);
+        k_indexer_score_batched<<<sgrid, 256u, 0, stream>>>(
+            idx_q, comp_ik_ptrs, idx_w, scratch_scores, d_slots, d_pos,
+            N_tot, max_comp, n_idx_head, idx_dim, ratio, iw_scale);
+    }
     k_indexer_select_topk_batched<<<N_tot, 256u, 0, stream>>>(
         scratch_scores, out_topk, d_pos, N_tot, ratio, max_comp, top_k);
 }

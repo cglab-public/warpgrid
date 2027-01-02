@@ -238,6 +238,11 @@ struct DeepSeekV41Model::Impl {
     std::unordered_map<int, int> batch_graph_warmup;
     std::unordered_map<int, hipGraphExec_t> dspark_graphs;
     std::unordered_map<int, int> dspark_graph_warmup;
+    std::unordered_map<int, hipGraphExec_t> dspark_batch_graphs;
+    std::unordered_map<int, int> dspark_batch_graph_warmup;
+    int32_t* d_dspark_batch_slots = nullptr;
+    int32_t* d_dspark_batch_anchor_pos = nullptr;
+    int dspark_batch_cap = 0;
     uint64_t decode_graph_exl3_gen = 0ull;
     uint64_t decode_graph_ds41_gen = 0ull;
     float* d_embed = nullptr;
@@ -313,6 +318,10 @@ struct DeepSeekV41Model::Impl {
             if (kv.second) (void)hipGraphExecDestroy(kv.second);
         }
         dspark_graphs.clear();
+        for (auto& kv : dspark_batch_graphs) {
+            if (kv.second) (void)hipGraphExecDestroy(kv.second);
+        }
+        dspark_batch_graphs.clear();
         rocm_exl3::release_exl3_rocm_scratch();
         rocm_ds41::release_ds41_rocm_scratch();
         for (void* p : owned_allocs) {
@@ -1103,6 +1112,11 @@ struct DeepSeekV41Model::Impl {
             }
             dspark_graphs.clear();
             dspark_graph_warmup.clear();
+            for (auto& kv : dspark_batch_graphs) {
+                if (kv.second) (void)hipGraphExecDestroy(kv.second);
+            }
+            dspark_batch_graphs.clear();
+            dspark_batch_graph_warmup.clear();
             decode_graph_exl3_gen = eg;
             decode_graph_ds41_gen = dg;
         }
@@ -1317,6 +1331,35 @@ struct DeepSeekV41Model::Impl {
         rocm_ds41::launch_argmax_batch(d_logits, d_argmax, N_tot, (uint32_t)cfg.vocab_size, stream);
     }
 
+    bool can_capture_batched_graph(uint32_t N_tot) const {
+        if (N_tot > 96u) return false;
+        if (N_tot < 64u) return true;
+        for (const auto& lw : layers) {
+            if (lw.ffn_gate_dense.valid()) continue;
+            if (lw.ffn_gate_exps.exl3_bits_x2 != lw.ffn_up_exps.exl3_bits_x2 ||
+                lw.ffn_gate_exps.e_count > 512u ||
+                (lw.ffn_gate_exps.rows & 127u) != 0u || (lw.ffn_gate_exps.cols & 127u) != 0u ||
+                (lw.ffn_down_exps.rows & 127u) != 0u || (lw.ffn_down_exps.cols & 127u) != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool can_capture_dspark_batch_graph(uint32_t N_tot) const {
+        if (N_tot > 96u) return false;
+        if (N_tot < 64u) return true;
+        for (const auto& dl : dspark_layers) {
+            if (dl.ffn_gate_exps.exl3_bits_x2 != dl.ffn_up_exps.exl3_bits_x2 ||
+                dl.ffn_gate_exps.e_count > 512u ||
+                (dl.ffn_gate_exps.rows & 127u) != 0u || (dl.ffn_gate_exps.cols & 127u) != 0u ||
+                (dl.ffn_down_exps.rows & 127u) != 0u || (dl.ffn_down_exps.cols & 127u) != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void run_batched_forward(const DeepSeekConfig& cfg,
                              const int32_t* h_toks, const int32_t* h_slots,
                              const int32_t* h_pos, const int32_t* h_tap_rows,
@@ -1328,7 +1371,7 @@ struct DeepSeekV41Model::Impl {
         hip_check(hipMemcpyAsync(d_batch_pos, h_pos, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_pos");
         hip_check(hipMemcpyAsync(d_batch_tap_rows, h_tap_rows, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_trow");
 
-        if (allow_graph && N_tot <= 8u) {
+        if (allow_graph && can_capture_batched_graph(N_tot)) {
             int key = (int)N_tot;
             auto it = batch_graphs.find(key);
             if (it != batch_graphs.end() && it->second) {
@@ -1658,11 +1701,15 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->d_logits = impl_->alloc_dev<float>(Tmax * (size_t)cfg.vocab_size);
     impl_->d_argmax = impl_->alloc_dev<int32_t>(Tmax);
     if (impl_->has_dspark) {
+        int ds_bcap = std::max(1, std::min(impl_->n_slots, 32));
+        impl_->dspark_batch_cap = ds_bcap;
         impl_->d_taps = impl_->alloc_dev<float>(Tmax * (size_t)impl_->dspark_n_taps * D);
         impl_->d_dspark_inp_g = impl_->alloc_dev<float>(Tmax * D);
         impl_->d_dspark_logits_blk = impl_->alloc_dev<float>(8u * (size_t)cfg.vocab_size);
-        impl_->d_dspark_markov_logits = impl_->alloc_dev<float>((size_t)cfg.vocab_size);
-        impl_->d_dspark_markov_toks = impl_->alloc_dev<int32_t>(8u);
+        impl_->d_dspark_markov_logits = impl_->alloc_dev<float>((size_t)ds_bcap * (size_t)cfg.vocab_size);
+        impl_->d_dspark_markov_toks = impl_->alloc_dev<int32_t>((size_t)ds_bcap * 8u);
+        impl_->d_dspark_batch_slots = impl_->alloc_dev<int32_t>((size_t)ds_bcap);
+        impl_->d_dspark_batch_anchor_pos = impl_->alloc_dev<int32_t>((size_t)ds_bcap);
         size_t ring_elems = (size_t)impl_->n_slots * (size_t)impl_->dspark_swa * HD;
         for (int il = 0; il < (int)impl_->dspark_kv_rings.size(); ++il) {
             impl_->dspark_kv_rings[(size_t)il] = impl_->alloc_dev<float>(ring_elems);
@@ -2381,11 +2428,230 @@ void DeepSeekV41Model::draft_tokens_batch(const int32_t* anchor_toks, const int3
 void DeepSeekV41Model::draft_tokens_batch_with_conf(const int32_t* anchor_toks, const int32_t* anchor_pos,
                                                     const int32_t* slots, int S, int num_draft,
                                                     int32_t* h_out_drafts, float* h_out_probs) {
+    bool slots_valid = (slots != nullptr);
+    for (int s = 0; slots_valid && s < S; ++s) {
+        if (slots[s] < 0 || slots[s] >= impl_->n_slots) slots_valid = false;
+    }
+    if (S <= 1 || !slots_valid || !impl_->has_dspark || num_draft <= 0 || tp_size > 1 || cfg.head_dim != 512 ||
+        S > impl_->dspark_batch_cap ||
+        (impl_->dspark_markov_w1.valid() && ((impl_->dspark_markov_rank & 7) != 0 || impl_->dspark_markov_rank > 512))) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens_with_conf(anchor_toks[s], anchor_pos[s], num_draft,
+                                   h_out_drafts + (size_t)s * num_draft,
+                                   h_out_probs ? (h_out_probs + (size_t)s * num_draft) : nullptr,
+                                   slots[s]);
+        }
+        return;
+    }
+    int B = std::clamp(num_draft, 1, impl_->dspark_block_size);
+    uint32_t N_tot = (uint32_t)(S * B);
+    if ((int)N_tot > impl_->max_chunk) {
+        for (int s = 0; s < S; ++s) {
+            draft_tokens_with_conf(anchor_toks[s], anchor_pos[s], num_draft,
+                                   h_out_drafts + (size_t)s * num_draft,
+                                   h_out_probs ? (h_out_probs + (size_t)s * num_draft) : nullptr,
+                                   slots[s]);
+        }
+        return;
+    }
+    const uint32_t D = (uint32_t)cfg.hidden_size;
+    const uint32_t hc = (uint32_t)cfg.hc_mult;
+    const uint32_t H = (uint32_t)cfg.num_attention_heads;
+    const uint32_t HD = (uint32_t)cfg.head_dim;
+    const uint32_t n_rot = (uint32_t)cfg.n_rot;
+    const uint32_t n_nope = HD - n_rot;
+    const float attn_scale = 1.0f / std::sqrt((float)HD);
+    const uint32_t V = (uint32_t)cfg.vocab_size;
+
+    std::vector<int32_t> h_toks((size_t)N_tot);
+    std::vector<int32_t> h_pos((size_t)N_tot);
+    std::vector<int32_t> h_mtoks((size_t)S * 8u, 0);
     for (int s = 0; s < S; ++s) {
-        draft_tokens_with_conf(anchor_toks[s], anchor_pos[s], num_draft,
-                               h_out_drafts + (size_t)s * num_draft,
-                               h_out_probs ? (h_out_probs + (size_t)s * num_draft) : nullptr,
-                               slots[s]);
+        h_mtoks[(size_t)s * 8u] = anchor_toks[s];
+        for (int b = 0; b < B; ++b) {
+            h_toks[(size_t)(s * B + b)] = (b == 0) ? anchor_toks[s] : impl_->dspark_mask_tok;
+            h_pos[(size_t)(s * B + b)] = anchor_pos[s] + b;
+        }
+    }
+    hip_check(hipMemcpyAsync(impl_->d_tokens, h_toks.data(), (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "dsb_tok");
+    hip_check(hipMemcpyAsync(impl_->d_batch_pos, h_pos.data(), (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "dsb_pos");
+    hip_check(hipMemcpyAsync(impl_->d_dspark_batch_slots, slots, (size_t)S * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "dsb_slots");
+    hip_check(hipMemcpyAsync(impl_->d_dspark_batch_anchor_pos, anchor_pos, (size_t)S * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "dsb_apos");
+    hip_check(hipMemcpyAsync(impl_->d_dspark_markov_toks, h_mtoks.data(), (size_t)S * 8u * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "dsb_mtok");
+
+    auto run_dspark_batch_body = [&]() {
+        uint16_t* sa = impl_->d_streams;
+        uint16_t* sb = impl_->d_streams_alt;
+        rocm_ds41::launch_embed_lookup_bf16(reinterpret_cast<const uint16_t*>(impl_->tok_embd.ptr), impl_->d_tokens, impl_->d_embed,
+                                            N_tot, D, V, impl_->stream);
+        rocm_ds41::launch_mhc_expand_bf16(impl_->d_embed, sa, N_tot, D, hc, impl_->stream);
+
+        for (int il = 0; il < (int)impl_->dspark_layers.size(); ++il) {
+            const auto& dl = impl_->dspark_layers[(size_t)il];
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(dl.hc_attn_fn.ptr),
+                dl.hc_attn_scale, dl.hc_attn_base,
+                impl_->d_hc_pre_attn, impl_->d_hc_post, impl_->d_hc_comb, impl_->d_hc_raw, impl_->d_inv_rms,
+                N_tot, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, impl_->stream);
+            if (il > 0) {
+                rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_ffn, dl.attn_norm, impl_->d_norm,
+                                                      N_tot, D, hc, cfg.rms_norm_eps, impl_->stream);
+            } else {
+                rocm_ds41::launch_bf16_stream0_to_f32(sa, impl_->d_hidden, N_tot, D, hc, impl_->stream);
+                rocm_ds41::launch_rmsnorm(impl_->d_hidden, dl.attn_norm, impl_->d_norm, N_tot, D, cfg.rms_norm_eps, impl_->stream);
+            }
+
+            impl_->run_linear(dl.wq_a, impl_->d_norm, impl_->d_qa, N_tot);
+            rocm_ds41::launch_rmsnorm(impl_->d_qa, dl.q_norm, impl_->d_qa, N_tot, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, impl_->stream);
+            impl_->run_linear(dl.wq_b, impl_->d_qa, impl_->d_q, N_tot);
+
+            impl_->run_linear(dl.wkv, impl_->d_norm, impl_->d_kv, N_tot);
+            rocm_ds41::launch_rmsnorm(impl_->d_kv, dl.kv_norm, impl_->d_kv, N_tot, HD, cfg.rms_norm_eps, impl_->stream);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_batched(impl_->d_q, impl_->d_batch_pos, N_tot, H, HD,
+                                                       n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
+                rocm_ds41::launch_rope_partial_batched(impl_->d_kv, impl_->d_batch_pos, N_tot, 1u, HD,
+                                                       n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
+            }
+            rocm_ds41::launch_dspark_mqa_sink_attn_batched(
+                impl_->d_q, impl_->dspark_kv_rings[(size_t)il], impl_->d_kv, dl.attn_sinks, impl_->d_attn_out,
+                (uint32_t)S, (uint32_t)B, H, HD, impl_->d_dspark_batch_slots, impl_->d_dspark_batch_anchor_pos,
+                (uint32_t)impl_->dspark_swa, attn_scale, impl_->stream);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_batched(impl_->d_attn_out, impl_->d_batch_pos, N_tot, H, HD,
+                                                       n_nope, n_rot, 1u, cfg.rope_freq_base, impl_->stream);
+            }
+            if (dl.wo_a.groups > 1u && dl.wo_a.is_exl3) {
+                rocm_exl3::launch_exl3_grouped_gemv(
+                    impl_->d_attn_out, dl.wo_a.ptr, dl.wo_a.exl3_suh, dl.wo_a.exl3_svh, impl_->d_xh, impl_->d_wo_mid,
+                    N_tot, dl.wo_a.groups, dl.wo_a.rows, dl.wo_a.cols,
+                    dl.wo_a.exl3_bits_x2, dl.wo_a.group_stride_bytes, impl_->stream, dl.wo_a.exl3_n_major);
+            } else {
+                impl_->run_linear(dl.wo_a, impl_->d_attn_out, impl_->d_wo_mid, N_tot);
+            }
+            impl_->run_linear(dl.wo_b, impl_->d_wo_mid, impl_->d_sub, N_tot);
+            rocm_ds41::launch_hc_post_bf16(impl_->d_sub, sa, impl_->d_hc_post, impl_->d_hc_comb,
+                                           sb, N_tot, D, hc, impl_->stream);
+            std::swap(sa, sb);
+
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(dl.hc_ffn_fn.ptr),
+                dl.hc_ffn_scale, dl.hc_ffn_base,
+                impl_->d_hc_pre_ffn, impl_->d_hc_post, impl_->d_hc_comb, impl_->d_hc_raw, impl_->d_inv_rms,
+                N_tot, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, impl_->stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_attn, dl.ffn_norm, impl_->d_norm,
+                                                  N_tot, D, hc, cfg.rms_norm_eps, impl_->stream);
+
+            impl_->run_linear(dl.router_w, impl_->d_norm, impl_->d_router_logits, N_tot);
+            rocm_ds41::launch_router_sqrtsoftplus_topk(
+                impl_->d_router_logits, dl.router_bias, impl_->d_topk_ids, impl_->d_topk_w,
+                N_tot, (uint32_t)impl_->dspark_n_experts, (uint32_t)impl_->dspark_top_k,
+                dl.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream, 1.0f, 1u);
+            rocm_exl3::launch_exl3_moe_gate_up_swiglu(
+                impl_->d_norm,
+                dl.ffn_gate_exps.ptr, dl.ffn_gate_exps.exl3_suh, dl.ffn_gate_exps.exl3_svh,
+                dl.ffn_gate_exps.exl3_bits_x2, dl.ffn_gate_exps.group_stride_bytes,
+                dl.ffn_up_exps.ptr, dl.ffn_up_exps.exl3_suh, dl.ffn_up_exps.exl3_svh,
+                dl.ffn_up_exps.exl3_bits_x2, dl.ffn_up_exps.group_stride_bytes,
+                impl_->d_topk_ids, impl_->d_xh, impl_->d_moe_act,
+                N_tot, (uint32_t)impl_->dspark_top_k, dl.ffn_gate_exps.rows, D,
+                0u, (uint32_t)impl_->dspark_n_experts, cfg.swiglu_clamp_exp, impl_->stream,
+                impl_->d_moe_gtmp, impl_->d_moe_utmp, dl.ffn_gate_exps.exl3_n_major);
+            rocm_exl3::launch_exl3_moe_down_accum(
+                impl_->d_moe_act,
+                dl.ffn_down_exps.ptr, dl.ffn_down_exps.exl3_suh, dl.ffn_down_exps.exl3_svh,
+                dl.ffn_down_exps.exl3_bits_x2, dl.ffn_down_exps.group_stride_bytes,
+                impl_->d_topk_ids, impl_->d_topk_w, impl_->d_xh, impl_->d_sub,
+                N_tot, (uint32_t)impl_->dspark_top_k, D, dl.ffn_down_exps.cols,
+                0u, (uint32_t)impl_->dspark_n_experts, impl_->stream, dl.ffn_down_exps.exl3_n_major, true);
+            if (dl.shexp_gate.valid() && dl.shexp_up.valid() && dl.shexp_down.valid()) {
+                rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                    impl_->d_norm,
+                    dl.shexp_gate.ptr, dl.shexp_gate.exl3_suh, dl.shexp_gate.exl3_svh, dl.shexp_gate.exl3_bits_x2,
+                    dl.shexp_up.ptr, dl.shexp_up.exl3_suh, dl.shexp_up.exl3_svh, dl.shexp_up.exl3_bits_x2,
+                    impl_->d_xh, impl_->d_shexp_g, impl_->d_shexp_u, impl_->d_shexp_act,
+                    N_tot, dl.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, impl_->stream,
+                    dl.shexp_gate.exl3_n_major);
+                if (dl.shexp_down.is_exl3) {
+                    uint16_t* xh_sh = reinterpret_cast<uint16_t*>(impl_->d_xh);
+                    rocm_exl3::launch_hadamard128_pre_f16(impl_->d_shexp_act, dl.shexp_down.exl3_suh, xh_sh, N_tot, dl.shexp_down.cols, impl_->stream);
+                    rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_sh, dl.shexp_down.ptr, dl.shexp_down.exl3_svh, impl_->d_sub,
+                                                            N_tot, dl.shexp_down.rows, dl.shexp_down.cols, dl.shexp_down.exl3_bits_x2,
+                                                            impl_->stream, dl.shexp_down.exl3_n_major, true);
+                } else {
+                    impl_->run_linear(dl.shexp_down, impl_->d_shexp_act, impl_->d_shexp_out, N_tot);
+                    rocm_ds41::launch_add_f32(impl_->d_sub, impl_->d_shexp_out, N_tot * D, impl_->stream);
+                }
+            }
+            rocm_ds41::launch_hc_post_bf16(impl_->d_sub, sa, impl_->d_hc_post, impl_->d_hc_comb,
+                                           sb, N_tot, D, hc, impl_->stream);
+            std::swap(sa, sb);
+        }
+
+        rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_ffn, impl_->dspark_output_norm, impl_->d_norm,
+                                              N_tot, D, hc, cfg.rms_norm_eps, impl_->stream);
+        impl_->run_linear(impl_->lm_head, impl_->d_norm, impl_->d_logits, N_tot);
+
+        if (impl_->dspark_markov_w1.valid() && impl_->dspark_markov_w2.valid() && impl_->dspark_markov_rank > 0) {
+            const uint16_t* w1 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w1.ptr);
+            const uint16_t* w2 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w2.ptr);
+            for (int i = 0; i < B; ++i) {
+                rocm_ds41::launch_markov_bias_add_bf16_batched(
+                    impl_->d_logits, w1, w2, impl_->d_dspark_markov_toks, impl_->d_dspark_markov_logits,
+                    (uint32_t)S, (uint32_t)B, (uint32_t)i, 8u, V, (uint32_t)impl_->dspark_markov_rank,
+                    impl_->dspark_markov_w1.rows, impl_->stream);
+                rocm_ds41::launch_argmax_batch_strided(
+                    impl_->d_dspark_markov_logits, impl_->d_dspark_markov_toks,
+                    (uint32_t)S, V, 8u, (uint32_t)(i + 1), impl_->stream);
+            }
+        } else {
+            for (int i = 0; i < B; ++i) {
+                for (int s = 0; s < S; ++s) {
+                    rocm_ds41::launch_argmax_batch(
+                        impl_->d_logits + (size_t)(s * B + i) * V,
+                        impl_->d_dspark_markov_toks + (size_t)s * 8u + (size_t)(i + 1), 1u, V, impl_->stream);
+                }
+            }
+        }
+    };
+
+    if (use_cuda_graph && impl_->can_capture_dspark_batch_graph(N_tot)) {
+        impl_->invalidate_graphs_if_scratch_changed();
+        int gkey = (S << 8) | B;
+        auto it = impl_->dspark_batch_graphs.find(gkey);
+        if (it != impl_->dspark_batch_graphs.end() && it->second) {
+            hip_check(hipGraphLaunch(it->second, impl_->stream), "dsb_graph_launch");
+        } else if (impl_->dspark_batch_graph_warmup[gkey] == 0) {
+            run_dspark_batch_body();
+            impl_->invalidate_graphs_if_scratch_changed();
+            impl_->dspark_batch_graph_warmup[gkey] = 1;
+        } else {
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal), "dsb_cap_beg");
+            run_dspark_batch_body();
+            hip_check(hipStreamEndCapture(impl_->stream, &graph), "dsb_cap_end");
+            hipGraphExec_t exec = nullptr;
+            hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "dsb_graph_inst");
+            (void)hipGraphDestroy(graph);
+            impl_->dspark_batch_graphs[gkey] = exec;
+            impl_->decode_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            impl_->decode_graph_ds41_gen = rocm_ds41::get_ds41_rocm_scratch_generation();
+            hip_check(hipGraphLaunch(exec, impl_->stream), "dsb_graph_launch_first");
+        }
+    } else {
+        run_dspark_batch_body();
+    }
+
+    hip_check(hipMemcpyAsync(h_mtoks.data(), impl_->d_dspark_markov_toks, (size_t)S * 8u * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "dsb_d2h");
+    hip_check(hipStreamSynchronize(impl_->stream), "dsb_sync");
+    for (int s = 0; s < S; ++s) {
+        int32_t* dst = h_out_drafts + (size_t)s * num_draft;
+        for (int i = 0; i < B; ++i) dst[i] = h_mtoks[(size_t)s * 8u + (size_t)(i + 1)];
+        for (int i = B; i < num_draft; ++i) dst[i] = dst[B - 1];
+        if (h_out_probs) {
+            float* pdst = h_out_probs + (size_t)s * num_draft;
+            for (int i = 0; i < num_draft; ++i) pdst[i] = 0.8f;
+        }
     }
 }
 

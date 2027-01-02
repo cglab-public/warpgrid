@@ -97,7 +97,11 @@ struct Exl3TrellisDecoder {
                 (void)lane;
                 raw.rw0 = ptr[w0i];
                 raw.rw1 = ptr[w1i];
-                raw.rw2 = ptr[w2i];
+                if constexpr (BITS_X2 != 6) {
+                    raw.rw2 = ptr[w2i];
+                } else {
+                    raw.rw2 = 0u;
+                }
 #else
                 raw.rw0 = (lane < kTileWords) ? ptr[lane] : 0u;
                 raw.rw1 = 0u;
@@ -111,6 +115,14 @@ struct Exl3TrellisDecoder {
 
         __device__ __forceinline__ void unpack_aligned_u96(const RawTile& raw,
                                                            uint32_t& u0, uint32_t& u1, uint32_t& u2) const {
+#if defined(__gfx950__)
+            if constexpr (BITS_X2 == 6) {
+                u0 = __funnelshift_l(raw.rw1, raw.rw0, align);
+                u1 = raw.rw1 << align;
+                u2 = 0u;
+                return;
+            }
+#endif
             uint32_t a0, a1, a2, a3;
             if constexpr (BITS_X2 <= 8) {
 #if defined(__gfx950__)
@@ -163,6 +175,15 @@ struct Exl3TrellisDecoder {
             (void)lane;
             uint32_t u0, u1, u2;
             unpack_aligned_u96(raw, u0, u1, u2);
+#if defined(__gfx950__)
+            if constexpr (BITS_X2 == 6) {
+                h01 = exl3_decode_mul1_pair(u0 >> 16, __bitextract_u32(u0, 13u, 16u));
+                h23 = exl3_decode_mul1_pair(__bitextract_u32(u0, 10u, 16u), __bitextract_u32(u0, 7u, 16u));
+                h45 = exl3_decode_mul1_pair(__bitextract_u32(u0, 4u, 16u), __bitextract_u32(u0, 1u, 16u));
+                h67 = exl3_decode_mul1_pair(__funnelshift_l(u1, u0, 2u) & 0xffffu, __funnelshift_l(u1, u0, 5u) & 0xffffu);
+                return;
+            }
+#endif
             h01 = exl3_decode_mul1_pair(u0 >> 16, exl3_ext_const_bit<kO1>(u0, u1, u2));
             h23 = exl3_decode_mul1_pair(exl3_ext_const_bit<kO2>(u0, u1, u2), exl3_ext_const_bit<kO3>(u0, u1, u2));
             h45 = exl3_decode_mul1_pair(exl3_ext_const_bit<kO4>(u0, u1, u2), exl3_ext_const_bit<kO5>(u0, u1, u2));
