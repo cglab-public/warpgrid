@@ -53632,6 +53632,170 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(ds_plan.seq_split_count[0] > ds_plan.seq_split_count[2]);
         EXPECT_EQ(ds_plan.seq_split_count[3], 1);
     });
+
+    run_test("fast_exact_sampling_and_lazy_verify_parity", []() {
+        auto ref_dist = [](const float* logits, int vocab_size, float temp, float top_p,
+                           float softcap, int32_t bias_tok, float bias_val, int top_k,
+                           float min_p, const std::vector<std::pair<int32_t, float>>* dry) {
+            std::vector<std::pair<double, int32_t>> probs;
+            const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+            const float inv_t = 1.0f / temp;
+            auto get_v = [&](int i) {
+                float v = ink::apply_softcap_scalar(logits[i], softcap, inv_cap);
+                if (bias_tok == i && bias_val != 0.0f) v += bias_val;
+                if (dry) {
+                    for (const auto& kv : *dry) {
+                        if (kv.first == i) { v -= kv.second; break; }
+                    }
+                }
+                return v;
+            };
+            float max_l = get_v(0);
+            for (int i = 1; i < vocab_size; ++i) {
+                float v = get_v(i);
+                if (v > max_l) max_l = v;
+            }
+            const double prune_eps = (vocab_size > 1024 && top_k <= 0 && min_p <= 0.0f) ? 1e-9 : 0.0;
+            double sum = 0.0;
+            for (int i = 0; i < vocab_size; ++i) {
+                if (top_k > 0 && min_p > 0 && bias_val >= 0 &&
+                    get_v(i) < max_l + temp * (float(std::log(std::min(1.0, double(min_p)))) - 1e-4f)) continue;
+                double w = std::exp((double)(get_v(i) - max_l) * (double)inv_t);
+                sum += w;
+                if (w > prune_eps) probs.push_back({w, i});
+            }
+            auto cmp = [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            };
+            bool sorted = false;
+            if (top_k > 0 && top_k < (int)probs.size()) {
+                std::partial_sort(probs.begin(), probs.begin() + top_k, probs.end(), cmp);
+                probs.resize((size_t)top_k);
+                sorted = true;
+                sum = 0.0;
+                for (const auto& kv : probs) sum += kv.first;
+            }
+            if (min_p > 0.0f) {
+                double clamped = std::min(1.0, (double)min_p);
+                double max_w = 0.0;
+                size_t best_i = 0;
+                for (size_t i = 0; i < probs.size(); ++i) {
+                    if (i == 0 || probs[i].first > max_w ||
+                        (probs[i].first == max_w && probs[i].second < probs[best_i].second)) {
+                        max_w = probs[i].first;
+                        best_i = i;
+                    }
+                }
+                auto best_p = probs[best_i];
+                double thresh = clamped * max_w;
+                size_t w = 0;
+                for (size_t i = 0; i < probs.size(); ++i) {
+                    if (probs[i].first >= thresh) probs[w++] = probs[i];
+                }
+                if (w == 0) { probs[0] = best_p; w = 1; }
+                probs.resize(w);
+                sum = 0.0;
+                for (const auto& kv : probs) sum += kv.first;
+            }
+            if (top_p < 1.0f) {
+                if (!sorted) std::sort(probs.begin(), probs.end(), cmp);
+                size_t cut = 1;
+                if (top_p > 0.0f) {
+                    double cum = 0.0;
+                    cut = probs.size();
+                    for (size_t i = 0; i < probs.size(); ++i) {
+                        cum += probs[i].first / sum;
+                        if (cum >= (double)top_p) { cut = i + 1; break; }
+                    }
+                }
+                probs.resize(cut);
+                sum = 0.0;
+                for (const auto& kv : probs) sum += kv.first;
+            }
+            for (auto& kv : probs) kv.first /= sum;
+            return probs;
+        };
+
+        auto check_eq = [](const std::vector<std::pair<double, int32_t>>& got,
+                           const std::vector<std::pair<double, int32_t>>& exp) {
+            EXPECT_EQ(got.size(), exp.size());
+            if (got.size() != exp.size()) return;
+            for (size_t i = 0; i < got.size(); ++i) {
+                EXPECT_EQ(got[i].second, exp[i].second);
+                EXPECT_TRUE(std::abs(got[i].first - exp[i].first) < 1e-12);
+            }
+        };
+
+        constexpr int V = 2048;
+        std::mt19937 gen(1337);
+        std::normal_distribution<float> nd(0.0f, 2.5f);
+        std::vector<float> logits(V);
+        for (int i = 0; i < V; ++i) logits[i] = nd(gen);
+        logits[10] = 12.0f;
+        logits[20] = 12.0f;
+        logits[30] = 11.5f;
+        for (int i = 500; i < 1500; ++i) logits[i] = -std::numeric_limits<float>::infinity();
+
+        std::vector<std::pair<int32_t, float>> dry = {{10, 1.5f}, {30, 0.8f}};
+
+        check_eq(ink::build_filtered_distribution(logits.data(), V, 1.0f, 0.95f, 0.0f, -1, 0.0f, 20, 0.0f),
+                 ref_dist(logits.data(), V, 1.0f, 0.95f, 0.0f, -1, 0.0f, 20, 0.0f, nullptr));
+        check_eq(ink::build_filtered_distribution(logits.data(), V, 0.8f, 0.92f, 30.0f, 20, 0.7f, 20, 0.05f, &dry),
+                 ref_dist(logits.data(), V, 0.8f, 0.92f, 30.0f, 20, 0.7f, 20, 0.05f, &dry));
+        check_eq(ink::build_filtered_distribution(logits.data(), V, 0.8f, 1.0f, 0.0f, -1, 0.0f, 0, 0.05f),
+                 ref_dist(logits.data(), V, 0.8f, 1.0f, 0.0f, -1, 0.0f, 0, 0.05f, nullptr));
+        std::vector<float> flat(V, 1.0f);
+        for (int i = 0; i < V; ++i) flat[i] += 0.05f * std::sin((float)i);
+        check_eq(ink::build_filtered_distribution(flat.data(), V, 1.0f, 0.95f, 0.0f, -1, 0.0f, 0, 0.0f),
+                 ref_dist(flat.data(), V, 1.0f, 0.95f, 0.0f, -1, 0.0f, 0, 0.0f, nullptr));
+        std::vector<float> masked(V, -std::numeric_limits<float>::infinity());
+        masked[7] = 4.0f;
+        masked[42] = 4.5f;
+        masked[123] = 3.0f;
+        auto d_masked = ink::build_filtered_distribution(masked.data(), V, 1.0f, 1.0f, 0.0f, -1, 0.0f, 20, 0.0f);
+        EXPECT_EQ(d_masked.size(), (size_t)3);
+        check_eq(d_masked, ref_dist(masked.data(), V, 1.0f, 1.0f, 0.0f, -1, 0.0f, 20, 0.0f, nullptr));
+        for (float delta : {1e-8f, 1e-20f}) {
+            float edge[] = {0.0f, delta, delta == 1e-8f ? 1.0f : 2e-20f};
+            check_eq(ink::build_filtered_distribution(edge, 3, 1.f, 1.f, 0.f, -1, 0.f, 2, 0.f),
+                     ref_dist(edge, 3, 1.f, 1.f, 0.f, -1, 0.f, 2, 0.f, nullptr));
+        }
+        float ordered[] = {1.f, 2.f, -10.f};
+        auto kept = ink::build_filtered_distribution(ordered, 3, 1.f, 1.f, 0.f, -1, 0.f, 2, 0.1f);
+        EXPECT_EQ(kept.size(), size_t(2));
+        EXPECT_EQ(kept[0].second, 0);
+        EXPECT_EQ(kept[1].second, 1);
+        logits[10] = 16.0f;
+        check_eq(ink::build_filtered_distribution(logits.data(), V, 0.8f, 1.0f, 0.0f, 10, -5.0f, 0, 0.05f),
+                 ref_dist(logits.data(), V, 0.8f, 1.0f, 0.0f, 10, -5.0f, 0, 0.05f, nullptr));
+        std::vector<float> large_l(V, -1000.0f);
+        large_l[1] = 6907.75537109375f;
+        large_l[2] = -1.5e-4f;
+        check_eq(ink::build_filtered_distribution(large_l.data(), V, 100.0f, 1.0f, 0.0f, -1, 0.0f, 0, 1e-30f),
+                 ref_dist(large_l.data(), V, 100.0f, 1.0f, 0.0f, -1, 0.0f, 0, 1e-30f, nullptr));
+        constexpr int K = 5;
+        std::vector<float> batch((size_t)(K + 1) * V);
+        for (int r = 0; r <= K; ++r) {
+            for (int i = 0; i < V; ++i) batch[(size_t)r * V + i] = logits[i] + 0.1f * (float)((r * 17 + i) % 7);
+        }
+        int32_t drafts[K] = {10, 20, 999, 10, 20};
+        std::vector<std::vector<std::pair<double, int32_t>>> q_dists(K);
+        std::vector<std::vector<std::pair<double, int32_t>>> t_dists(K + 1);
+        for (int r = 0; r < K; ++r) q_dists[r] = {{0.8, drafts[r]}, {0.2, 30}};
+        for (int r = 0; r <= K; ++r) {
+            t_dists[r] = ink::build_filtered_distribution(
+                batch.data() + (size_t)r * V, V, 0.9f, 0.95f, 0.0f, -1, 0.0f, 20, 0.0f);
+        }
+        for (uint32_t seed = 1; seed <= 50; ++seed) {
+            std::mt19937 r1(seed), r2(seed);
+            auto eager = ink::speculative_block_verify_distributions(t_dists, q_dists, drafts, K, r1);
+            auto lazy = ink::speculative_verify_sequence(
+                batch.data(), K, V, drafts, 0.9f, 0.95f, r2, 0.0f, &q_dists, nullptr, 20, 0.0f);
+            EXPECT_EQ(lazy.accepted, eager.accepted);
+            EXPECT_EQ(lazy.next_token, eager.next_token);
+            EXPECT_EQ(r1(), r2());
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
