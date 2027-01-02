@@ -751,6 +751,35 @@ __global__ void mg_nvfp4_gemv_t1_splitk_kernel(
         sum1 = mg_warp_sum(sum1);
         if (lane == 0) partial[(size_t)split_id * (size_t)N + (size_t)row1] = sum1;
     }
+#elif defined(__gfx942__)
+    const int warps_per_block = blockDim.x / warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int row0 = blockIdx.x * warps_per_block + wid;
+    if (row0 >= N) return;
+    const int split_id = blockIdx.y;
+    const int num_splits = gridDim.y;
+    const int n_blks_total = K >> 4;
+    const int total_pairs = K >> 5;
+    const int pairs_per_split = (total_pairs + num_splits - 1) / num_splits;
+    const int p_begin = split_id * pairs_per_split;
+    const int p_end = (p_begin + pairs_per_split < total_pairs) ? (p_begin + pairs_per_split) : total_pairs;
+    const uint8_t* wr0 = w_fp4 + (size_t)row0 * (size_t)(K >> 1);
+    const uint8_t* sr0 = w_sc + (size_t)row0 * (size_t)n_blks_total;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float sum0 = 0.0f;
+    for (int p = p_begin + lane; p < p_end; p += 64) {
+        const uint4 xv0 = x_u4[p * 4];
+        const uint4 xv1 = x_u4[p * 4 + 1];
+        const uint4 xv2 = x_u4[p * 4 + 2];
+        const uint4 xv3 = x_u4[p * 4 + 3];
+        const mg_u32x4_t w0 = mg_w_load_u4(wr0 + (size_t)p * 16u);
+        const uint16_t s0p = mg_w_load_u16(sr0 + (size_t)p * 2u);
+        sum0 += mg_dot16_e2m1_vec(xv0, xv1, w0[0], w0[1], mg_e4m3((uint8_t)(s0p & 0xFFu)));
+        sum0 += mg_dot16_e2m1_vec(xv2, xv3, w0[2], w0[3], mg_e4m3((uint8_t)(s0p >> 8)));
+    }
+    sum0 = mg_warp_sum(sum0);
+    if (lane == 0) partial[(size_t)split_id * (size_t)N + (size_t)row0] = sum0;
 #else
     __shared__ uint4 sh_x[kMgTileK / 8];
     const int warps_per_block = blockDim.x / warpSize;
@@ -922,6 +951,30 @@ __global__ void mg_nvfp4_gemv_t1_nr2_kernel(
         sum1 = mg_warp_sum(sum1);
         if (lane == 0) y[row1] = mg_f2bf(sum1 * global_scale);
     }
+#elif defined(__gfx942__)
+    const int warps_per_block = blockDim.x / warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int row0 = blockIdx.x * warps_per_block + wid;
+    if (row0 >= N) return;
+    const int n_blks_total = K >> 4;
+    const int total_pairs = K >> 5;
+    const uint8_t* wr0 = w_fp4 + (size_t)row0 * (size_t)(K >> 1);
+    const uint8_t* sr0 = w_sc + (size_t)row0 * (size_t)n_blks_total;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float sum0 = 0.0f;
+    for (int p = lane; p < total_pairs; p += 64) {
+        const uint4 xv0 = x_u4[p * 4];
+        const uint4 xv1 = x_u4[p * 4 + 1];
+        const uint4 xv2 = x_u4[p * 4 + 2];
+        const uint4 xv3 = x_u4[p * 4 + 3];
+        const mg_u32x4_t w0 = mg_w_load_u4(wr0 + (size_t)p * 16u);
+        const uint16_t s0p = mg_w_load_u16(sr0 + (size_t)p * 2u);
+        sum0 += mg_dot16_e2m1_vec(xv0, xv1, w0[0], w0[1], mg_e4m3((uint8_t)(s0p & 0xFFu)));
+        sum0 += mg_dot16_e2m1_vec(xv2, xv3, w0[2], w0[3], mg_e4m3((uint8_t)(s0p >> 8)));
+    }
+    sum0 = mg_warp_sum(sum0);
+    if (lane == 0) y[row0] = mg_f2bf(sum0 * global_scale);
 #else
     __shared__ uint4 sh_x[kMgTileK / 8];
     const int warps_per_block = blockDim.x / warpSize;
@@ -1197,6 +1250,45 @@ __global__ void mg_nvfp4_gemv_qkvg_t1_nr2_kernel(
         sum1 = mg_warp_sum(sum1);
         if (lane == 0) yd1[lr1] = mg_f2bf(sum1 * gs1);
     }
+#elif defined(__gfx942__)
+    const int warps_per_block = blockDim.x / warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int g_row0 = blockIdx.x * warps_per_block + wid;
+    const int total_N = Nq + Nk + Nv + Ng;
+    if (g_row0 >= total_N) return;
+    const uint8_t* wf0 = nullptr;
+    const uint8_t* ws0 = nullptr;
+    float gs0 = 0.0f;
+    __hip_bfloat16* yd0 = nullptr;
+    int lr0 = 0;
+    if (g_row0 < Nq) {
+        wf0 = wq_fp4; ws0 = wq_sc; gs0 = gsq; yd0 = yq; lr0 = g_row0;
+    } else if (g_row0 < Nq + Nk) {
+        wf0 = wk_fp4; ws0 = wk_sc; gs0 = gsk; yd0 = yk; lr0 = g_row0 - Nq;
+    } else if (g_row0 < Nq + Nk + Nv) {
+        wf0 = wv_fp4; ws0 = wv_sc; gs0 = gsv; yd0 = yv; lr0 = g_row0 - Nq - Nk;
+    } else {
+        wf0 = wg_fp4; ws0 = wg_sc; gs0 = gsg; yd0 = yg; lr0 = g_row0 - Nq - Nk - Nv;
+    }
+    const int n_blks_total = K >> 4;
+    const int total_pairs = K >> 5;
+    const uint8_t* wr0 = wf0 + (size_t)lr0 * (size_t)(K >> 1);
+    const uint8_t* sr0 = ws0 + (size_t)lr0 * (size_t)n_blks_total;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float sum0 = 0.0f;
+    for (int p = lane; p < total_pairs; p += 64) {
+        const uint4 xv0 = x_u4[p * 4];
+        const uint4 xv1 = x_u4[p * 4 + 1];
+        const uint4 xv2 = x_u4[p * 4 + 2];
+        const uint4 xv3 = x_u4[p * 4 + 3];
+        const mg_u32x4_t w0 = mg_w_load_u4(wr0 + (size_t)p * 16u);
+        const uint16_t s0p = mg_w_load_u16(sr0 + (size_t)p * 2u);
+        sum0 += mg_dot16_e2m1_vec(xv0, xv1, w0[0], w0[1], mg_e4m3((uint8_t)(s0p & 0xFFu)));
+        sum0 += mg_dot16_e2m1_vec(xv2, xv3, w0[2], w0[3], mg_e4m3((uint8_t)(s0p >> 8)));
+    }
+    sum0 = mg_warp_sum(sum0);
+    if (lane == 0) yd0[lr0] = mg_f2bf(sum0 * gs0);
 #else
     __shared__ uint4 sh_x[kMgTileK / 8];
     const int warps_per_block = blockDim.x / warpSize;
@@ -1481,6 +1573,42 @@ __global__ void mg_nvfp4_gate_up_swiglu_t1_lds_kernel(
                  fmaf(mg_dot16_e2m1_fdot2_gfx950(xv2, xv3, wg0[2], wg0[3]), scg0[1], g_sum0));
         u_sum0 = fmaf(mg_dot16_e2m1_fdot2_gfx950(xv0, xv1, wu0[0], wu0[1]), scu0[0],
                  fmaf(mg_dot16_e2m1_fdot2_gfx950(xv2, xv3, wu0[2], wu0[3]), scu0[1], u_sum0));
+    }
+    g_sum0 = mg_warp_sum(g_sum0) * gsg;
+    u_sum0 = mg_warp_sum(u_sum0) * gsu;
+    if (lane == 0) {
+        out[row0] = mg_f2bf((g_sum0 / (1.0f + expf(-g_sum0))) * u_sum0);
+    }
+#elif defined(__gfx942__)
+    const int warps_per_block = blockDim.x / warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int row0 = blockIdx.x * warps_per_block + wid;
+    if (row0 >= inter) return;
+    const int n_blks_total = K >> 4;
+    const int total_pairs = K >> 5;
+    const size_t w_stride = (size_t)(K >> 1);
+    const size_t sc_stride = (size_t)n_blks_total;
+    const uint8_t* wgr0 = wg_fp4 + (size_t)row0 * w_stride;
+    const uint8_t* sgr0 = wg_sc + (size_t)row0 * sc_stride;
+    const uint8_t* wur0 = wu_fp4 + (size_t)row0 * w_stride;
+    const uint8_t* sur0 = wu_sc + (size_t)row0 * sc_stride;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float g_sum0 = 0.0f;
+    float u_sum0 = 0.0f;
+    for (int p = lane; p < total_pairs; p += 64) {
+        const uint4 xv0 = x_u4[p * 4];
+        const uint4 xv1 = x_u4[p * 4 + 1];
+        const uint4 xv2 = x_u4[p * 4 + 2];
+        const uint4 xv3 = x_u4[p * 4 + 3];
+        const mg_u32x4_t wg0 = mg_w_load_u4(wgr0 + (size_t)p * 16u);
+        const uint16_t sg0 = mg_w_load_u16(sgr0 + (size_t)p * 2u);
+        const mg_u32x4_t wu0 = mg_w_load_u4(wur0 + (size_t)p * 16u);
+        const uint16_t su0 = mg_w_load_u16(sur0 + (size_t)p * 2u);
+        g_sum0 += mg_dot16_e2m1_vec(xv0, xv1, wg0[0], wg0[1], mg_e4m3((uint8_t)(sg0 & 0xFFu)));
+        g_sum0 += mg_dot16_e2m1_vec(xv2, xv3, wg0[2], wg0[3], mg_e4m3((uint8_t)(sg0 >> 8)));
+        u_sum0 += mg_dot16_e2m1_vec(xv0, xv1, wu0[0], wu0[1], mg_e4m3((uint8_t)(su0 & 0xFFu)));
+        u_sum0 += mg_dot16_e2m1_vec(xv2, xv3, wu0[2], wu0[3], mg_e4m3((uint8_t)(su0 >> 8)));
     }
     g_sum0 = mg_warp_sum(g_sum0) * gsg;
     u_sum0 = mg_warp_sum(u_sum0) * gsu;
@@ -4144,6 +4272,14 @@ __global__ void mg_mfma_splitk_reduce_swiglu_bf16_kernel(
     out[idx] = mg_f2bf((gv / (1.0f + expf(-gv))) * uv);
 }
 
+__device__ __forceinline__ mg_u32x4_t mg_mfma_load_u4(const uint8_t* ptr) {
+#if defined(__gfx950__)
+    return mg_nt_load_u4(ptr);
+#else
+    return mg_w_load_u4(ptr);
+#endif
+}
+
 template <int MTILES, bool IS_SPLITK>
 __global__ __launch_bounds__(256)
 void mg_nvfp4_gemm_gfx950_mfma32_kernel(
@@ -4157,8 +4293,12 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
     int N,
     int K,
     int num_splits) {
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
 #if defined(__gfx950__)
     constexpr int KTILE = (MTILES <= 2) ? 256 : 128;
+#else
+    constexpr int KTILE = 128;
+#endif
     constexpr int WBYTES = KTILE >> 1;
     constexpr int NWU4 = KTILE >> 5;
     constexpr int NK32 = KTILE >> 5;
@@ -4212,11 +4352,11 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
         if (v8 < n_u4_sc) {
             if (blk_n + r_half < N) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half][sw_col_sc]) =
-                    mg_nt_load_u4(w_sc + (size_t)(blk_n + r_half) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(w_sc + (size_t)(blk_n + r_half) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
             if (blk_n + r_half + 32 < N) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half + 32][sw_col_sc]) =
-                    mg_nt_load_u4(w_sc + (size_t)(blk_n + r_half + 32) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(w_sc + (size_t)(blk_n + r_half + 32) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
         }
         const int rem_sc = (sup_k >> 4) - (n_u4_sc << 4);
@@ -4243,11 +4383,11 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
                 if (v8 < n_u4_w) {
                     if (blk_n + r_half < N) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half][sw_col_sc]) =
-                            mg_nt_load_u4(w_fp4 + (size_t)(blk_n + r_half) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + r_half) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                     if (blk_n + r_half + 32 < N) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half + 32][sw_col_sc]) =
-                            mg_nt_load_u4(w_fp4 + (size_t)(blk_n + r_half + 32) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + r_half + 32) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                 }
             } else {
@@ -4256,7 +4396,7 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
                 if (wv < n_u4_w && blk_n + wr < N) {
                     const int sw = (wv ^ (wr & 3)) * 16;
                     *reinterpret_cast<mg_u32x4_t*>(&sh_w[wr][sw]) =
-                        mg_nt_load_u4(w_fp4 + (size_t)(blk_n + wr) * w_stride + (size_t)(k0 >> 1) + (size_t)wv * 16u);
+                        mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + wr) * w_stride + (size_t)(k0 >> 1) + (size_t)wv * 16u);
                 }
             }
             __syncthreads();
@@ -4266,9 +4406,10 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
             #pragma unroll
             for (int ks = 0; ks < NK32; ++ks) {
                 if (ks >= n_k32) break;
+                const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
+#if defined(__gfx950__)
                 mg_s16x8_gfx950_t w_reg = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (row_valid) {
-                    const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
                     const uint32_t w32 = *reinterpret_cast<const uint32_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 4]);
                     const int sc_idx = sc_base + ks * 2 + (k_grp >> 1);
                     const uint8_t sb = sh_sc[row_in_blk][((sc_idx >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx & 15)];
@@ -4281,6 +4422,27 @@ void mg_nvfp4_gemm_gfx950_mfma32_kernel(
                     const mg_s16x8_gfx950_t x_reg = __builtin_bit_cast(mg_s16x8_gfx950_t, xv);
                     acc[mt] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(w_reg, x_reg, acc[mt], 0, 0, 0);
                 }
+#else
+                mg_bf16x4_t w_reg0 = {0, 0, 0, 0};
+                mg_bf16x4_t w_reg1 = {0, 0, 0, 0};
+                if (row_valid) {
+                    const int sc_idx0 = sc_base + ks * 2;
+                    const int sc_idx1 = sc_idx0 + 1;
+                    const uint8_t sb0 = sh_sc[row_in_blk][((sc_idx0 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx0 & 15)];
+                    const uint8_t sb1 = sh_sc[row_in_blk][((sc_idx1 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx1 & 15)];
+                    const uint16_t w16_0 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 2]);
+                    const uint16_t w16_1 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + 8 + k_grp * 2]);
+                    w_reg0 = mg_unpack4_e2m1_scaled_bf16(w16_0, mg_e4m3(sb0));
+                    w_reg1 = mg_unpack4_e2m1_scaled_bf16(w16_1, mg_e4m3(sb1));
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MTILES; ++mt) {
+                    const uint2 xv0 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + k_grp * 4]);
+                    const uint2 xv1 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + 16 + k_grp * 4]);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg0, *reinterpret_cast<const mg_bf16x4_t*>(&xv0), acc[mt], 0, 0, 0);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg1, *reinterpret_cast<const mg_bf16x4_t*>(&xv1), acc[mt], 0, 0, 0);
+                }
+#endif
             }
             __syncthreads();
         }
@@ -4323,8 +4485,12 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
     int M,
     int K,
     int num_splits) {
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
 #if defined(__gfx950__)
     constexpr int KTILE = (MTILES <= 2) ? 256 : 128;
+#else
+    constexpr int KTILE = 128;
+#endif
     constexpr int WBYTES = KTILE >> 1;
     constexpr int NWU4 = KTILE >> 5;
     constexpr int NK32 = KTILE >> 5;
@@ -4419,11 +4585,11 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
         if (v8 < n_u4_sc) {
             if (sr_a) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half][sw_col_sc]) =
-                    mg_nt_load_u4(sr_a + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(sr_a + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
             if (sr_b) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half + 32][sw_col_sc]) =
-                    mg_nt_load_u4(sr_b + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(sr_b + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
         }
         const int rem_sc = (sup_k >> 4) - (n_u4_sc << 4);
@@ -4450,11 +4616,11 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
                 if (v8 < n_u4_w) {
                     if (wr_a) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half][sw_col_sc]) =
-                            mg_nt_load_u4(wr_a + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(wr_a + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                     if (wr_b) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half + 32][sw_col_sc]) =
-                            mg_nt_load_u4(wr_b + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(wr_b + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                 }
             } else {
@@ -4463,7 +4629,7 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
                 if (wv < n_u4_w && wr_128) {
                     const int sw = (wv ^ (wr & 3)) * 16;
                     *reinterpret_cast<mg_u32x4_t*>(&sh_w[wr][sw]) =
-                        mg_nt_load_u4(wr_128 + (size_t)(k0 >> 1) + (size_t)wv * 16u);
+                        mg_mfma_load_u4(wr_128 + (size_t)(k0 >> 1) + (size_t)wv * 16u);
                 }
             }
             __syncthreads();
@@ -4473,9 +4639,10 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
             #pragma unroll
             for (int ks = 0; ks < NK32; ++ks) {
                 if (ks >= n_k32) break;
+                const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
+#if defined(__gfx950__)
                 mg_s16x8_gfx950_t w_reg = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (row_valid) {
-                    const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
                     const uint32_t w32 = *reinterpret_cast<const uint32_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 4]);
                     const int sc_idx = sc_base + ks * 2 + (k_grp >> 1);
                     const uint8_t sb = sh_sc[row_in_blk][((sc_idx >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx & 15)];
@@ -4488,6 +4655,27 @@ void mg_nvfp4_qkvg_gfx950_mfma32_kernel(
                     const mg_s16x8_gfx950_t x_reg = __builtin_bit_cast(mg_s16x8_gfx950_t, xv);
                     acc[mt] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(w_reg, x_reg, acc[mt], 0, 0, 0);
                 }
+#else
+                mg_bf16x4_t w_reg0 = {0, 0, 0, 0};
+                mg_bf16x4_t w_reg1 = {0, 0, 0, 0};
+                if (row_valid) {
+                    const int sc_idx0 = sc_base + ks * 2;
+                    const int sc_idx1 = sc_idx0 + 1;
+                    const uint8_t sb0 = sh_sc[row_in_blk][((sc_idx0 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx0 & 15)];
+                    const uint8_t sb1 = sh_sc[row_in_blk][((sc_idx1 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx1 & 15)];
+                    const uint16_t w16_0 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 2]);
+                    const uint16_t w16_1 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + 8 + k_grp * 2]);
+                    w_reg0 = mg_unpack4_e2m1_scaled_bf16(w16_0, mg_e4m3(sb0));
+                    w_reg1 = mg_unpack4_e2m1_scaled_bf16(w16_1, mg_e4m3(sb1));
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MTILES; ++mt) {
+                    const uint2 xv0 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + k_grp * 4]);
+                    const uint2 xv1 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + 16 + k_grp * 4]);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg0, *reinterpret_cast<const mg_bf16x4_t*>(&xv0), acc[mt], 0, 0, 0);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg1, *reinterpret_cast<const mg_bf16x4_t*>(&xv1), acc[mt], 0, 0, 0);
+                }
+#endif
             }
             __syncthreads();
         }
@@ -4538,8 +4726,18 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
     int inter,
     int K,
     int num_splits) {
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
 #if defined(__gfx950__)
     constexpr int KTILE = (MTILES == 1) ? 256 : 128;
+    constexpr int KSUP = 1024;
+    constexpr int SC_COLS = 64;
+    constexpr int SC_MASK = 3;
+#else
+    constexpr int KTILE = 128;
+    constexpr int KSUP = 512;
+    constexpr int SC_COLS = 32;
+    constexpr int SC_MASK = 1;
+#endif
     constexpr int WBYTES = KTILE >> 1;
     constexpr int NWU4 = KTILE >> 5;
     constexpr int NK32 = KTILE >> 5;
@@ -4563,8 +4761,8 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
 
     alignas(16) __shared__ uint8_t sh_wg[64][WBYTES];
     alignas(16) __shared__ uint8_t sh_wu[64][WBYTES];
-    alignas(16) __shared__ uint8_t sh_sg[64][64];
-    alignas(16) __shared__ uint8_t sh_su[64][64];
+    alignas(16) __shared__ uint8_t sh_sg[64][SC_COLS];
+    alignas(16) __shared__ uint8_t sh_su[64][SC_COLS];
     alignas(16) __shared__ short sh_x[MTILES * 16][KTILE + 8];
 
     if (M < MTILES * 16) {
@@ -4595,21 +4793,22 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
     const int wr4 = tid >> 2;
     const int wv4 = tid & 3;
     const int sw_col_4 = (wv4 ^ (wr4 & 3)) * 16;
+    const int sw_col_sc = (wv4 ^ (wr4 & SC_MASK)) * 16;
 
-    for (int k_sup = k_begin; k_sup < k_end; k_sup += 1024) {
-        const int sup_k = (k_sup + 1024 <= k_end) ? 1024 : (k_end - k_sup);
+    for (int k_sup = k_begin; k_sup < k_end; k_sup += KSUP) {
+        const int sup_k = (k_sup + KSUP <= k_end) ? KSUP : (k_end - k_sup);
         const int n_u4_sc = sup_k >> 8;
         if (wv4 < n_u4_sc && blk_n + wr4 < inter) {
             const size_t soff = (size_t)(blk_n + wr4) * sc_stride + (size_t)(k_sup >> 4) + (size_t)wv4 * 16u;
-            *reinterpret_cast<mg_u32x4_t*>(&sh_sg[wr4][sw_col_4]) = mg_nt_load_u4(wg_sc + soff);
-            *reinterpret_cast<mg_u32x4_t*>(&sh_su[wr4][sw_col_4]) = mg_nt_load_u4(wu_sc + soff);
+            *reinterpret_cast<mg_u32x4_t*>(&sh_sg[wr4][sw_col_sc]) = mg_mfma_load_u4(wg_sc + soff);
+            *reinterpret_cast<mg_u32x4_t*>(&sh_su[wr4][sw_col_sc]) = mg_mfma_load_u4(wu_sc + soff);
         }
         const int rem_sc = (sup_k >> 4) - (n_u4_sc << 4);
         if (rem_sc > 0 && tid < 64 && blk_n + tid < inter) {
             const size_t soff = (size_t)(blk_n + tid) * sc_stride + (size_t)(k_sup >> 4) + (size_t)(n_u4_sc << 4);
             for (int b = 0; b < rem_sc; ++b) {
                 const int c = (n_u4_sc << 4) + b;
-                const int pos = ((c >> 4) ^ (tid & 3)) * 16 + (c & 15);
+                const int pos = ((c >> 4) ^ (tid & SC_MASK)) * 16 + (c & 15);
                 sh_sg[tid][pos] = wg_sc[soff + b];
                 sh_su[tid][pos] = wu_sc[soff + b];
             }
@@ -4630,20 +4829,20 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
                 if (v8 < n_u4_w) {
                     if (blk_n + r_half < inter) {
                         const size_t woff = (size_t)(blk_n + r_half) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u;
-                        *reinterpret_cast<mg_u32x4_t*>(&sh_wg[r_half][sw_col_w8]) = mg_nt_load_u4(wg_fp4 + woff);
-                        *reinterpret_cast<mg_u32x4_t*>(&sh_wu[r_half][sw_col_w8]) = mg_nt_load_u4(wu_fp4 + woff);
+                        *reinterpret_cast<mg_u32x4_t*>(&sh_wg[r_half][sw_col_w8]) = mg_mfma_load_u4(wg_fp4 + woff);
+                        *reinterpret_cast<mg_u32x4_t*>(&sh_wu[r_half][sw_col_w8]) = mg_mfma_load_u4(wu_fp4 + woff);
                     }
                     if (blk_n + r_half + 32 < inter) {
                         const size_t woff = (size_t)(blk_n + r_half + 32) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u;
-                        *reinterpret_cast<mg_u32x4_t*>(&sh_wg[r_half + 32][sw_col_w8]) = mg_nt_load_u4(wg_fp4 + woff);
-                        *reinterpret_cast<mg_u32x4_t*>(&sh_wu[r_half + 32][sw_col_w8]) = mg_nt_load_u4(wu_fp4 + woff);
+                        *reinterpret_cast<mg_u32x4_t*>(&sh_wg[r_half + 32][sw_col_w8]) = mg_mfma_load_u4(wg_fp4 + woff);
+                        *reinterpret_cast<mg_u32x4_t*>(&sh_wu[r_half + 32][sw_col_w8]) = mg_mfma_load_u4(wu_fp4 + woff);
                     }
                 }
             } else {
                 if (wv4 < n_u4_w && blk_n + wr4 < inter) {
                     const size_t woff = (size_t)(blk_n + wr4) * w_stride + (size_t)(k0 >> 1) + (size_t)wv4 * 16u;
-                    *reinterpret_cast<mg_u32x4_t*>(&sh_wg[wr4][sw_col_4]) = mg_nt_load_u4(wg_fp4 + woff);
-                    *reinterpret_cast<mg_u32x4_t*>(&sh_wu[wr4][sw_col_4]) = mg_nt_load_u4(wu_fp4 + woff);
+                    *reinterpret_cast<mg_u32x4_t*>(&sh_wg[wr4][sw_col_4]) = mg_mfma_load_u4(wg_fp4 + woff);
+                    *reinterpret_cast<mg_u32x4_t*>(&sh_wu[wr4][sw_col_4]) = mg_mfma_load_u4(wu_fp4 + woff);
                 }
             }
             __syncthreads();
@@ -4653,10 +4852,11 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
             #pragma unroll
             for (int ks = 0; ks < NK32; ++ks) {
                 if (ks >= n_k32) break;
+                const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
+#if defined(__gfx950__)
                 mg_s16x8_gfx950_t wg_reg = {0, 0, 0, 0, 0, 0, 0, 0};
                 mg_s16x8_gfx950_t wu_reg = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (row_valid) {
-                    const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
                     const uint32_t wg32 = *reinterpret_cast<const uint32_t*>(&sh_wg[row_in_blk][w_chunk * 16 + k_grp * 4]);
                     const uint32_t wu32 = *reinterpret_cast<const uint32_t*>(&sh_wu[row_in_blk][w_chunk * 16 + k_grp * 4]);
                     const int sc_idx = sc_base + ks * 2 + (k_grp >> 1);
@@ -4673,6 +4873,37 @@ void mg_nvfp4_gate_up_swiglu_gfx950_mfma32_kernel(
                     g_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(wg_reg, x_reg, g_acc[mt], 0, 0, 0);
                     u_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(wu_reg, x_reg, u_acc[mt], 0, 0, 0);
                 }
+#else
+                mg_bf16x4_t wg_reg0 = {0, 0, 0, 0};
+                mg_bf16x4_t wu_reg0 = {0, 0, 0, 0};
+                mg_bf16x4_t wg_reg1 = {0, 0, 0, 0};
+                mg_bf16x4_t wu_reg1 = {0, 0, 0, 0};
+                if (row_valid) {
+                    const int sc_idx0 = sc_base + ks * 2;
+                    const int sc_idx1 = sc_idx0 + 1;
+                    const int sc_pos0 = ((sc_idx0 >> 4) ^ (row_in_blk & SC_MASK)) * 16 + (sc_idx0 & 15);
+                    const int sc_pos1 = ((sc_idx1 >> 4) ^ (row_in_blk & SC_MASK)) * 16 + (sc_idx1 & 15);
+                    const uint16_t wg16_0 = *reinterpret_cast<const uint16_t*>(&sh_wg[row_in_blk][w_chunk * 16 + k_grp * 2]);
+                    const uint16_t wu16_0 = *reinterpret_cast<const uint16_t*>(&sh_wu[row_in_blk][w_chunk * 16 + k_grp * 2]);
+                    const uint16_t wg16_1 = *reinterpret_cast<const uint16_t*>(&sh_wg[row_in_blk][w_chunk * 16 + 8 + k_grp * 2]);
+                    const uint16_t wu16_1 = *reinterpret_cast<const uint16_t*>(&sh_wu[row_in_blk][w_chunk * 16 + 8 + k_grp * 2]);
+                    wg_reg0 = mg_unpack4_e2m1_scaled_bf16(wg16_0, mg_e4m3(sh_sg[row_in_blk][sc_pos0]));
+                    wu_reg0 = mg_unpack4_e2m1_scaled_bf16(wu16_0, mg_e4m3(sh_su[row_in_blk][sc_pos0]));
+                    wg_reg1 = mg_unpack4_e2m1_scaled_bf16(wg16_1, mg_e4m3(sh_sg[row_in_blk][sc_pos1]));
+                    wu_reg1 = mg_unpack4_e2m1_scaled_bf16(wu16_1, mg_e4m3(sh_su[row_in_blk][sc_pos1]));
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MTILES; ++mt) {
+                    const uint2 xv0 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + k_grp * 4]);
+                    const uint2 xv1 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + 16 + k_grp * 4]);
+                    const mg_bf16x4_t x0 = *reinterpret_cast<const mg_bf16x4_t*>(&xv0);
+                    const mg_bf16x4_t x1 = *reinterpret_cast<const mg_bf16x4_t*>(&xv1);
+                    g_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(wg_reg0, x0, g_acc[mt], 0, 0, 0);
+                    u_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(wu_reg0, x0, u_acc[mt], 0, 0, 0);
+                    g_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(wg_reg1, x1, g_acc[mt], 0, 0, 0);
+                    u_acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(wu_reg1, x1, u_acc[mt], 0, 0, 0);
+                }
+#endif
             }
             __syncthreads();
         }
@@ -4726,8 +4957,12 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
     int M,
     int V,
     int K) {
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
 #if defined(__gfx950__)
     constexpr int KTILE = (MTILES <= 2) ? 256 : 128;
+#else
+    constexpr int KTILE = 128;
+#endif
     constexpr int WBYTES = KTILE >> 1;
     constexpr int NWU4 = KTILE >> 5;
     constexpr int NK32 = KTILE >> 5;
@@ -4771,11 +5006,11 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
         if (v8 < n_u4_sc) {
             if (blk_n + r_half < V) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half][sw_col_sc]) =
-                    mg_nt_load_u4(w_sc + (size_t)(blk_n + r_half) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(w_sc + (size_t)(blk_n + r_half) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
             if (blk_n + r_half + 32 < V) {
                 *reinterpret_cast<mg_u32x4_t*>(&sh_sc[r_half + 32][sw_col_sc]) =
-                    mg_nt_load_u4(w_sc + (size_t)(blk_n + r_half + 32) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
+                    mg_mfma_load_u4(w_sc + (size_t)(blk_n + r_half + 32) * sc_stride + (size_t)(k_sup >> 4) + (size_t)v8 * 16u);
             }
         }
         const int rem_sc = (sup_k >> 4) - (n_u4_sc << 4);
@@ -4802,11 +5037,11 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
                 if (v8 < n_u4_w) {
                     if (blk_n + r_half < V) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half][sw_col_sc]) =
-                            mg_nt_load_u4(w_fp4 + (size_t)(blk_n + r_half) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + r_half) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                     if (blk_n + r_half + 32 < V) {
                         *reinterpret_cast<mg_u32x4_t*>(&sh_w[r_half + 32][sw_col_sc]) =
-                            mg_nt_load_u4(w_fp4 + (size_t)(blk_n + r_half + 32) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
+                            mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + r_half + 32) * w_stride + (size_t)(k0 >> 1) + (size_t)v8 * 16u);
                     }
                 }
             } else {
@@ -4815,7 +5050,7 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
                 if (wv < n_u4_w && blk_n + wr < V) {
                     const int sw = (wv ^ (wr & 3)) * 16;
                     *reinterpret_cast<mg_u32x4_t*>(&sh_w[wr][sw]) =
-                        mg_nt_load_u4(w_fp4 + (size_t)(blk_n + wr) * w_stride + (size_t)(k0 >> 1) + (size_t)wv * 16u);
+                        mg_mfma_load_u4(w_fp4 + (size_t)(blk_n + wr) * w_stride + (size_t)(k0 >> 1) + (size_t)wv * 16u);
                 }
             }
             __syncthreads();
@@ -4825,9 +5060,10 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
             #pragma unroll
             for (int ks = 0; ks < NK32; ++ks) {
                 if (ks >= n_k32) break;
+                const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
+#if defined(__gfx950__)
                 mg_s16x8_gfx950_t w_reg = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (row_valid) {
-                    const int w_chunk = (NWU4 == 8) ? (ks ^ (row_in_blk & 7)) : (ks ^ (row_in_blk & 3));
                     const uint32_t w32 = *reinterpret_cast<const uint32_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 4]);
                     const int sc_idx = sc_base + ks * 2 + (k_grp >> 1);
                     const uint8_t sb = sh_sc[row_in_blk][((sc_idx >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx & 15)];
@@ -4840,6 +5076,27 @@ void mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel(
                     const mg_s16x8_gfx950_t x_reg = __builtin_bit_cast(mg_s16x8_gfx950_t, xv);
                     acc[mt] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(w_reg, x_reg, acc[mt], 0, 0, 0);
                 }
+#else
+                mg_bf16x4_t w_reg0 = {0, 0, 0, 0};
+                mg_bf16x4_t w_reg1 = {0, 0, 0, 0};
+                if (row_valid) {
+                    const int sc_idx0 = sc_base + ks * 2;
+                    const int sc_idx1 = sc_idx0 + 1;
+                    const uint8_t sb0 = sh_sc[row_in_blk][((sc_idx0 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx0 & 15)];
+                    const uint8_t sb1 = sh_sc[row_in_blk][((sc_idx1 >> 4) ^ (row_in_blk & 7)) * 16 + (sc_idx1 & 15)];
+                    const uint16_t w16_0 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + k_grp * 2]);
+                    const uint16_t w16_1 = *reinterpret_cast<const uint16_t*>(&sh_w[row_in_blk][w_chunk * 16 + 8 + k_grp * 2]);
+                    w_reg0 = mg_unpack4_e2m1_scaled_bf16(w16_0, mg_e4m3(sb0));
+                    w_reg1 = mg_unpack4_e2m1_scaled_bf16(w16_1, mg_e4m3(sb1));
+                }
+                #pragma unroll
+                for (int mt = 0; mt < MTILES; ++mt) {
+                    const uint2 xv0 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + k_grp * 4]);
+                    const uint2 xv1 = *reinterpret_cast<const uint2*>(&sh_x[mt * 16 + n_local][ks * 32 + 16 + k_grp * 4]);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg0, *reinterpret_cast<const mg_bf16x4_t*>(&xv0), acc[mt], 0, 0, 0);
+                    acc[mt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(w_reg1, *reinterpret_cast<const mg_bf16x4_t*>(&xv1), acc[mt], 0, 0, 0);
+                }
+#endif
             }
             __syncthreads();
         }
@@ -8175,6 +8432,38 @@ __global__ void mg_nvfp4_lm_head_softcap_t1_nr2_kernel(
         sum1 = mg_warp_sum(sum1);
         if (lane == 0) logits_out[row1] = finish(sum1);
     }
+#elif defined(__gfx942__)
+    const int warps_per_block = blockDim.x / warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int lane = threadIdx.x & (warpSize - 1);
+    const int row0 = blockIdx.x * warps_per_block + wid;
+    if (row0 >= V) return;
+    const int n_blks_total = K >> 4;
+    const int total_pairs = K >> 5;
+    const uint8_t* wr0 = w_fp4 + (size_t)row0 * (size_t)(K >> 1);
+    const uint8_t* sr0 = w_sc + (size_t)row0 * (size_t)n_blks_total;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+    float sum0 = 0.0f;
+    for (int p = lane; p < total_pairs; p += 64) {
+        const uint4 xv0 = x_u4[p * 4];
+        const uint4 xv1 = x_u4[p * 4 + 1];
+        const uint4 xv2 = x_u4[p * 4 + 2];
+        const uint4 xv3 = x_u4[p * 4 + 3];
+        const mg_u32x4_t w0 = mg_w_load_u4(wr0 + (size_t)p * 16u);
+        const uint16_t s0p = mg_w_load_u16(sr0 + (size_t)p * 2u);
+        sum0 += mg_dot16_e2m1_vec(xv0, xv1, w0[0], w0[1], mg_e4m3((uint8_t)(s0p & 0xFFu)));
+        sum0 += mg_dot16_e2m1_vec(xv2, xv3, w0[2], w0[3], mg_e4m3((uint8_t)(s0p >> 8)));
+    }
+    sum0 = mg_warp_sum(sum0);
+    if (lane == 0) {
+        float val = sum0 * global_scale;
+        if (softcap > 0.0f) {
+            val = softcap * tanhf(val * (output_multiplier / softcap));
+        } else if (output_multiplier != 1.0f) {
+            val *= output_multiplier;
+        }
+        logits_out[row0] = val;
+    }
 #else
     __shared__ uint4 sh_x[kMgTileK / 8];
     const int warps_per_block = blockDim.x / warpSize;
@@ -8452,13 +8741,17 @@ __global__ void mg_dequant_nvfp4_to_bf16_kernel(
     float global_scale,
     __hip_bfloat16* __restrict__ dst_bf16,
     int64_t total_u32) {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
     const int64_t blk = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     const int64_t idx = blk << 1;
     if (idx >= total_u32) return;
     const uint2 u2 = mg_nt_load_u2(w_fp4 + (idx << 2));
     const uint8_t sb = __builtin_nontemporal_load(w_sc + blk);
+#if defined(__gfx950__)
     const float s = mg_e4m3_gfx950(sb) * global_scale;
+#else
+    const float s = mg_e4m3(sb) * global_scale;
+#endif
     uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16);
     dst4[idx] = mg_unpack8_e2m1_to_bf16_u4(u2.x, s);
     dst4[idx + 1] = mg_unpack8_e2m1_to_bf16_u4(u2.y, s);
@@ -8481,14 +8774,18 @@ __global__ void mg_dequant_nvfp4_qkvg_to_bf16_kernel(
     float gsg,
     __hip_bfloat16* __restrict__ dst_bf16,
     int64_t total_u32) {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
     const int64_t blk = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     const int64_t idx = blk << 1;
     if (idx >= total_u32) return;
     const float gs = (idx < u32_q) ? gsq : ((idx < u32_qk) ? gsk : ((idx < u32_qkv) ? gsv : gsg));
     const uint2 u2 = mg_nt_load_u2(w_fp4 + (idx << 2));
     const uint8_t sb = __builtin_nontemporal_load(w_sc + blk);
+#if defined(__gfx950__)
     const float s = mg_e4m3_gfx950(sb) * gs;
+#else
+    const float s = mg_e4m3(sb) * gs;
+#endif
     uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16);
     dst4[idx] = mg_unpack8_e2m1_to_bf16_u4(u2.x, s);
     dst4[idx + 1] = mg_unpack8_e2m1_to_bf16_u4(u2.y, s);
@@ -8510,14 +8807,18 @@ __global__ void mg_dequant_nvfp4_pair_to_bf16_kernel(
     float gsb,
     __hip_bfloat16* __restrict__ dst_bf16,
     int64_t total_u32) {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || MG_IS_CDNA_MFMA
     const int64_t blk = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     const int64_t idx = blk << 1;
     if (idx >= total_u32) return;
     const float gs = (idx < u32_a) ? gsa : gsb;
     const uint2 u2 = mg_nt_load_u2(w_fp4 + (idx << 2));
     const uint8_t sb = __builtin_nontemporal_load(w_sc + blk);
+#if defined(__gfx950__)
     const float s = mg_e4m3_gfx950(sb) * gs;
+#else
+    const float s = mg_e4m3(sb) * gs;
+#endif
     uint4* dst4 = reinterpret_cast<uint4*>(dst_bf16);
     dst4[idx] = mg_unpack8_e2m1_to_bf16_u4(u2.x, s);
     dst4[idx + 1] = mg_unpack8_e2m1_to_bf16_u4(u2.y, s);
@@ -8614,6 +8915,18 @@ static bool mg_host_is_gfx950() {
         hipDeviceProp_t prop{};
         (void)hipGetDeviceProperties(&prop, dev);
         cached = (prop.warpSize == 64 && std::strncmp(prop.gcnArchName, "gfx950", 6) == 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool mg_host_is_gfx942() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        (void)hipGetDevice(&dev);
+        hipDeviceProp_t prop{};
+        (void)hipGetDeviceProperties(&prop, dev);
+        cached = (prop.warpSize == 64 && std::strncmp(prop.gcnArchName, "gfx942", 6) == 0) ? 1 : 0;
     }
     return cached != 0;
 }
@@ -8724,7 +9037,7 @@ void launch_mg_nvfp4_gemv(
     const int ws = mg_device_warp_size();
     const int warps_per_block = 4;
     if (M == 1) {
-        const int rows_per_block = warps_per_block * 2;
+        const int rows_per_block = mg_host_is_gfx942() ? warps_per_block : (warps_per_block * 2);
         const int blocks_n = (N + rows_per_block - 1) / rows_per_block;
         const int sk = muse_glimmer_rocm_choose_split_k(N, K, rows_per_block, mg_device_cu_count());
         if (sk > 1 && splitk_scratch && splitk_scratch_floats >= (size_t)sk * (size_t)N) {
@@ -8743,7 +9056,7 @@ void launch_mg_nvfp4_gemv(
             x, w_fp4, w_sc, global_scale, y, N, K);
         return;
     }
-    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, N, K, mg_host_is_gfx950())) {
+    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, N, K, mg_host_is_gfx950() || (mg_host_is_cdna_mfma() && M > 16))) {
         const int sk = muse_glimmer_rocm_cdna_mfma_split_k(M, N, K, mg_device_cu_count());
         const bool use_sk = (sk > 1 && splitk_scratch && splitk_scratch_floats >= (size_t)sk * (size_t)M * (size_t)N);
         auto launch_mfma32 = [&]<int MT>() {
@@ -8841,7 +9154,7 @@ void launch_mg_nvfp4_gemv_qkvg(
     const int ws = mg_device_warp_size();
     const int warps_per_block = 4;
     if (M == 1) {
-        const int rows_per_block = warps_per_block * 2;
+        const int rows_per_block = mg_host_is_gfx942() ? warps_per_block : (warps_per_block * 2);
         const int blocks_n = (total_N + rows_per_block - 1) / rows_per_block;
         hipLaunchKernelGGL(
             mg_nvfp4_gemv_qkvg_t1_nr2_kernel, dim3(blocks_n),
@@ -8852,7 +9165,7 @@ void launch_mg_nvfp4_gemv_qkvg(
             wg_fp4, wg_sc, gsg, Ng, yg, K);
         return;
     }
-    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, total_N, K, mg_host_is_gfx950())) {
+    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, total_N, K, mg_host_is_gfx950() || (mg_host_is_cdna_mfma() && M > 16))) {
         const int sk = muse_glimmer_rocm_cdna_mfma_split_k(M, total_N, K, mg_device_cu_count());
         const bool use_sk = (sk > 1 && splitk_scratch && splitk_scratch_floats >= (size_t)sk * (size_t)M * (size_t)total_N);
         auto launch_qkvg32 = [&]<int MT>() {
@@ -8960,14 +9273,14 @@ void launch_mg_nvfp4_gate_up_swiglu(
     const int ws = mg_device_warp_size();
     const int warps_per_block = 4;
     if (M == 1) {
-        const int rows_per_block = mg_host_is_gfx950() ? warps_per_block : (warps_per_block * 2);
+        const int rows_per_block = (mg_host_is_gfx950() || mg_host_is_gfx942()) ? warps_per_block : (warps_per_block * 2);
         hipLaunchKernelGGL(
             mg_nvfp4_gate_up_swiglu_t1_lds_kernel, dim3((inter + rows_per_block - 1) / rows_per_block),
             dim3(warps_per_block * ws), 0, stream,
             x, wg_fp4, wg_sc, gsg, wu_fp4, wu_sc, gsu, out, inter, K);
         return;
     }
-    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, inter, K, mg_host_is_gfx950())) {
+    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, inter, K, mg_host_is_gfx950() || (mg_host_is_cdna_mfma() && M > 16))) {
         const int sk = muse_glimmer_rocm_cdna_mfma_split_k(M, inter, K, mg_device_cu_count());
         const bool use_sk = (sk > 1 && splitk_scratch && splitk_scratch_floats >= (size_t)sk * (size_t)M * (size_t)inter * 2u);
         auto launch_gu32 = [&]<int MT>() {
@@ -9836,14 +10149,14 @@ void launch_mg_nvfp4_lm_head_softcap(
     const int ws = mg_device_warp_size();
     const int warps_per_block = 4;
     if (M == 1) {
-        const int rows_per_block = warps_per_block * 2;
+        const int rows_per_block = mg_host_is_gfx942() ? warps_per_block : (warps_per_block * 2);
         hipLaunchKernelGGL(
             mg_nvfp4_lm_head_softcap_t1_nr2_kernel, dim3((V + rows_per_block - 1) / rows_per_block),
             dim3(warps_per_block * ws), 0, stream,
             x, w_fp4, w_sc, global_scale, output_multiplier, softcap, logits_out, V, K);
         return;
     }
-    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, V, K, mg_host_is_gfx950())) {
+    if (muse_glimmer_rocm_use_cdna_mfma_nvfp4(M, V, K, mg_host_is_gfx950() || (mg_host_is_cdna_mfma() && M > 16))) {
         if (M <= 16) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(mg_nvfp4_lm_head_softcap_gfx950_mfma32_kernel<1>),
@@ -9908,7 +10221,7 @@ void launch_mg_dequant_nvfp4_to_bf16(
     hipStream_t stream) {
     if (!w_fp4 || !w_sc || !dst_bf16 || N <= 0 || K <= 0 || (K & 31) != 0) return;
     const int64_t total_u32 = (int64_t)N * (int64_t)(K >> 3);
-    const int64_t work_items = mg_host_is_gfx950() ? (total_u32 >> 1) : total_u32;
+    const int64_t work_items = mg_host_is_cdna_mfma() ? (total_u32 >> 1) : total_u32;
     const int threads = 256;
     const int blocks = (int)((work_items + threads - 1) / threads);
     hipLaunchKernelGGL(
@@ -9933,7 +10246,7 @@ void launch_mg_dequant_nvfp4_qkvg_to_bf16(
     const int64_t u32_qk = (int64_t)(Nq + Nk) * row_u32;
     const int64_t u32_qkv = (int64_t)(Nq + Nk + Nv) * row_u32;
     const int64_t total_u32 = (int64_t)total_N * row_u32;
-    const int64_t work_items = mg_host_is_gfx950() ? (total_u32 >> 1) : total_u32;
+    const int64_t work_items = mg_host_is_cdna_mfma() ? (total_u32 >> 1) : total_u32;
     const int threads = 256;
     const int blocks = (int)((work_items + threads - 1) / threads);
     hipLaunchKernelGGL(
@@ -9954,7 +10267,7 @@ void launch_mg_dequant_nvfp4_pair_to_bf16(
     const int64_t row_u32 = (int64_t)(K >> 3);
     const int64_t u32_a = (int64_t)Na * row_u32;
     const int64_t total_u32 = (int64_t)total_N * row_u32;
-    const int64_t work_items = mg_host_is_gfx950() ? (total_u32 >> 1) : total_u32;
+    const int64_t work_items = mg_host_is_cdna_mfma() ? (total_u32 >> 1) : total_u32;
     const int threads = 256;
     const int blocks = (int)((work_items + threads - 1) / threads);
     hipLaunchKernelGGL(

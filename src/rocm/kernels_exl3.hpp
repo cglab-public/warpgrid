@@ -57,7 +57,7 @@ struct Exl3TrellisDecoder {
     struct RawTile {
         uint32_t rw0;
         uint32_t rw1;
-#if defined(__gfx950__)
+#if defined(__gfx950__) || defined(__gfx942__)
         uint32_t rw2;
 #endif
     };
@@ -93,7 +93,7 @@ struct Exl3TrellisDecoder {
         __device__ __forceinline__ RawTile load_raw(const uint32_t* __restrict__ ptr, uint32_t lane) const {
             RawTile raw{};
             if constexpr (BITS_X2 <= 8) {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || defined(__gfx942__)
                 (void)lane;
                 raw.rw0 = ptr[w0i];
                 raw.rw1 = ptr[w1i];
@@ -115,7 +115,7 @@ struct Exl3TrellisDecoder {
 
         __device__ __forceinline__ void unpack_aligned_u96(const RawTile& raw,
                                                            uint32_t& u0, uint32_t& u1, uint32_t& u2) const {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || defined(__gfx942__)
             if constexpr (BITS_X2 == 6) {
                 u0 = __funnelshift_l(raw.rw1, raw.rw0, align);
                 u1 = raw.rw1 << align;
@@ -125,7 +125,7 @@ struct Exl3TrellisDecoder {
 #endif
             uint32_t a0, a1, a2, a3;
             if constexpr (BITS_X2 <= 8) {
-#if defined(__gfx950__)
+#if defined(__gfx950__) || defined(__gfx942__)
                 a0 = raw.rw0;
                 a1 = raw.rw1;
                 a2 = raw.rw2;
@@ -175,7 +175,7 @@ struct Exl3TrellisDecoder {
             (void)lane;
             uint32_t u0, u1, u2;
             unpack_aligned_u96(raw, u0, u1, u2);
-#if defined(__gfx950__)
+#if defined(__gfx950__) || defined(__gfx942__)
             if constexpr (BITS_X2 == 6) {
                 h01 = exl3_decode_mul1_pair(u0 >> 16, __bitextract_u32(u0, 13u, 16u));
                 h23 = exl3_decode_mul1_pair(__bitextract_u32(u0, 10u, 16u), __bitextract_u32(u0, 7u, 16u));

@@ -36896,6 +36896,10 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_rocm_cdna_mfma_split_k(64, 6656, 19968, 256), 4);
         EXPECT_TRUE(ink::muse_glimmer_rocm_use_gqa_cdna_batch_attn(64, 32, 2, 128, true));
         EXPECT_TRUE(!ink::muse_glimmer_rocm_use_gqa_cdna_batch_attn(65, 32, 2, 128, true));
+        EXPECT_EQ(ink::muse_glimmer_rocm_default_max_chunk(2048, false, true, 256ull << 30), 4096);
+        EXPECT_EQ(ink::muse_glimmer_rocm_default_max_chunk(2048, false, true, 64ull << 30), 2048);
+        EXPECT_EQ(ink::muse_glimmer_rocm_default_max_chunk(2048, true, true, 256ull << 30), 2048);
+        EXPECT_EQ(ink::muse_glimmer_rocm_default_max_chunk(2048, false, false, 256ull << 30), 2048);
     });
     run_test("muse_glimmer_gqa_splitk_batch_and_single_dispatch", []() {
         EXPECT_TRUE(ink::muse_glimmer_use_gqa_splitk_attn(1, 32, 2, 128));
