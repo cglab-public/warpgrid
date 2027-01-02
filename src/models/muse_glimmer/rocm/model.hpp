@@ -296,6 +296,7 @@ public:
     int cu_count_ = 40;
     MuseGlimmerRocmPrefillOpts rocm_prefill_opts_;
     bool prefill_cpu_topk64_ = false;
+    bool max_chunk_explicit = false;
     std::vector<void*> owned_allocs;
 
     MuseGlimmerModel() {
