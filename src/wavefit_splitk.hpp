@@ -2,7 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define WG_WAVEFIT_HD __host__ __device__
 #else
 #define WG_WAVEFIT_HD
@@ -45,6 +45,33 @@ WG_WAVEFIT_HD inline size_t wavefit_plan_scratch_slots(int n_heads, int head_dim
     if (n_heads <= 0 || head_dim <= 0) return 0;
     size_t slot_bytes = (size_t)n_heads * (size_t)(head_dim + 2) * sizeof(float);
     return (sizeof(WaveFitPlan) + slot_bytes - 1) / slot_bytes;
+}
+
+/// Returns the number of separate partial-O slots required to store a WaveFitPlan header.
+WG_WAVEFIT_HD inline size_t wavefit_plan_o_slots(int n_heads, int head_dim) {
+    if (n_heads <= 0 || head_dim <= 0) return 0;
+    size_t slot_bytes = (size_t)n_heads * (size_t)head_dim * sizeof(float);
+    return (sizeof(WaveFitPlan) + slot_bytes - 1) / slot_bytes;
+}
+
+/// Returns the effective KV length for a sequence position with optional window or top-k cap.
+WG_WAVEFIT_HD inline int32_t wavefit_effective_kv_len(int32_t pos, int32_t window_or_cap = 0) {
+    if (pos < 0) return 0;
+    int32_t len = pos + 1;
+    if (window_or_cap > 0 && len > window_or_cap) len = window_or_cap;
+    return len;
+}
+
+/// Returns the effective KV length for hybrid compressed and sliding-window MQA attention.
+WG_WAVEFIT_HD inline int32_t wavefit_deepseek_kv_len(
+    int32_t pos, int32_t sliding_window, int32_t ratio, int32_t n_comp_sel, bool has_comp_sel) {
+    if (pos < 0) return 0;
+    int32_t win_len = wavefit_effective_kv_len(pos, sliding_window);
+    int32_t total_comp = (ratio > 0) ? ((pos + 1) / ratio) : 0;
+    int32_t n_comp_active = (has_comp_sel && n_comp_sel > 0 && total_comp > 0)
+                                ? ((n_comp_sel < total_comp) ? n_comp_sel : total_comp)
+                                : 0;
+    return win_len + n_comp_active;
 }
 
 /// Computes the fixed CUDA-graph-compatible wave-aligned split budget.

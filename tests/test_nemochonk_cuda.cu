@@ -633,6 +633,50 @@ static void test_dsa_indexer_and_sparse_mqa() {
             }
             cudaFree(dsq); cudaFree(dsk); cudaFree(dsv); cudaFree(dsout); cudaFree(dsref);
             cudaFree(dskv); cudaFree(dstopk); cudaFree(dsplit_out); cudaFree(dsplit_ml);
+
+            const int Tb = 4;
+            const int32_t h_bpos[Tb] = {Slen - 1, 255, 63, 15};
+            std::vector<__nv_bfloat16> bq((size_t)Tb * Hp2 * Dp2);
+            for (auto& x : bq) x = f32_to_bf16(dist(rng));
+            std::vector<int32_t> btopk((size_t)Tb * Kp2, -1);
+            for (int b = 0; b < Tb; ++b) {
+                int len = std::min(h_bpos[b] + 1, Kp2);
+                for (int i = 0; i < len; ++i) btopk[(size_t)b * Kp2 + i] = i;
+            }
+            __nv_bfloat16 *dbq, *dbk, *dbv, *dbout, *dbref;
+            uint8_t* dbkv;
+            int32_t *dbtopk, *dbpos;
+            float *dbsplit_out, *dbsplit_ml;
+            CHECK_CUDA(cudaMalloc(&dbq, bq.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dbk, sk.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dbv, sv.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dbout, bq.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dbref, bq.size() * 2));
+            CHECK_CUDA(cudaMalloc(&dbkv, Slen * ink::kNemoChonkKvRowBytes));
+            CHECK_CUDA(cudaMalloc(&dbtopk, btopk.size() * 4));
+            CHECK_CUDA(cudaMalloc(&dbpos, Tb * 4));
+            CHECK_CUDA(cudaMalloc(&dbsplit_out, (size_t)8 * 8 * Hp2 * Dp2 * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&dbsplit_ml, (size_t)8 * 8 * Hp2 * 2 * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(dbq, bq.data(), bq.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbk, sk.data(), sk.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbv, sv.data(), sv.size() * 2, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbtopk, btopk.data(), btopk.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(dbpos, h_bpos, Tb * 4, cudaMemcpyHostToDevice));
+            ink::launch_nemochonk_kv_fp8_cache_write(dbk, dbv, dbkv, Slen, 0, nullptr, Dp2, 0.0f, 0);
+            ink::launch_nemochonk_sparse_mqa_attn(
+                dbq, dbkv, dbtopk, dbout, Tb, Hp2, Dp2, Kp2, 1.0f / 16.0f, 0,
+                nullptr, nullptr, dbsplit_out, dbsplit_ml, 8, nullptr, 0, 0, dbpos);
+            ink::launch_nemochonk_sparse_mqa_attn(
+                dbq, dbkv, dbtopk, dbref, Tb, Hp2, Dp2, Kp2, 1.0f / 16.0f, 0);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> h_bgot(bq.size()), h_bref(bq.size());
+            CHECK_CUDA(cudaMemcpy(h_bgot.data(), dbout, bq.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_bref.data(), dbref, bq.size() * 2, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < bq.size(); ++i) {
+                EXPECT_CLOSE(bf16_to_f32(h_bgot[i]), bf16_to_f32(h_bref[i]), 2e-2f, "dsa_sparse_mqa_wavefit_batch");
+            }
+            cudaFree(dbq); cudaFree(dbk); cudaFree(dbv); cudaFree(dbout); cudaFree(dbref);
+            cudaFree(dbkv); cudaFree(dbtopk); cudaFree(dbpos); cudaFree(dbsplit_out); cudaFree(dbsplit_ml);
         }
 
         const int Ts = 16, Hs = 4;

@@ -8920,7 +8920,8 @@ void Qwen4Model::forward_batch_hidden_gpu(
                     launch_qwen4_dense_attn_batch(
                         d_attn_q, d_attn_gate, d_batch_k_ptrs + fbase, d_batch_v_ptrs + fbase,
                         d_attn_part_o, d_attn_part_ml,
-                        d_attn_out, B, L, d_batch_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream);
+                        d_attn_out, B, L, d_batch_pos, q_heads_loc, kv_heads_loc, cfg.head_dim, stream,
+                        max_batch_logits * 8);
                 }
                 Q4_CUDA_CHECK(cudaEventRecord(join_ev, aux_stream));
                 Q4_CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev, 0));
