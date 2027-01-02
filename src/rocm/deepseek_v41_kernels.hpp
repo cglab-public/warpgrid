@@ -20,6 +20,18 @@ void launch_hc_mixes(const float* raw, const float* scale, const float* base,
 void launch_hc_pre_bf16(const uint16_t* streams, const float* pre_w, float* out_hidden,
                         uint32_t T, uint32_t D, uint32_t hc, hipStream_t stream);
 
+void launch_hc_pre_rmsnorm_bf16(const uint16_t* streams, const float* pre_w, const float* norm_w,
+                                float* out_norm, uint32_t T, uint32_t D, uint32_t hc,
+                                float eps, hipStream_t stream);
+
+void launch_hc_fn_rmsnorm_mixes_bf16(const uint16_t* streams, const uint16_t* w_bf16,
+                                     const float* scale, const float* base,
+                                     float* out_pre, float* out_post, float* out_comb,
+                                     float* scratch_raw, float* scratch_inv_rms,
+                                     uint32_t T, uint32_t D, uint32_t hc,
+                                     uint32_t sinkhorn_iters, float hc_eps, float rms_eps,
+                                     hipStream_t stream);
+
 void launch_hc_post_bf16(const float* sub, const uint16_t* residual, const float* post_w,
                          const float* comb_w, uint16_t* out_streams,
                          uint32_t T, uint32_t D, uint32_t hc, hipStream_t stream);
@@ -68,6 +80,11 @@ void launch_kv_write_f16(const float* src, uint16_t* kv_cache_slot, uint32_t T, 
 
 void launch_kv_write_f16_dpos(const float* src, uint16_t* kv_cache_slot, const int32_t* d_pos,
                               uint32_t head_dim, hipStream_t stream, uint32_t ring_cap = 0u);
+
+void launch_kv_norm_rope_write_f16_dpos(float* kv, const float* norm_w, uint16_t* kv_cache_slot,
+                                        const int32_t* d_pos, uint32_t head_dim, uint32_t n_nope,
+                                        uint32_t n_rot, float freq_base, float eps,
+                                        uint32_t ring_cap, hipStream_t stream);
 
 void launch_mqa_sink_attn(const float* q, const uint16_t* kv_cache, const float* sinks, float* out,
                           uint32_t T, uint32_t start_pos, uint32_t n_heads, uint32_t head_dim,
@@ -121,6 +138,16 @@ void launch_dspark_mqa_sink_attn(const float* q, const float* kv_ring, const flo
                                  const float* sinks, float* out, uint32_t B, uint32_t n_heads,
                                  uint32_t head_dim, uint32_t anchor_pos, uint32_t n_swa,
                                  float scale, hipStream_t stream);
+
+void launch_dspark_mqa_sink_attn_dpos(const float* q, const float* kv_ring, const float* kv_blk,
+                                      const float* sinks, float* out, uint32_t B, uint32_t n_heads,
+                                      uint32_t head_dim, const int32_t* d_anchor_pos, uint32_t n_swa,
+                                      float scale, hipStream_t stream);
+
+void launch_rope_partial_dpos_seq(float* x, uint32_t T, const int32_t* d_start_pos,
+                                  uint32_t n_heads, uint32_t head_dim, uint32_t n_nope,
+                                  uint32_t n_rot, uint32_t inverse, float freq_base,
+                                  hipStream_t stream);
 
 void launch_markov_bias_add_bf16(const float* base_logits, const uint16_t* w1_bf16,
                                  const uint16_t* w2_bf16, const int32_t* prev_tok_buf,

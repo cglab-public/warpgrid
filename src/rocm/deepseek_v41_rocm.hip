@@ -154,6 +154,8 @@ struct DeepSeekV41Model::Impl {
     std::vector<void*> owned_allocs;
 
     int max_seq = 32768;
+    int kv_ring_cap = 32768;
+    int raw_ring_cap = 32768;
     int max_chunk = 512;
     int n_slots = 1;
     int comp_stop_layer = 0;
@@ -234,6 +236,8 @@ struct DeepSeekV41Model::Impl {
     std::unordered_map<int, int> decode_graph_warmup;
     std::unordered_map<int, hipGraphExec_t> batch_graphs;
     std::unordered_map<int, int> batch_graph_warmup;
+    std::unordered_map<int, hipGraphExec_t> dspark_graphs;
+    std::unordered_map<int, int> dspark_graph_warmup;
     uint64_t decode_graph_exl3_gen = 0ull;
     uint64_t decode_graph_ds41_gen = 0ull;
     float* d_embed = nullptr;
@@ -305,6 +309,10 @@ struct DeepSeekV41Model::Impl {
             if (kv.second) (void)hipGraphExecDestroy(kv.second);
         }
         batch_graphs.clear();
+        for (auto& kv : dspark_graphs) {
+            if (kv.second) (void)hipGraphExecDestroy(kv.second);
+        }
+        dspark_graphs.clear();
         rocm_exl3::release_exl3_rocm_scratch();
         rocm_ds41::release_ds41_rocm_scratch();
         for (void* p : owned_allocs) {
@@ -459,26 +467,27 @@ struct DeepSeekV41Model::Impl {
         uint16_t* d_suh = alloc_dev<uint16_t>((size_t)g_count * K);
         uint16_t* d_svh = alloc_dev<uint16_t>((size_t)g_count * N);
         std::vector<uint8_t> h_t(one_t);
-        std::vector<uint16_t> h_suh(K), h_svh(N);
+        std::vector<uint16_t> h_suh_all((size_t)g_count * K);
+        std::vector<uint16_t> h_svh_all((size_t)g_count * N);
         for (uint32_t i = 0; i < g_count; ++i) {
             uint32_t g = g_start + i;
             if (g >= total_groups) break;
             std::string pg = prefix + std::to_string(g) + suffix;
             st.read_into(pg + ".trellis", h_t.data(), one_t);
-            st.read_into(pg + ".suh", h_suh.data(), (size_t)K * sizeof(uint16_t));
-            st.read_into(pg + ".svh", h_svh.data(), (size_t)N * sizeof(uint16_t));
+            st.read_into(pg + ".suh", h_suh_all.data() + (size_t)i * K, (size_t)K * sizeof(uint16_t));
+            st.read_into(pg + ".svh", h_svh_all.data() + (size_t)i * N, (size_t)N * sizeof(uint16_t));
             if (use_n_major) {
                 hip_check(hipMemcpyAsync(d_tmp.p, h_t.data(), one_t, hipMemcpyHostToDevice, stream), "exl3_gt");
                 rocm_exl3::launch_exl3_repack_n_major(d_tmp.p, d_t + (size_t)i * one_t, K, N, bits_x2, stream);
+                hip_check(hipStreamSynchronize(stream), "exl3_gt_repack_step");
             } else {
-                hip_check(hipMemcpy(d_t + (size_t)i * one_t, h_t.data(), one_t, hipMemcpyHostToDevice), "exl3_gt");
+                hip_check(hipMemcpyAsync(d_t + (size_t)i * one_t, h_t.data(), one_t, hipMemcpyHostToDevice, stream), "exl3_gt");
+                hip_check(hipStreamSynchronize(stream), "exl3_gt_copy_step");
             }
-            hip_check(hipMemcpy(d_suh + (size_t)i * K, h_suh.data(), (size_t)K * sizeof(uint16_t), hipMemcpyHostToDevice), "exl3_gsu");
-            hip_check(hipMemcpy(d_svh + (size_t)i * N, h_svh.data(), (size_t)N * sizeof(uint16_t), hipMemcpyHostToDevice), "exl3_gsv");
         }
-        if (d_tmp.p) {
-            hip_check(hipStreamSynchronize(stream), "exl3_gt_repack_sync");
-        }
+        hip_check(hipMemcpyAsync(d_suh, h_suh_all.data(), h_suh_all.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream), "exl3_gsu");
+        hip_check(hipMemcpyAsync(d_svh, h_svh_all.data(), h_svh_all.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream), "exl3_gsv");
+        hip_check(hipStreamSynchronize(stream), "exl3_gt_repack_sync");
         RocmWeightBuf wb;
         wb.ptr = d_t;
         wb.exl3_suh = d_suh;
@@ -515,11 +524,11 @@ struct DeepSeekV41Model::Impl {
         const uint32_t n_nope = HD - n_rot;
         run_linear(lw.comp_wkv, d_norm, d_comp_tmp_kv, (uint32_t)T);
         rocm_ds41::launch_copy_to_ring_f32(d_comp_tmp_kv, sc.raw_comp_kv[(size_t)l],
-                                           (uint32_t)T, (uint32_t)start_pos, HD, (uint32_t)max_seq, stream);
+                                           (uint32_t)T, (uint32_t)start_pos, HD, (uint32_t)raw_ring_cap, stream);
         if (ratio > 1 && lw.comp_wgate.valid() && sc.raw_comp_score[(size_t)l]) {
             run_linear(lw.comp_wgate, d_norm, d_comp_tmp_score, (uint32_t)T);
             rocm_ds41::launch_copy_to_ring_f32(d_comp_tmp_score, sc.raw_comp_score[(size_t)l],
-                                               (uint32_t)T, (uint32_t)start_pos, HD, (uint32_t)max_seq, stream);
+                                               (uint32_t)T, (uint32_t)start_pos, HD, (uint32_t)raw_ring_cap, stream);
         }
         uint32_t total_comp = (uint32_t)((start_pos + T) / ratio);
         uint32_t first_blk = (uint32_t)(start_pos / ratio);
@@ -531,7 +540,7 @@ struct DeepSeekV41Model::Impl {
                 lw.comp_norm,
                 sc.comp_kv_f16[(size_t)l],
                 n_new, first_blk, (uint32_t)ratio, HD, cfg.rms_norm_eps, stream,
-                first_blk * (uint32_t)ratio, (uint32_t)max_seq);
+                first_blk * (uint32_t)ratio, (uint32_t)raw_ring_cap);
             rocm_ds41::launch_f16_to_f32(
                 sc.comp_kv_f16[(size_t)l] + (size_t)first_blk * HD, d_comp_tmp_kv, (size_t)n_new * HD, stream);
             if (lw.idx_k.valid() && sc.comp_ik_f16[(size_t)l]) {
@@ -633,18 +642,18 @@ struct DeepSeekV41Model::Impl {
                 ++tap_cursor;
             }
 
-            rocm_ds41::launch_rmsnorm_inv_bf16(d_streams, d_inv_rms, (uint32_t)T, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(d_streams, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
-                                                    d_hc_raw, (uint32_t)T, lw.hc_attn_fn.rows, lw.hc_attn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_attn_scale, lw.hc_attn_base,
-                                       d_hc_pre_attn, d_hc_post, d_hc_comb,
-                                       (uint32_t)T, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                d_streams, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
+                lw.hc_attn_scale, lw.hc_attn_base,
+                d_hc_pre_attn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                (uint32_t)T, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
             if (l > 0) {
-                rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_ffn, d_hidden, (uint32_t)T, D, hc, stream);
+                rocm_ds41::launch_hc_pre_rmsnorm_bf16(d_streams, d_hc_pre_ffn, lw.attn_norm, d_norm,
+                                                      (uint32_t)T, D, hc, cfg.rms_norm_eps, stream);
             } else {
                 rocm_ds41::launch_bf16_stream0_to_f32(d_streams, d_hidden, (uint32_t)T, D, hc, stream);
+                rocm_ds41::launch_rmsnorm(d_hidden, lw.attn_norm, d_norm, (uint32_t)T, D, cfg.rms_norm_eps, stream);
             }
-            rocm_ds41::launch_rmsnorm(d_hidden, lw.attn_norm, d_norm, (uint32_t)T, D, cfg.rms_norm_eps, stream);
             pmark(prof_hc_ms, tp);
 
             int comp_ratio = cfg.compress_ratio_for(l);
@@ -664,7 +673,7 @@ struct DeepSeekV41Model::Impl {
                 rocm_ds41::launch_rope_partial(d_kv, (uint32_t)T, (uint32_t)start_pos, 1u, 1u, HD,
                                                n_nope, n_rot, 0u, freq_base_l, stream);
             }
-            rocm_ds41::launch_kv_write_f16(d_kv, sc.kv_f16[(size_t)l], (uint32_t)T, (uint32_t)start_pos, HD, stream, (uint32_t)max_seq);
+            rocm_ds41::launch_kv_write_f16(d_kv, sc.kv_f16[(size_t)l], (uint32_t)T, (uint32_t)start_pos, HD, stream, (uint32_t)kv_ring_cap);
             pmark(prof_attn_proj_ms, tp);
 
             int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
@@ -699,12 +708,12 @@ struct DeepSeekV41Model::Impl {
                     d_q, sc.kv_f16[(size_t)l], sc.comp_kv_f16[(size_t)src_kv_l], sc.topk_sel[(size_t)topk_layer],
                     lw.attn_sinks, d_attn_out, (uint32_t)T, (uint32_t)start_pos, H, HD,
                     (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, stream,
-                    (uint32_t)max_seq, swa_min);
+                    (uint32_t)kv_ring_cap, swa_min);
             } else {
                 rocm_ds41::launch_mqa_sink_attn(
                     d_q, sc.kv_f16[(size_t)l], lw.attn_sinks, d_attn_out,
                     (uint32_t)T, (uint32_t)start_pos, H, HD, (uint32_t)cfg.sliding_window,
-                    attn_scale, stream, (uint32_t)max_seq, swa_min);
+                    attn_scale, stream, (uint32_t)kv_ring_cap, swa_min);
             }
 
             if (n_rot >= 2u) {
@@ -730,14 +739,13 @@ struct DeepSeekV41Model::Impl {
             rocm_ds41::launch_hc_post_bf16(d_sub, d_streams, d_hc_post, d_hc_comb, d_streams_alt, (uint32_t)T, D, hc, stream);
             std::swap(d_streams, d_streams_alt);
 
-            rocm_ds41::launch_rmsnorm_inv_bf16(d_streams, d_inv_rms, (uint32_t)T, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(d_streams, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
-                                                    d_hc_raw, (uint32_t)T, lw.hc_ffn_fn.rows, lw.hc_ffn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                       d_hc_pre_ffn, d_hc_post, d_hc_comb,
-                                       (uint32_t)T, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
-            rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_attn, d_hidden, (uint32_t)T, D, hc, stream);
-            rocm_ds41::launch_rmsnorm(d_hidden, lw.ffn_norm, d_norm, (uint32_t)T, D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                d_streams, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
+                lw.hc_ffn_scale, lw.hc_ffn_base,
+                d_hc_pre_ffn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                (uint32_t)T, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(d_streams, d_hc_pre_attn, lw.ffn_norm, d_norm,
+                                                  (uint32_t)T, D, hc, cfg.rms_norm_eps, stream);
             pmark(prof_hc_ms, tp);
 
             if (lw.ffn_gate_dense.valid()) {
@@ -829,8 +837,16 @@ struct DeepSeekV41Model::Impl {
                         d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
                         (uint32_t)T, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
                         lw.shexp_gate.exl3_n_major);
-                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, (uint32_t)T);
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, (uint32_t)T * D, stream);
+                    if (lw.shexp_down.is_exl3) {
+                        uint16_t* xh_sh = reinterpret_cast<uint16_t*>(d_xh);
+                        rocm_exl3::launch_hadamard128_pre_f16(d_shexp_act, lw.shexp_down.exl3_suh, xh_sh, (uint32_t)T, lw.shexp_down.cols, stream);
+                        rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_sh, lw.shexp_down.ptr, lw.shexp_down.exl3_svh, d_sub,
+                                                                (uint32_t)T, lw.shexp_down.rows, lw.shexp_down.cols, lw.shexp_down.exl3_bits_x2,
+                                                                stream, lw.shexp_down.exl3_n_major, true);
+                    } else {
+                        run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, (uint32_t)T);
+                        rocm_ds41::launch_add_f32(d_sub, d_shexp_out, (uint32_t)T * D, stream);
+                    }
                 }
                 pmark(prof_shexp_ms, tp);
             }
@@ -840,8 +856,8 @@ struct DeepSeekV41Model::Impl {
         }
 
         if (compute_logits && !encoder_only) {
-            rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_ffn, d_hidden, (uint32_t)T, D, hc, stream);
-            rocm_ds41::launch_rmsnorm(d_hidden, output_norm, d_norm, (uint32_t)T, D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(d_streams, d_hc_pre_ffn, output_norm, d_norm,
+                                                  (uint32_t)T, D, hc, cfg.rms_norm_eps, stream);
             run_linear(lm_head, d_norm, d_logits, (uint32_t)T);
             pmark(prof_lm_head_ms, tp);
         }
@@ -874,12 +890,11 @@ struct DeepSeekV41Model::Impl {
                                                       (uint32_t)dspark_n_taps, tap_cursor, stream);
                 ++tap_cursor;
             }
-            rocm_ds41::launch_rmsnorm_inv_bf16(d_streams, d_inv_rms, 1u, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(d_streams, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
-                                                    d_hc_raw, 1u, lw.hc_attn_fn.rows, lw.hc_attn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_attn_scale, lw.hc_attn_base,
-                                       d_hc_pre_attn, d_hc_post, d_hc_comb,
-                                       1u, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                d_streams, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
+                lw.hc_attn_scale, lw.hc_attn_base,
+                d_hc_pre_attn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                1u, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
             if (l > 0) {
                 rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_ffn, d_hidden, 1u, D, hc, stream);
             } else {
@@ -904,34 +919,40 @@ struct DeepSeekV41Model::Impl {
                 run_linear(lw.wq_a, d_norm, d_qa, 1u);
                 run_linear(lw.wkv, d_norm, d_kv, 1u);
             }
-            rocm_ds41::launch_rmsnorm(d_qa, lw.q_norm, d_qa, 1u, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, stream);
-            run_linear(lw.wq_b, d_qa, d_q, 1u);
+            if (lw.wq_b.is_exl3) {
+                uint16_t* xh_qb = reinterpret_cast<uint16_t*>(d_xh);
+                rocm_exl3::launch_rmsnorm_hadamard128_pre_f16(
+                    d_qa, lw.q_norm, lw.wq_b.exl3_suh, xh_qb, d_qa, 1u, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, stream);
+                rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_qb, lw.wq_b.ptr, lw.wq_b.exl3_svh, d_q,
+                                                        1u, lw.wq_b.rows, lw.wq_b.cols, lw.wq_b.exl3_bits_x2, stream, lw.wq_b.exl3_n_major);
+            } else {
+                rocm_ds41::launch_rmsnorm(d_qa, lw.q_norm, d_qa, 1u, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, stream);
+                run_linear(lw.wq_b, d_qa, d_q, 1u);
+            }
             if (n_rot >= 2u) {
                 rocm_ds41::launch_rope_partial_dpos(d_q, d_pos, H, HD, n_nope, n_rot, 0u, freq_base_l, stream);
             }
 
-            rocm_ds41::launch_rmsnorm(d_kv, lw.kv_norm, d_kv, 1u, HD, cfg.rms_norm_eps, stream);
-            if (n_rot >= 2u) {
-                rocm_ds41::launch_rope_partial_dpos(d_kv, d_pos, 1u, HD, n_nope, n_rot, 0u, freq_base_l, stream);
-            }
-            rocm_ds41::launch_kv_write_f16_dpos(d_kv, sc.kv_f16[(size_t)l], d_pos, HD, stream, (uint32_t)max_seq);
+            rocm_ds41::launch_kv_norm_rope_write_f16_dpos(
+                d_kv, lw.kv_norm, sc.kv_f16[(size_t)l], d_pos, HD, n_nope, n_rot,
+                freq_base_l, cfg.rms_norm_eps, (uint32_t)kv_ring_cap, stream);
 
             int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
             if (comp_ratio > 0 && src_kv_l == l && lw.comp_wkv.valid() &&
                 sc.raw_comp_kv[(size_t)l] && sc.comp_kv_f16[(size_t)l]) {
                 run_linear(lw.comp_wkv, d_norm, d_comp_tmp_kv, 1u);
                 rocm_ds41::launch_copy_to_ring_f32_dpos(d_comp_tmp_kv, sc.raw_comp_kv[(size_t)l],
-                                                        d_pos, HD, (uint32_t)max_seq, stream);
+                                                        d_pos, HD, (uint32_t)raw_ring_cap, stream);
                 if (comp_ratio > 1 && lw.comp_wgate.valid() && sc.raw_comp_score[(size_t)l]) {
                     run_linear(lw.comp_wgate, d_norm, d_comp_tmp_score, 1u);
                     rocm_ds41::launch_copy_to_ring_f32_dpos(d_comp_tmp_score, sc.raw_comp_score[(size_t)l],
-                                                            d_pos, HD, (uint32_t)max_seq, stream);
+                                                            d_pos, HD, (uint32_t)raw_ring_cap, stream);
                 }
                 rocm_ds41::launch_comp_group_reduce_dpos(
                     sc.raw_comp_kv[(size_t)l],
                     (comp_ratio > 1) ? sc.raw_comp_score[(size_t)l] : nullptr,
                     lw.comp_norm, sc.comp_kv_f16[(size_t)l], d_comp_tmp_kv, d_pos,
-                    (uint32_t)comp_ratio, HD, cfg.rms_norm_eps, (uint32_t)max_seq, stream);
+                    (uint32_t)comp_ratio, HD, cfg.rms_norm_eps, (uint32_t)raw_ring_cap, stream);
                 if (lw.idx_k.valid() && sc.comp_ik_f16[(size_t)l]) {
                     run_linear(lw.idx_k, d_comp_tmp_kv, d_idx_k_tmp, 1u);
                     if (lw.idx_k_norm) {
@@ -965,11 +986,11 @@ struct DeepSeekV41Model::Impl {
                 rocm_ds41::launch_mqa_sink_comp_attn_dpos(
                     d_q, sc.kv_f16[(size_t)l], sc.comp_kv_f16[(size_t)src_kv_l], sc.topk_sel[(size_t)topk_layer],
                     lw.attn_sinks, d_attn_out, d_pos, H, HD,
-                    (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, stream, (uint32_t)max_seq);
+                    (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, stream, (uint32_t)kv_ring_cap);
             } else {
                 rocm_ds41::launch_mqa_sink_attn_dpos(
                     d_q, sc.kv_f16[(size_t)l], lw.attn_sinks, d_attn_out,
-                    d_pos, H, HD, (uint32_t)cfg.sliding_window, attn_scale, stream, (uint32_t)max_seq);
+                    d_pos, H, HD, (uint32_t)cfg.sliding_window, attn_scale, stream, (uint32_t)kv_ring_cap);
             }
 
             if (n_rot >= 2u) {
@@ -992,14 +1013,13 @@ struct DeepSeekV41Model::Impl {
             rocm_ds41::launch_hc_post_bf16(d_sub, d_streams, d_hc_post, d_hc_comb, d_streams_alt, 1u, D, hc, stream);
             std::swap(d_streams, d_streams_alt);
 
-            rocm_ds41::launch_rmsnorm_inv_bf16(d_streams, d_inv_rms, 1u, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(d_streams, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
-                                                    d_hc_raw, 1u, lw.hc_ffn_fn.rows, lw.hc_ffn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                       d_hc_pre_ffn, d_hc_post, d_hc_comb,
-                                       1u, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
-            rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_attn, d_hidden, 1u, D, hc, stream);
-            rocm_ds41::launch_rmsnorm(d_hidden, lw.ffn_norm, d_norm, 1u, D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                d_streams, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
+                lw.hc_ffn_scale, lw.hc_ffn_base,
+                d_hc_pre_ffn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                1u, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(d_streams, d_hc_pre_attn, lw.ffn_norm, d_norm,
+                                                  1u, D, hc, cfg.rms_norm_eps, stream);
 
             if (lw.ffn_gate_dense.valid()) {
                 rocm_exl3::launch_exl3_dense_gate_up_swiglu(
@@ -1042,16 +1062,24 @@ struct DeepSeekV41Model::Impl {
                         d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
                         1u, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
                         lw.shexp_gate.exl3_n_major);
-                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, 1u);
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, D, stream);
+                    if (lw.shexp_down.is_exl3) {
+                        uint16_t* xh_sh = reinterpret_cast<uint16_t*>(d_xh);
+                        rocm_exl3::launch_hadamard128_pre_f16(d_shexp_act, lw.shexp_down.exl3_suh, xh_sh, 1u, lw.shexp_down.cols, stream);
+                        rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_sh, lw.shexp_down.ptr, lw.shexp_down.exl3_svh, d_sub,
+                                                                1u, lw.shexp_down.rows, lw.shexp_down.cols, lw.shexp_down.exl3_bits_x2,
+                                                                stream, lw.shexp_down.exl3_n_major, true);
+                    } else {
+                        run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, 1u);
+                        rocm_ds41::launch_add_f32(d_sub, d_shexp_out, D, stream);
+                    }
                 }
             }
             rocm_ds41::launch_hc_post_bf16(d_sub, d_streams, d_hc_post, d_hc_comb, d_streams_alt, 1u, D, hc, stream);
             std::swap(d_streams, d_streams_alt);
         }
 
-        rocm_ds41::launch_hc_pre_bf16(d_streams, d_hc_pre_ffn, d_hidden, 1u, D, hc, stream);
-        rocm_ds41::launch_rmsnorm(d_hidden, output_norm, d_norm, 1u, D, cfg.rms_norm_eps, stream);
+        rocm_ds41::launch_hc_pre_rmsnorm_bf16(d_streams, d_hc_pre_ffn, output_norm, d_norm,
+                                              1u, D, hc, cfg.rms_norm_eps, stream);
         run_linear(lm_head, d_norm, d_logits, 1u);
         rocm_ds41::launch_argmax_batch(d_logits, d_argmax, 1u, (uint32_t)cfg.vocab_size, stream);
     }
@@ -1070,6 +1098,11 @@ struct DeepSeekV41Model::Impl {
             }
             batch_graphs.clear();
             batch_graph_warmup.clear();
+            for (auto& kv : dspark_graphs) {
+                if (kv.second) (void)hipGraphExecDestroy(kv.second);
+            }
+            dspark_graphs.clear();
+            dspark_graph_warmup.clear();
             decode_graph_exl3_gen = eg;
             decode_graph_ds41_gen = dg;
         }
@@ -1099,12 +1132,11 @@ struct DeepSeekV41Model::Impl {
                                                               N_tot, D, hc, (uint32_t)dspark_n_taps, tap_cursor, stream);
                 ++tap_cursor;
             }
-            rocm_ds41::launch_rmsnorm_inv_bf16(sa, d_inv_rms, N_tot, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(sa, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
-                                                    d_hc_raw, N_tot, lw.hc_attn_fn.rows, lw.hc_attn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_attn_scale, lw.hc_attn_base,
-                                       d_hc_pre_attn, d_hc_post, d_hc_comb,
-                                       N_tot, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(lw.hc_attn_fn.ptr),
+                lw.hc_attn_scale, lw.hc_attn_base,
+                d_hc_pre_attn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                N_tot, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
             if (l > 0) {
                 rocm_ds41::launch_hc_pre_bf16(sa, d_hc_pre_ffn, d_hidden, N_tot, D, hc, stream);
             } else {
@@ -1140,24 +1172,24 @@ struct DeepSeekV41Model::Impl {
                 rocm_ds41::launch_rope_partial_batched(d_kv, d_batch_pos, N_tot, 1u, HD, n_nope, n_rot, 0u, freq_base_l, stream);
             }
             rocm_ds41::launch_kv_write_f16_batched(d_kv, d_kv_ptrs[(size_t)l], d_batch_slots, d_batch_pos,
-                                                   N_tot, HD, (uint32_t)max_seq, stream);
+                                                   N_tot, HD, (uint32_t)kv_ring_cap, stream);
 
             int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
             if (comp_ratio > 0 && src_kv_l == l && lw.comp_wkv.valid() &&
                 d_raw_comp_kv_ptrs[(size_t)l] && d_comp_kv_ptrs[(size_t)l]) {
                 run_linear(lw.comp_wkv, d_norm, d_comp_tmp_kv, N_tot);
                 rocm_ds41::launch_copy_to_ring_f32_batched(d_comp_tmp_kv, d_raw_comp_kv_ptrs[(size_t)l],
-                                                           d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)max_seq, stream);
+                                                           d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)raw_ring_cap, stream);
                 if (comp_ratio > 1 && lw.comp_wgate.valid() && d_raw_comp_score_ptrs[(size_t)l]) {
                     run_linear(lw.comp_wgate, d_norm, d_comp_tmp_score, N_tot);
                     rocm_ds41::launch_copy_to_ring_f32_batched(d_comp_tmp_score, d_raw_comp_score_ptrs[(size_t)l],
-                                                               d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)max_seq, stream);
+                                                               d_batch_slots, d_batch_pos, N_tot, HD, (uint32_t)raw_ring_cap, stream);
                 }
                 rocm_ds41::launch_comp_group_reduce_batched(
                     d_raw_comp_kv_ptrs[(size_t)l],
                     (comp_ratio > 1) ? d_raw_comp_score_ptrs[(size_t)l] : nullptr,
                     lw.comp_norm, d_comp_kv_ptrs[(size_t)l], d_comp_tmp_kv,
-                    d_batch_slots, d_batch_pos, N_tot, (uint32_t)comp_ratio, HD, cfg.rms_norm_eps, (uint32_t)max_seq, stream);
+                    d_batch_slots, d_batch_pos, N_tot, (uint32_t)comp_ratio, HD, cfg.rms_norm_eps, (uint32_t)raw_ring_cap, stream);
                 if (lw.idx_k.valid() && d_comp_ik_ptrs[(size_t)l]) {
                     run_linear(lw.idx_k, d_comp_tmp_kv, d_idx_k_tmp, N_tot);
                     if (lw.idx_k_norm) {
@@ -1194,12 +1226,12 @@ struct DeepSeekV41Model::Impl {
                 rocm_ds41::launch_mqa_sink_attn_batched(
                     d_q, d_kv_ptrs[(size_t)l], d_comp_kv_ptrs[(size_t)src_kv_l], d_batch_topk_sel[(size_t)topk_layer],
                     lw.attn_sinks, d_attn_out, d_batch_slots, d_batch_pos, N_tot, H, HD,
-                    (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, (uint32_t)max_seq, stream);
+                    (uint32_t)cfg.sliding_window, (uint32_t)cfg.index_topk, attn_scale, (uint32_t)kv_ring_cap, stream);
             } else {
                 rocm_ds41::launch_mqa_sink_attn_batched(
                     d_q, d_kv_ptrs[(size_t)l], nullptr, nullptr,
                     lw.attn_sinks, d_attn_out, d_batch_slots, d_batch_pos, N_tot, H, HD,
-                    (uint32_t)cfg.sliding_window, 0u, attn_scale, (uint32_t)max_seq, stream);
+                    (uint32_t)cfg.sliding_window, 0u, attn_scale, (uint32_t)kv_ring_cap, stream);
             }
 
             if (n_rot >= 2u) {
@@ -1222,14 +1254,13 @@ struct DeepSeekV41Model::Impl {
             rocm_ds41::launch_hc_post_bf16(d_sub, sa, d_hc_post, d_hc_comb, sb, N_tot, D, hc, stream);
             std::swap(sa, sb);
 
-            rocm_ds41::launch_rmsnorm_inv_bf16(sa, d_inv_rms, N_tot, hc * D, cfg.rms_norm_eps, stream);
-            rocm_ds41::launch_bf16_linear_xbf16_f32(sa, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
-                                                    d_hc_raw, N_tot, lw.hc_ffn_fn.rows, lw.hc_ffn_fn.cols, stream);
-            rocm_ds41::launch_hc_mixes(d_hc_raw, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                       d_hc_pre_ffn, d_hc_post, d_hc_comb,
-                                       N_tot, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, stream, d_inv_rms);
-            rocm_ds41::launch_hc_pre_bf16(sa, d_hc_pre_attn, d_hidden, N_tot, D, hc, stream);
-            rocm_ds41::launch_rmsnorm(d_hidden, lw.ffn_norm, d_norm, N_tot, D, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(lw.hc_ffn_fn.ptr),
+                lw.hc_ffn_scale, lw.hc_ffn_base,
+                d_hc_pre_ffn, d_hc_post, d_hc_comb, d_hc_raw, d_inv_rms,
+                N_tot, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, d_hc_pre_attn, lw.ffn_norm, d_norm,
+                                                  N_tot, D, hc, cfg.rms_norm_eps, stream);
 
             if (lw.ffn_gate_dense.valid()) {
                 rocm_exl3::launch_exl3_dense_gate_up_swiglu(
@@ -1375,6 +1406,16 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     if (!deepseek_v41_rocm_validate_config(cfg)) {
         throw std::runtime_error("Invalid DeepSeek-V4.1 config for ROCm backend");
     }
+    impl_->kv_ring_cap = (cfg.sliding_window > 0)
+        ? std::min(max_seq, std::max(cfg.sliding_window + max_chunk + 64, 256))
+        : max_seq;
+    int max_comp_ratio = 1;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        max_comp_ratio = std::max(max_comp_ratio, cfg.compress_ratio_for(l));
+    }
+    int raw_need = max_chunk + max_comp_ratio + 64;
+    int raw_aligned = ((raw_need + max_comp_ratio - 1) / max_comp_ratio) * max_comp_ratio;
+    impl_->raw_ring_cap = std::min(max_seq, std::max(raw_aligned, max_comp_ratio));
     impl_->comp_stop_layer = deepseek_v41_comp_stop_layer(cfg);
 
     if (tp_size > 1) {
@@ -1643,15 +1684,15 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             sc.d_taps = impl_->alloc_dev<float>(Tmax * (size_t)impl_->dspark_n_taps * D);
         }
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-            sc.kv_f16[(size_t)l] = impl_->alloc_dev<uint16_t>((size_t)max_seq * HD);
+            sc.kv_f16[(size_t)l] = impl_->alloc_dev<uint16_t>((size_t)impl_->kv_ring_cap * HD);
             int r = cfg.compress_ratio_for(l);
             int src_kv_l = (l < (int)cfg.kv_src.size() && cfg.kv_src[(size_t)l] >= 0) ? cfg.kv_src[(size_t)l] : l;
             if (r > 0 && src_kv_l == l) {
                 size_t n_comp = (size_t)((max_seq + r - 1) / r);
                 sc.comp_kv_f16[(size_t)l] = impl_->alloc_dev<uint16_t>(n_comp * HD);
                 sc.comp_ik_f16[(size_t)l] = impl_->alloc_dev<uint16_t>(n_comp * (size_t)cfg.index_head_dim);
-                sc.raw_comp_kv[(size_t)l] = impl_->alloc_dev<float>((size_t)max_seq * HD);
-                if (r > 1) sc.raw_comp_score[(size_t)l] = impl_->alloc_dev<float>((size_t)max_seq * HD);
+                sc.raw_comp_kv[(size_t)l] = impl_->alloc_dev<float>((size_t)impl_->raw_ring_cap * HD);
+                if (r > 1) sc.raw_comp_score[(size_t)l] = impl_->alloc_dev<float>((size_t)impl_->raw_ring_cap * HD);
             }
             int topk_l = (l < (int)cfg.topk_src.size() && cfg.topk_src[(size_t)l] >= 0) ? cfg.topk_src[(size_t)l] : l;
             if (r > 0 && topk_l == l) {
@@ -1760,7 +1801,7 @@ void DeepSeekV41Model::reset_dspark_cache(int) {}
 ModelBackend::SlotPrefixCacheInfo DeepSeekV41Model::slot_prefix_cache_info() const {
     SlotPrefixCacheInfo info;
     info.enabled = false;
-    info.kv_ring_cap = impl_->max_seq;
+    info.kv_ring_cap = impl_->kv_ring_cap;
     info.sliding_window = cfg.sliding_window;
     info.dspark_swa = impl_->dspark_swa;
     return info;
@@ -1784,7 +1825,9 @@ RuntimeProfile DeepSeekV41Model::runtime_profile() const {
     const size_t kv_row_bytes = hd * sizeof(uint16_t);
     const size_t n_slots = static_cast<size_t>(std::max(1, max_slots));
     const size_t seq = static_cast<size_t>(std::max(1, impl_->max_seq));
-    size_t per_slot_bytes = static_cast<size_t>(cfg.num_hidden_layers) * seq * kv_row_bytes;
+    const size_t kv_cap = static_cast<size_t>(std::max(1, impl_->kv_ring_cap));
+    const size_t raw_cap = static_cast<size_t>(std::max(1, impl_->raw_ring_cap));
+    size_t per_slot_bytes = static_cast<size_t>(cfg.num_hidden_layers) * kv_cap * kv_row_bytes;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         int ratio = cfg.compress_ratio_for(l);
         int src_kv_l = (l < static_cast<int>(cfg.kv_src.size()) && cfg.kv_src[static_cast<size_t>(l)] >= 0)
@@ -1793,7 +1836,7 @@ RuntimeProfile DeepSeekV41Model::runtime_profile() const {
             size_t n_comp = (seq + static_cast<size_t>(ratio) - 1u) / static_cast<size_t>(ratio);
             size_t block_bytes = kv_row_bytes + static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
             per_slot_bytes += n_comp * block_bytes;
-            per_slot_bytes += seq * hd * sizeof(float) * (ratio > 1 ? 2u : 1u);
+            per_slot_bytes += raw_cap * hd * sizeof(float) * (ratio > 1 ? 2u : 1u);
         }
     }
     const size_t kv_total_bytes = per_slot_bytes * n_slots;
@@ -2117,128 +2160,167 @@ void DeepSeekV41Model::draft_tokens_with_conf(int32_t anchor_tok, int anchor_pos
     int32_t blk_toks[8];
     blk_toks[0] = anchor_tok;
     for (int i = 1; i < B; ++i) blk_toks[i] = impl_->dspark_mask_tok;
+    int32_t pos_i32 = anchor_pos;
     hip_check(hipMemcpyAsync(impl_->d_tokens, blk_toks, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "ds_tok");
     hip_check(hipMemcpyAsync(impl_->d_dspark_markov_toks, &anchor_tok, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "ds_mtok");
+    hip_check(hipMemcpyAsync(impl_->d_pos, &pos_i32, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "ds_pos");
 
-    rocm_ds41::launch_embed_lookup_bf16(reinterpret_cast<const uint16_t*>(impl_->tok_embd.ptr), impl_->d_tokens, impl_->d_embed,
-                                        (uint32_t)B, D, V, impl_->stream);
-    rocm_ds41::launch_mhc_expand_bf16(impl_->d_embed, impl_->d_streams, (uint32_t)B, D, hc, impl_->stream);
+    auto run_dspark_body = [&]() {
+        uint16_t* sa = impl_->d_streams;
+        uint16_t* sb = impl_->d_streams_alt;
+        rocm_ds41::launch_embed_lookup_bf16(reinterpret_cast<const uint16_t*>(impl_->tok_embd.ptr), impl_->d_tokens, impl_->d_embed,
+                                            (uint32_t)B, D, V, impl_->stream);
+        rocm_ds41::launch_mhc_expand_bf16(impl_->d_embed, sa, (uint32_t)B, D, hc, impl_->stream);
 
-    for (int il = 0; il < (int)impl_->dspark_layers.size(); ++il) {
-        const auto& dl = impl_->dspark_layers[(size_t)il];
-        rocm_ds41::launch_rmsnorm_inv_bf16(impl_->d_streams, impl_->d_inv_rms, (uint32_t)B, hc * D, cfg.rms_norm_eps, impl_->stream);
-        rocm_ds41::launch_bf16_linear_xbf16_f32(impl_->d_streams, reinterpret_cast<const uint16_t*>(dl.hc_attn_fn.ptr),
-                                                impl_->d_hc_raw, (uint32_t)B, dl.hc_attn_fn.rows, dl.hc_attn_fn.cols, impl_->stream);
-        rocm_ds41::launch_hc_mixes(impl_->d_hc_raw, dl.hc_attn_scale, dl.hc_attn_base,
-                                   impl_->d_hc_pre_attn, impl_->d_hc_post, impl_->d_hc_comb,
-                                   (uint32_t)B, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, impl_->stream, impl_->d_inv_rms);
-        if (il > 0) {
-            rocm_ds41::launch_hc_pre_bf16(impl_->d_streams, impl_->d_hc_pre_ffn, impl_->d_hidden, (uint32_t)B, D, hc, impl_->stream);
-        } else {
-            rocm_ds41::launch_bf16_stream0_to_f32(impl_->d_streams, impl_->d_hidden, (uint32_t)B, D, hc, impl_->stream);
-        }
-        rocm_ds41::launch_rmsnorm(impl_->d_hidden, dl.attn_norm, impl_->d_norm, (uint32_t)B, D, cfg.rms_norm_eps, impl_->stream);
+        for (int il = 0; il < (int)impl_->dspark_layers.size(); ++il) {
+            const auto& dl = impl_->dspark_layers[(size_t)il];
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(dl.hc_attn_fn.ptr),
+                dl.hc_attn_scale, dl.hc_attn_base,
+                impl_->d_hc_pre_attn, impl_->d_hc_post, impl_->d_hc_comb, impl_->d_hc_raw, impl_->d_inv_rms,
+                (uint32_t)B, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, impl_->stream);
+            if (il > 0) {
+                rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_ffn, dl.attn_norm, impl_->d_norm,
+                                                      (uint32_t)B, D, hc, cfg.rms_norm_eps, impl_->stream);
+            } else {
+                rocm_ds41::launch_bf16_stream0_to_f32(sa, impl_->d_hidden, (uint32_t)B, D, hc, impl_->stream);
+                rocm_ds41::launch_rmsnorm(impl_->d_hidden, dl.attn_norm, impl_->d_norm, (uint32_t)B, D, cfg.rms_norm_eps, impl_->stream);
+            }
 
-        impl_->run_linear(dl.wq_a, impl_->d_norm, impl_->d_qa, (uint32_t)B);
-        rocm_ds41::launch_rmsnorm(impl_->d_qa, dl.q_norm, impl_->d_qa, (uint32_t)B, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, impl_->stream);
-        impl_->run_linear(dl.wq_b, impl_->d_qa, impl_->d_q, (uint32_t)B);
+            impl_->run_linear(dl.wq_a, impl_->d_norm, impl_->d_qa, (uint32_t)B);
+            rocm_ds41::launch_rmsnorm(impl_->d_qa, dl.q_norm, impl_->d_qa, (uint32_t)B, (uint32_t)cfg.q_lora_rank, cfg.rms_norm_eps, impl_->stream);
+            impl_->run_linear(dl.wq_b, impl_->d_qa, impl_->d_q, (uint32_t)B);
 
-        impl_->run_linear(dl.wkv, impl_->d_norm, impl_->d_kv, (uint32_t)B);
-        rocm_ds41::launch_rmsnorm(impl_->d_kv, dl.kv_norm, impl_->d_kv, (uint32_t)B, HD, cfg.rms_norm_eps, impl_->stream);
-        if (n_rot >= 2u) {
-            rocm_ds41::launch_rope_partial(impl_->d_q, (uint32_t)B, (uint32_t)anchor_pos, 1u, H, HD,
-                                           n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
-            rocm_ds41::launch_rope_partial(impl_->d_kv, (uint32_t)B, (uint32_t)anchor_pos, 1u, 1u, HD,
-                                           n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
-        }
-        rocm_ds41::launch_dspark_mqa_sink_attn(impl_->d_q, impl_->dspark_kv_rings[(size_t)il] + slot_ring_off,
-                                               impl_->d_kv, dl.attn_sinks, impl_->d_attn_out, (uint32_t)B, H, HD,
-                                               (uint32_t)anchor_pos, (uint32_t)impl_->dspark_swa, attn_scale, impl_->stream);
-        if (n_rot >= 2u) {
-            rocm_ds41::launch_rope_partial(impl_->d_attn_out, (uint32_t)B, (uint32_t)anchor_pos, 1u, H, HD,
-                                           n_nope, n_rot, 1u, cfg.rope_freq_base, impl_->stream);
-        }
-        if (dl.wo_a.groups > 1u && dl.wo_a.is_exl3) {
-            rocm_exl3::launch_exl3_grouped_gemv(
-                impl_->d_attn_out, dl.wo_a.ptr, dl.wo_a.exl3_suh, dl.wo_a.exl3_svh, impl_->d_xh, impl_->d_wo_mid,
-                (uint32_t)B, dl.wo_a.groups, dl.wo_a.rows, dl.wo_a.cols,
-                dl.wo_a.exl3_bits_x2, dl.wo_a.group_stride_bytes, impl_->stream, dl.wo_a.exl3_n_major);
-        } else {
-            impl_->run_linear(dl.wo_a, impl_->d_attn_out, impl_->d_wo_mid, (uint32_t)B);
-        }
-        impl_->run_linear(dl.wo_b, impl_->d_wo_mid, impl_->d_sub, (uint32_t)B);
-        rocm_ds41::launch_hc_post_bf16(impl_->d_sub, impl_->d_streams, impl_->d_hc_post, impl_->d_hc_comb,
-                                       impl_->d_streams_alt, (uint32_t)B, D, hc, impl_->stream);
-        std::swap(impl_->d_streams, impl_->d_streams_alt);
+            impl_->run_linear(dl.wkv, impl_->d_norm, impl_->d_kv, (uint32_t)B);
+            rocm_ds41::launch_rmsnorm(impl_->d_kv, dl.kv_norm, impl_->d_kv, (uint32_t)B, HD, cfg.rms_norm_eps, impl_->stream);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_dpos_seq(impl_->d_q, (uint32_t)B, impl_->d_pos, H, HD,
+                                                        n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
+                rocm_ds41::launch_rope_partial_dpos_seq(impl_->d_kv, (uint32_t)B, impl_->d_pos, 1u, HD,
+                                                        n_nope, n_rot, 0u, cfg.rope_freq_base, impl_->stream);
+            }
+            rocm_ds41::launch_dspark_mqa_sink_attn_dpos(impl_->d_q, impl_->dspark_kv_rings[(size_t)il] + slot_ring_off,
+                                                        impl_->d_kv, dl.attn_sinks, impl_->d_attn_out, (uint32_t)B, H, HD,
+                                                        impl_->d_pos, (uint32_t)impl_->dspark_swa, attn_scale, impl_->stream);
+            if (n_rot >= 2u) {
+                rocm_ds41::launch_rope_partial_dpos_seq(impl_->d_attn_out, (uint32_t)B, impl_->d_pos, H, HD,
+                                                        n_nope, n_rot, 1u, cfg.rope_freq_base, impl_->stream);
+            }
+            if (dl.wo_a.groups > 1u && dl.wo_a.is_exl3) {
+                rocm_exl3::launch_exl3_grouped_gemv(
+                    impl_->d_attn_out, dl.wo_a.ptr, dl.wo_a.exl3_suh, dl.wo_a.exl3_svh, impl_->d_xh, impl_->d_wo_mid,
+                    (uint32_t)B, dl.wo_a.groups, dl.wo_a.rows, dl.wo_a.cols,
+                    dl.wo_a.exl3_bits_x2, dl.wo_a.group_stride_bytes, impl_->stream, dl.wo_a.exl3_n_major);
+            } else {
+                impl_->run_linear(dl.wo_a, impl_->d_attn_out, impl_->d_wo_mid, (uint32_t)B);
+            }
+            impl_->run_linear(dl.wo_b, impl_->d_wo_mid, impl_->d_sub, (uint32_t)B);
+            rocm_ds41::launch_hc_post_bf16(impl_->d_sub, sa, impl_->d_hc_post, impl_->d_hc_comb,
+                                           sb, (uint32_t)B, D, hc, impl_->stream);
+            std::swap(sa, sb);
 
-        rocm_ds41::launch_rmsnorm_inv_bf16(impl_->d_streams, impl_->d_inv_rms, (uint32_t)B, hc * D, cfg.rms_norm_eps, impl_->stream);
-        rocm_ds41::launch_bf16_linear_xbf16_f32(impl_->d_streams, reinterpret_cast<const uint16_t*>(dl.hc_ffn_fn.ptr),
-                                                impl_->d_hc_raw, (uint32_t)B, dl.hc_ffn_fn.rows, dl.hc_ffn_fn.cols, impl_->stream);
-        rocm_ds41::launch_hc_mixes(impl_->d_hc_raw, dl.hc_ffn_scale, dl.hc_ffn_base,
-                                   impl_->d_hc_pre_ffn, impl_->d_hc_post, impl_->d_hc_comb,
-                                   (uint32_t)B, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, impl_->stream, impl_->d_inv_rms);
-        rocm_ds41::launch_hc_pre_bf16(impl_->d_streams, impl_->d_hc_pre_attn, impl_->d_hidden, (uint32_t)B, D, hc, impl_->stream);
-        rocm_ds41::launch_rmsnorm(impl_->d_hidden, dl.ffn_norm, impl_->d_norm, (uint32_t)B, D, cfg.rms_norm_eps, impl_->stream);
+            rocm_ds41::launch_hc_fn_rmsnorm_mixes_bf16(
+                sa, reinterpret_cast<const uint16_t*>(dl.hc_ffn_fn.ptr),
+                dl.hc_ffn_scale, dl.hc_ffn_base,
+                impl_->d_hc_pre_ffn, impl_->d_hc_post, impl_->d_hc_comb, impl_->d_hc_raw, impl_->d_inv_rms,
+                (uint32_t)B, D, hc, (uint32_t)cfg.hc_sinkhorn_iters, cfg.hc_eps, cfg.rms_norm_eps, impl_->stream);
+            rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_attn, dl.ffn_norm, impl_->d_norm,
+                                                  (uint32_t)B, D, hc, cfg.rms_norm_eps, impl_->stream);
 
-        impl_->run_linear(dl.router_w, impl_->d_norm, impl_->d_router_logits, (uint32_t)B);
-        rocm_ds41::launch_router_sqrtsoftplus_topk(
-            impl_->d_router_logits, dl.router_bias, impl_->d_topk_ids, impl_->d_topk_w,
-            (uint32_t)B, (uint32_t)impl_->dspark_n_experts, (uint32_t)impl_->dspark_top_k,
-            dl.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream, 1.0f, 1u);
-        rocm_exl3::launch_exl3_moe_gate_up_swiglu(
-            impl_->d_norm,
-            dl.ffn_gate_exps.ptr, dl.ffn_gate_exps.exl3_suh, dl.ffn_gate_exps.exl3_svh,
-            dl.ffn_gate_exps.exl3_bits_x2, dl.ffn_gate_exps.group_stride_bytes,
-            dl.ffn_up_exps.ptr, dl.ffn_up_exps.exl3_suh, dl.ffn_up_exps.exl3_svh,
-            dl.ffn_up_exps.exl3_bits_x2, dl.ffn_up_exps.group_stride_bytes,
-            impl_->d_topk_ids, impl_->d_xh, impl_->d_moe_act,
-            (uint32_t)B, (uint32_t)impl_->dspark_top_k, dl.ffn_gate_exps.rows, D,
-            0u, (uint32_t)impl_->dspark_n_experts, cfg.swiglu_clamp_exp, impl_->stream,
-            impl_->d_moe_gtmp, impl_->d_moe_utmp, dl.ffn_gate_exps.exl3_n_major);
-        rocm_exl3::launch_exl3_moe_down_accum(
-            impl_->d_moe_act,
-            dl.ffn_down_exps.ptr, dl.ffn_down_exps.exl3_suh, dl.ffn_down_exps.exl3_svh,
-            dl.ffn_down_exps.exl3_bits_x2, dl.ffn_down_exps.group_stride_bytes,
-            impl_->d_topk_ids, impl_->d_topk_w, impl_->d_xh, impl_->d_sub,
-            (uint32_t)B, (uint32_t)impl_->dspark_top_k, D, dl.ffn_down_exps.cols,
-            0u, (uint32_t)impl_->dspark_n_experts, impl_->stream, dl.ffn_down_exps.exl3_n_major, true);
-        if (dl.shexp_gate.valid() && dl.shexp_up.valid() && dl.shexp_down.valid()) {
-            rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+            impl_->run_linear(dl.router_w, impl_->d_norm, impl_->d_router_logits, (uint32_t)B);
+            rocm_ds41::launch_router_sqrtsoftplus_topk(
+                impl_->d_router_logits, dl.router_bias, impl_->d_topk_ids, impl_->d_topk_w,
+                (uint32_t)B, (uint32_t)impl_->dspark_n_experts, (uint32_t)impl_->dspark_top_k,
+                dl.router_bias ? 1u : 0u, cfg.route_scale, impl_->stream, 1.0f, 1u);
+            rocm_exl3::launch_exl3_moe_gate_up_swiglu(
                 impl_->d_norm,
-                dl.shexp_gate.ptr, dl.shexp_gate.exl3_suh, dl.shexp_gate.exl3_svh, dl.shexp_gate.exl3_bits_x2,
-                dl.shexp_up.ptr, dl.shexp_up.exl3_suh, dl.shexp_up.exl3_svh, dl.shexp_up.exl3_bits_x2,
-                impl_->d_xh, impl_->d_shexp_g, impl_->d_shexp_u, impl_->d_shexp_act,
-                (uint32_t)B, dl.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, impl_->stream,
-                dl.shexp_gate.exl3_n_major);
-            impl_->run_linear(dl.shexp_down, impl_->d_shexp_act, impl_->d_shexp_out, (uint32_t)B);
-            rocm_ds41::launch_add_f32(impl_->d_sub, impl_->d_shexp_out, (uint32_t)B * D, impl_->stream);
+                dl.ffn_gate_exps.ptr, dl.ffn_gate_exps.exl3_suh, dl.ffn_gate_exps.exl3_svh,
+                dl.ffn_gate_exps.exl3_bits_x2, dl.ffn_gate_exps.group_stride_bytes,
+                dl.ffn_up_exps.ptr, dl.ffn_up_exps.exl3_suh, dl.ffn_up_exps.exl3_svh,
+                dl.ffn_up_exps.exl3_bits_x2, dl.ffn_up_exps.group_stride_bytes,
+                impl_->d_topk_ids, impl_->d_xh, impl_->d_moe_act,
+                (uint32_t)B, (uint32_t)impl_->dspark_top_k, dl.ffn_gate_exps.rows, D,
+                0u, (uint32_t)impl_->dspark_n_experts, cfg.swiglu_clamp_exp, impl_->stream,
+                impl_->d_moe_gtmp, impl_->d_moe_utmp, dl.ffn_gate_exps.exl3_n_major);
+            rocm_exl3::launch_exl3_moe_down_accum(
+                impl_->d_moe_act,
+                dl.ffn_down_exps.ptr, dl.ffn_down_exps.exl3_suh, dl.ffn_down_exps.exl3_svh,
+                dl.ffn_down_exps.exl3_bits_x2, dl.ffn_down_exps.group_stride_bytes,
+                impl_->d_topk_ids, impl_->d_topk_w, impl_->d_xh, impl_->d_sub,
+                (uint32_t)B, (uint32_t)impl_->dspark_top_k, D, dl.ffn_down_exps.cols,
+                0u, (uint32_t)impl_->dspark_n_experts, impl_->stream, dl.ffn_down_exps.exl3_n_major, true);
+            if (dl.shexp_gate.valid() && dl.shexp_up.valid() && dl.shexp_down.valid()) {
+                rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                    impl_->d_norm,
+                    dl.shexp_gate.ptr, dl.shexp_gate.exl3_suh, dl.shexp_gate.exl3_svh, dl.shexp_gate.exl3_bits_x2,
+                    dl.shexp_up.ptr, dl.shexp_up.exl3_suh, dl.shexp_up.exl3_svh, dl.shexp_up.exl3_bits_x2,
+                    impl_->d_xh, impl_->d_shexp_g, impl_->d_shexp_u, impl_->d_shexp_act,
+                    (uint32_t)B, dl.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, impl_->stream,
+                    dl.shexp_gate.exl3_n_major);
+                if (dl.shexp_down.is_exl3) {
+                    uint16_t* xh_sh = reinterpret_cast<uint16_t*>(impl_->d_xh);
+                    rocm_exl3::launch_hadamard128_pre_f16(impl_->d_shexp_act, dl.shexp_down.exl3_suh, xh_sh, (uint32_t)B, dl.shexp_down.cols, impl_->stream);
+                    rocm_exl3::launch_exl3_gemv_from_xh_f16(xh_sh, dl.shexp_down.ptr, dl.shexp_down.exl3_svh, impl_->d_sub,
+                                                            (uint32_t)B, dl.shexp_down.rows, dl.shexp_down.cols, dl.shexp_down.exl3_bits_x2,
+                                                            impl_->stream, dl.shexp_down.exl3_n_major, true);
+                } else {
+                    impl_->run_linear(dl.shexp_down, impl_->d_shexp_act, impl_->d_shexp_out, (uint32_t)B);
+                    rocm_ds41::launch_add_f32(impl_->d_sub, impl_->d_shexp_out, (uint32_t)B * D, impl_->stream);
+                }
+            }
+            rocm_ds41::launch_hc_post_bf16(impl_->d_sub, sa, impl_->d_hc_post, impl_->d_hc_comb,
+                                           sb, (uint32_t)B, D, hc, impl_->stream);
+            std::swap(sa, sb);
         }
-        rocm_ds41::launch_hc_post_bf16(impl_->d_sub, impl_->d_streams, impl_->d_hc_post, impl_->d_hc_comb,
-                                       impl_->d_streams_alt, (uint32_t)B, D, hc, impl_->stream);
-        std::swap(impl_->d_streams, impl_->d_streams_alt);
-    }
 
-    rocm_ds41::launch_hc_pre_bf16(impl_->d_streams, impl_->d_hc_pre_ffn, impl_->d_hidden, (uint32_t)B, D, hc, impl_->stream);
-    rocm_ds41::launch_rmsnorm(impl_->d_hidden, impl_->dspark_output_norm, impl_->d_norm, (uint32_t)B, D, cfg.rms_norm_eps, impl_->stream);
-    impl_->run_linear(impl_->lm_head, impl_->d_norm, impl_->d_dspark_logits_blk, (uint32_t)B);
+        rocm_ds41::launch_hc_pre_rmsnorm_bf16(sa, impl_->d_hc_pre_ffn, impl_->dspark_output_norm, impl_->d_norm,
+                                              (uint32_t)B, D, hc, cfg.rms_norm_eps, impl_->stream);
+        impl_->run_linear(impl_->lm_head, impl_->d_norm, impl_->d_dspark_logits_blk, (uint32_t)B);
 
-    if (impl_->dspark_markov_w1.valid() && impl_->dspark_markov_w2.valid() && impl_->dspark_markov_rank > 0) {
-        const uint16_t* w1 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w1.ptr);
-        const uint16_t* w2 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w2.ptr);
-        for (int i = 0; i < B; ++i) {
-            rocm_ds41::launch_markov_bias_add_bf16(
-                impl_->d_dspark_logits_blk + (size_t)i * V, w1, w2,
-                impl_->d_dspark_markov_toks + i, impl_->d_dspark_markov_logits,
-                V, (uint32_t)impl_->dspark_markov_rank, impl_->dspark_markov_w1.rows, impl_->stream);
-            rocm_ds41::launch_argmax_batch(impl_->d_dspark_markov_logits, impl_->d_dspark_markov_toks + i + 1, 1u, V, impl_->stream);
+        if (impl_->dspark_markov_w1.valid() && impl_->dspark_markov_w2.valid() && impl_->dspark_markov_rank > 0) {
+            const uint16_t* w1 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w1.ptr);
+            const uint16_t* w2 = reinterpret_cast<const uint16_t*>(impl_->dspark_markov_w2.ptr);
+            for (int i = 0; i < B; ++i) {
+                rocm_ds41::launch_markov_bias_add_bf16(
+                    impl_->d_dspark_logits_blk + (size_t)i * V, w1, w2,
+                    impl_->d_dspark_markov_toks + i, impl_->d_dspark_markov_logits,
+                    V, (uint32_t)impl_->dspark_markov_rank, impl_->dspark_markov_w1.rows, impl_->stream);
+                rocm_ds41::launch_argmax_batch(impl_->d_dspark_markov_logits, impl_->d_dspark_markov_toks + i + 1, 1u, V, impl_->stream);
+            }
+        } else {
+            rocm_ds41::launch_argmax_batch(impl_->d_dspark_logits_blk, impl_->d_dspark_markov_toks + 1, (uint32_t)B, V, impl_->stream);
         }
-        hip_check(hipStreamSynchronize(impl_->stream), "ds_draft_sync");
-        hip_check(hipMemcpy(h_out_drafts, impl_->d_dspark_markov_toks + 1, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost), "ds_draft_d2h");
+    };
+
+    if (use_cuda_graph && HD == 512u && tp_size <= 1) {
+        impl_->invalidate_graphs_if_scratch_changed();
+        int gkey = (slot_id << 8) | B;
+        auto it = impl_->dspark_graphs.find(gkey);
+        if (it != impl_->dspark_graphs.end() && it->second) {
+            hip_check(hipGraphLaunch(it->second, impl_->stream), "ds_graph_launch");
+        } else if (impl_->dspark_graph_warmup[gkey] == 0) {
+            run_dspark_body();
+            impl_->invalidate_graphs_if_scratch_changed();
+            impl_->dspark_graph_warmup[gkey] = 1;
+        } else {
+            hipGraph_t graph = nullptr;
+            hip_check(hipStreamBeginCapture(impl_->stream, hipStreamCaptureModeThreadLocal), "ds_cap_beg");
+            run_dspark_body();
+            hip_check(hipStreamEndCapture(impl_->stream, &graph), "ds_cap_end");
+            hipGraphExec_t exec = nullptr;
+            hip_check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "ds_graph_inst");
+            (void)hipGraphDestroy(graph);
+            impl_->dspark_graphs[gkey] = exec;
+            impl_->decode_graph_exl3_gen = rocm_exl3::get_exl3_rocm_scratch_generation();
+            impl_->decode_graph_ds41_gen = rocm_ds41::get_ds41_rocm_scratch_generation();
+            hip_check(hipGraphLaunch(exec, impl_->stream), "ds_graph_launch_first");
+        }
     } else {
-        rocm_ds41::launch_argmax_batch(impl_->d_dspark_logits_blk, impl_->d_dspark_markov_toks + 1, (uint32_t)B, V, impl_->stream);
-        hip_check(hipStreamSynchronize(impl_->stream), "ds_draft_sync");
-        hip_check(hipMemcpy(h_out_drafts, impl_->d_dspark_markov_toks + 1, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost), "ds_draft_d2h");
+        run_dspark_body();
     }
+
+    hip_check(hipMemcpyAsync(h_out_drafts, impl_->d_dspark_markov_toks + 1, (size_t)B * sizeof(int32_t), hipMemcpyDeviceToHost, impl_->stream), "ds_draft_d2h");
+    hip_check(hipStreamSynchronize(impl_->stream), "ds_draft_sync");
     for (int i = B; i < num_draft; ++i) h_out_drafts[i] = h_out_drafts[B - 1];
     if (h_out_probs) {
         for (int i = 0; i < num_draft; ++i) h_out_probs[i] = 0.8f;
