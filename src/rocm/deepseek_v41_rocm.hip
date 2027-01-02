@@ -1406,9 +1406,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     if (!deepseek_v41_rocm_validate_config(cfg)) {
         throw std::runtime_error("Invalid DeepSeek-V4.1 config for ROCm backend");
     }
-    impl_->kv_ring_cap = (cfg.sliding_window > 0)
-        ? std::min(max_seq, std::max(cfg.sliding_window + max_chunk + 64, 256))
-        : max_seq;
+    impl_->kv_ring_cap = deepseek_v41_rocm_kv_ring_cap(cfg.sliding_window, max_chunk, max_seq);
     int max_comp_ratio = 1;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         max_comp_ratio = std::max(max_comp_ratio, cfg.compress_ratio_for(l));
@@ -1787,6 +1785,9 @@ void DeepSeekV41Model::reset_cache(int slot_id) {
     auto& sc = impl_->slots[(size_t)slot_id];
     sc.token_hist.clear();
     sc.valid_len = 0;
+    sc.last_taps_start_pos = 0;
+    sc.last_taps_len = 0;
+    reset_dspark_cache(slot_id);
 }
 
 void DeepSeekV41Model::set_slot_block_table(int, const int32_t*, int) {}
@@ -1796,15 +1797,27 @@ bool DeepSeekV41Model::has_vision() const { return false; }
 DeepSeekVisionPreprocessSpec DeepSeekV41Model::vision_preprocess_spec() const { return {}; }
 void DeepSeekV41Model::prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
 void DeepSeekV41Model::clear_slot_vision(int) {}
-void DeepSeekV41Model::reset_dspark_cache(int) {}
+
+void DeepSeekV41Model::reset_dspark_cache(int slot_id) {
+    if (!impl_ || slot_id < 0 || slot_id >= impl_->n_slots) return;
+    auto& sc = impl_->slots[(size_t)slot_id];
+    sc.last_taps_start_pos = 0;
+    sc.last_taps_len = 0;
+    if (impl_->has_dspark && impl_->dspark_swa > 0) {
+        size_t ds_slot_elems = (size_t)impl_->dspark_swa * (size_t)cfg.head_dim;
+        for (float* r : impl_->dspark_kv_rings) {
+            if (r) {
+                hip_check(hipMemsetAsync(r + (size_t)slot_id * ds_slot_elems, 0,
+                                         ds_slot_elems * sizeof(float), impl_->stream), "reset_dspark_kv");
+            }
+        }
+        hip_check(hipStreamSynchronize(impl_->stream), "reset_dspark_sync");
+    }
+}
 
 ModelBackend::SlotPrefixCacheInfo DeepSeekV41Model::slot_prefix_cache_info() const {
-    SlotPrefixCacheInfo info;
-    info.enabled = false;
-    info.kv_ring_cap = impl_->kv_ring_cap;
-    info.sliding_window = cfg.sliding_window;
-    info.dspark_swa = impl_->dspark_swa;
-    return info;
+    return deepseek_v41_rocm_slot_prefix_cache_info(
+        cfg, num_snapshots, impl_->kv_ring_cap, impl_->has_dspark, impl_->dspark_swa);
 }
 
 bool DeepSeekV41Model::supports_slot_state_spill() const { return false; }
