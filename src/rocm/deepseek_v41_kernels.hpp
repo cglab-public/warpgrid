@@ -115,7 +115,9 @@ void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
                                      uint32_t T, uint32_t E, uint32_t top_k,
                                      uint32_t has_bias, float route_scale, hipStream_t stream,
-                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u);
+                                     float router_top_p = 1.0f, uint32_t router_min_k = 0u,
+                                     const uint8_t* image_mask = nullptr,
+                                     const float* bias_vl = nullptr);
 
 void launch_embed_lookup_bf16(const uint16_t* embed_bf16, const int32_t* tokens, float* out_f32,
                               uint32_t T, uint32_t D, uint32_t vocab_size, hipStream_t stream);

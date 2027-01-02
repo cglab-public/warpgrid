@@ -952,12 +952,15 @@ __global__ void k_router_sqrtsoftplus_topk(const float* __restrict__ logits, con
                                            int32_t* __restrict__ out_ids, float* __restrict__ out_w,
                                            uint32_t T, uint32_t E, uint32_t top_k,
                                            uint32_t has_bias, float route_scale,
-                                           float router_top_p, uint32_t router_min_k) {
+                                           float router_top_p, uint32_t router_min_k,
+                                           const uint8_t* __restrict__ image_mask,
+                                           const float* __restrict__ bias_vl) {
     uint32_t t = blockIdx.x;
     if (t >= T) return;
     const float* lt = logits + (size_t)t * E;
     int32_t* ids = out_ids + (size_t)t * top_k;
     float* ws = out_w + (size_t)t * top_k;
+    const float* active_bias = (image_mask && image_mask[t] && bias_vl) ? bias_vl : (has_bias ? bias : nullptr);
 
     __shared__ float sm_scores[512];
     __shared__ float sm_raw[512];
@@ -966,7 +969,7 @@ __global__ void k_router_sqrtsoftplus_topk(const float* __restrict__ logits, con
         float sp = (x > 20.0f) ? x : log1pf(expf(x));
         float rw = sqrtf(fmaxf(sp, 0.0f));
         sm_raw[e] = rw;
-        sm_scores[e] = has_bias ? (rw + bias[e]) : rw;
+        sm_scores[e] = active_bias ? (rw + active_bias[e]) : rw;
     }
     __syncthreads();
 
@@ -2741,10 +2744,12 @@ void launch_router_sqrtsoftplus_topk(const float* logits, const float* bias,
                                      int32_t* out_ids, float* out_w,
                                      uint32_t T, uint32_t E, uint32_t top_k,
                                      uint32_t has_bias, float route_scale, hipStream_t stream,
-                                     float router_top_p, uint32_t router_min_k) {
+                                     float router_top_p, uint32_t router_min_k,
+                                     const uint8_t* image_mask, const float* bias_vl) {
     if (T == 0u || E == 0u || top_k == 0u) return;
     k_router_sqrtsoftplus_topk<<<T, 256u, 0, stream>>>(
-        logits, bias, out_ids, out_w, T, E, top_k, has_bias, route_scale, router_top_p, router_min_k);
+        logits, bias, out_ids, out_w, T, E, top_k, has_bias, route_scale, router_top_p, router_min_k,
+        image_mask, bias_vl);
 }
 
 void launch_embed_lookup_bf16(const uint16_t* embed_bf16, const int32_t* tokens, float* out_f32,

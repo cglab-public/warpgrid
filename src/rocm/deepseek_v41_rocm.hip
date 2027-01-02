@@ -1,5 +1,6 @@
 #include "rocm/deepseek_v41_rocm.hpp"
 #include "rocm/deepseek_v41_kernels.hpp"
+#include "rocm/deepseek_v41_vision.hiph"
 #include "rocm/kernels_exl3.hpp"
 #include "ds_tp_comm.hpp"
 #include "exl3_math.hpp"
@@ -123,6 +124,7 @@ struct RocmLayerWeights {
 
     RocmWeightBuf router_w;
     float* router_bias = nullptr;
+    float* router_bias_vl = nullptr;
     RocmWeightBuf ffn_gate_exps;
     RocmWeightBuf ffn_up_exps;
     RocmWeightBuf ffn_down_exps;
@@ -197,8 +199,422 @@ struct DeepSeekV41Model::Impl {
 
     std::vector<RocmSlotCache> slots;
 
+    struct RocmVisionBlock {
+        float* norm1_w = nullptr;
+        bool split_qkv = false;
+        RocmWeightBuf q_proj;
+        RocmWeightBuf k_proj;
+        RocmWeightBuf v_proj;
+        float* q_bias = nullptr;
+        float* k_bias = nullptr;
+        float* v_bias = nullptr;
+        RocmWeightBuf wqkv;
+        float* wqkv_bias = nullptr;
+        RocmWeightBuf wo;
+        float* wo_bias = nullptr;
+        float* norm2_w = nullptr;
+        bool split_mlp = false;
+        RocmWeightBuf gate_proj;
+        RocmWeightBuf up_proj;
+        RocmWeightBuf w1;
+        RocmWeightBuf w2;
+    };
+    struct RocmVisionWeights {
+        bool loaded = false;
+        int num_layers = 0;
+        int hidden_size = 1024;
+        int num_heads = 16;
+        int head_dim = 64;
+        int inter_size = 2816;
+        int patch_size = 14;
+        int downsample_ratio = 3;
+        float rope_theta = 10000.0f;
+        int text_hidden = 5120;
+        RocmWeightBuf patch_embed_w;
+        float* patch_embed_b = nullptr;
+        std::vector<RocmVisionBlock> blocks;
+        float* norm_w = nullptr;
+        RocmWeightBuf aligner_w1;
+        float* aligner_b1 = nullptr;
+        RocmWeightBuf aligner_w2;
+        float* aligner_b2 = nullptr;
+        float* image_start = nullptr;
+        float* image_newline = nullptr;
+        float* image_end = nullptr;
+    } vision;
+
+    struct SlotVisionState {
+        uint16_t* d_embeds_bf16 = nullptr;
+        int32_t* d_positions = nullptr;
+        std::vector<int32_t> h_positions;
+        int n_tokens = 0;
+        int cap_tokens = 0;
+        void release() {
+            if (d_embeds_bf16) { (void)hipFree(d_embeds_bf16); d_embeds_bf16 = nullptr; }
+            if (d_positions) { (void)hipFree(d_positions); d_positions = nullptr; }
+            h_positions.clear();
+            n_tokens = 0;
+            cap_tokens = 0;
+        }
+    };
+    std::vector<SlotVisionState> slot_vision;
+
+    struct RocmVisionScratch {
+        float* d_patches = nullptr;
+        float* d_x = nullptr;
+        float* d_norm = nullptr;
+        float* d_q = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_qkv = nullptr;
+        float* d_attn = nullptr;
+        float* d_proj = nullptr;
+        float* d_gate = nullptr;
+        float* d_up = nullptr;
+        float* d_w1 = nullptr;
+        float* d_act = nullptr;
+        float* d_unfold = nullptr;
+        float* d_al1 = nullptr;
+        float* d_al2 = nullptr;
+        float* d_xh = nullptr;
+        size_t cap_patches = 0;
+        size_t cap_sd = 0;
+        size_t cap_qkv = 0;
+        size_t cap_si = 0;
+        size_t cap_w1 = 0;
+        size_t cap_unfold = 0;
+        size_t cap_al = 0;
+        size_t cap_xh = 0;
+
+        static void ensure_buf(float*& ptr, size_t& cap, size_t need) {
+            if (need <= cap) return;
+            if (ptr) { (void)hipFree(ptr); ptr = nullptr; cap = 0; }
+            hip_check(hipMalloc(&ptr, need * sizeof(float)), "ds_vision_scratch");
+            cap = need;
+        }
+
+        void ensure(int S, int M_llm, int D, int inter, int text_D, int feat, int unfold_dim,
+                    size_t xh_elems, bool need_qkv, bool need_w1) {
+            const size_t sd = (size_t)S * (size_t)D;
+            const size_t si = (size_t)S * (size_t)inter;
+            const size_t al = (size_t)M_llm * (size_t)text_D;
+            ensure_buf(d_patches, cap_patches, (size_t)S * (size_t)feat);
+            if (sd > cap_sd) {
+                cap_sd = 0;
+                auto realloc_sd = [&](float*& p) {
+                    if (p) { (void)hipFree(p); p = nullptr; }
+                    hip_check(hipMalloc(&p, sd * sizeof(float)), "ds_vision_scratch_sd");
+                };
+                realloc_sd(d_x);
+                realloc_sd(d_norm);
+                realloc_sd(d_q);
+                realloc_sd(d_k);
+                realloc_sd(d_v);
+                realloc_sd(d_attn);
+                realloc_sd(d_proj);
+                cap_sd = sd;
+            }
+            if (si > cap_si) {
+                cap_si = 0;
+                auto realloc_si = [&](float*& p) {
+                    if (p) { (void)hipFree(p); p = nullptr; }
+                    hip_check(hipMalloc(&p, si * sizeof(float)), "ds_vision_scratch_si");
+                };
+                realloc_si(d_gate);
+                realloc_si(d_up);
+                realloc_si(d_act);
+                cap_si = si;
+            }
+            ensure_buf(d_unfold, cap_unfold, (size_t)M_llm * (size_t)unfold_dim);
+            if (al > cap_al) {
+                cap_al = 0;
+                auto realloc_al = [&](float*& p) {
+                    if (p) { (void)hipFree(p); p = nullptr; }
+                    hip_check(hipMalloc(&p, al * sizeof(float)), "ds_vision_scratch_al");
+                };
+                realloc_al(d_al1);
+                realloc_al(d_al2);
+                cap_al = al;
+            }
+            ensure_buf(d_xh, cap_xh, xh_elems);
+            if (need_qkv) ensure_buf(d_qkv, cap_qkv, (size_t)S * (size_t)(3 * D));
+            if (need_w1) ensure_buf(d_w1, cap_w1, (size_t)S * (size_t)(2 * inter));
+        }
+
+        void release() {
+            auto f = [](float*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+            f(d_patches); f(d_x); f(d_norm); f(d_q); f(d_k); f(d_v); f(d_qkv);
+            f(d_attn); f(d_proj); f(d_gate); f(d_up); f(d_w1); f(d_act);
+            f(d_unfold); f(d_al1); f(d_al2); f(d_xh);
+            cap_patches = cap_sd = cap_qkv = cap_si = cap_w1 = cap_unfold = cap_al = cap_xh = 0;
+        }
+    };
+    RocmVisionScratch vision_scratch;
+
+    void clear_slot_vision_local(int slot_id) {
+        if (slot_id >= 0 && (size_t)slot_id < slot_vision.size()) {
+            slot_vision[(size_t)slot_id].n_tokens = 0;
+            slot_vision[(size_t)slot_id].h_positions.clear();
+        }
+    }
+
+    void set_slot_vision_local(int slot_id, const int32_t* h_positions, const uint16_t* h_or_d_embeds_bf16,
+                               int n_toks, int text_D, bool embeds_on_device) {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size()) {
+            throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+        }
+        auto& sv = slot_vision[(size_t)slot_id];
+        if (n_toks <= 0) {
+            sv.n_tokens = 0;
+            sv.h_positions.clear();
+            return;
+        }
+        if (n_toks > sv.cap_tokens) {
+            sv.release();
+            hip_check(hipMalloc(&sv.d_embeds_bf16, (size_t)n_toks * (size_t)text_D * sizeof(uint16_t)), "slot_vision_embeds");
+            hip_check(hipMalloc(&sv.d_positions, (size_t)n_toks * sizeof(int32_t)), "slot_vision_pos");
+            sv.cap_tokens = n_toks;
+        }
+        sv.h_positions.assign(h_positions, h_positions + n_toks);
+        hip_check(hipMemcpyAsync(sv.d_positions, h_positions, (size_t)n_toks * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream), "slot_vision_pos_h2d");
+        hip_check(hipMemcpyAsync(sv.d_embeds_bf16, h_or_d_embeds_bf16,
+                                 (size_t)n_toks * (size_t)text_D * sizeof(uint16_t),
+                                 embeds_on_device ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice, stream),
+                  "slot_vision_embeds_copy");
+        sv.n_tokens = n_toks;
+    }
+
+    bool slot_has_vision_in_range(int slot_id, int start_pos, int T) const {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size() || T <= 0) return false;
+        const auto& sv = slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0 || sv.h_positions.empty()) return false;
+        const int end_pos = start_pos + T;
+        for (int32_t p : sv.h_positions) {
+            if (p >= start_pos && p < end_pos) return true;
+        }
+        return false;
+    }
+
+    bool prepare_chunk_image_mask(int slot_id, int start_pos, int T, std::vector<uint8_t>& h_mask) {
+        h_mask.clear();
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size() || T <= 0 || !d_image_mask) return false;
+        const auto& sv = slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0 || sv.h_positions.empty()) return false;
+        h_mask.assign((size_t)T, 0u);
+        bool any = false;
+        for (int32_t p : sv.h_positions) {
+            if (p >= start_pos && p < start_pos + T) {
+                h_mask[(size_t)(p - start_pos)] = 1u;
+                any = true;
+            }
+        }
+        if (!any) {
+            h_mask.clear();
+            return false;
+        }
+        hip_check(hipMemcpyAsync(d_image_mask, h_mask.data(), (size_t)T * sizeof(uint8_t),
+                                 hipMemcpyHostToDevice, stream), "chunk_image_mask_h2d");
+        return true;
+    }
+
+    void scatter_slot_vision(int slot_id, int start_pos, int T, int text_D) {
+        if (slot_id < 0 || (size_t)slot_id >= slot_vision.size()) return;
+        const auto& sv = slot_vision[(size_t)slot_id];
+        if (sv.n_tokens <= 0 || !sv.d_embeds_bf16 || !sv.d_positions) return;
+        rocm_ds_vision::ds_vision_scatter_bf16_to_f32_kernel<<<sv.n_tokens, 256, 0, stream>>>(
+            d_embed, sv.d_embeds_bf16, sv.d_positions, sv.n_tokens, start_pos, T, text_D);
+    }
+
+    void encode_vision_image(const PreprocessedImage& img, uint16_t* d_out_bf16) {
+        if (!vision.loaded) throw std::runtime_error("DeepSeek vision encoder not loaded");
+        const int n_vit_h = img.vit_grid_h > 0 ? img.vit_grid_h : (img.grid_h * vision.downsample_ratio);
+        const int n_vit_w = img.vit_grid_w > 0 ? img.vit_grid_w : (img.grid_w * vision.downsample_ratio);
+        const int n_llm_h = img.grid_h;
+        const int n_llm_w = img.grid_w;
+        const int S = n_vit_h * n_vit_w;
+        const int M_llm = n_llm_h * n_llm_w;
+        const int D = vision.hidden_size;
+        const int inter = vision.inter_size;
+        const int text_D = vision.text_hidden;
+        const int r = vision.downsample_ratio;
+        const int feat = 3 * vision.patch_size * vision.patch_size;
+        const int unfold_dim = D * r * r;
+        const size_t xh_elems = std::max<size_t>({
+            (size_t)S * (size_t)D,
+            (size_t)S * (size_t)inter,
+            (size_t)M_llm * (size_t)unfold_dim,
+            (size_t)M_llm * (size_t)text_D
+        });
+
+        bool need_qkv = false, need_w1 = false;
+        for (const auto& blk : vision.blocks) {
+            if (!blk.split_qkv) need_qkv = true;
+            if (!blk.split_mlp) need_w1 = true;
+        }
+        vision_scratch.ensure(S, M_llm, D, inter, text_D, feat, unfold_dim, xh_elems, need_qkv, need_w1);
+        auto& vs = vision_scratch;
+
+        auto vis_linear = [&](const RocmWeightBuf& w, const float* x, float* y, uint32_t M) {
+            if (!w.valid() || M == 0u) return;
+            if (w.is_exl3) {
+                rocm_exl3::launch_exl3_gemv(x, w.ptr, w.exl3_suh, w.exl3_svh, vs.d_xh, y,
+                                            M, w.rows, w.cols, w.exl3_bits_x2, stream, w.exl3_n_major);
+            } else {
+                rocm_ds41::launch_bf16_linear_f32(x, reinterpret_cast<const uint16_t*>(w.ptr), y,
+                                                  M, w.rows, w.cols, stream);
+            }
+        };
+        auto add_bias = [&](float* x, const float* b, int M, int N) {
+            if (!b) return;
+            int64_t total = (int64_t)M * N;
+            int blocks = (int)((total + 255) / 256);
+            rocm_ds_vision::ds_vision_add_bias_kernel<<<blocks, 256, 0, stream>>>(x, b, M, N);
+        };
+
+        hip_check(hipMemcpyAsync(vs.d_patches, img.patches_f32.data(),
+                                 (size_t)S * (size_t)feat * sizeof(float),
+                                 hipMemcpyHostToDevice, stream), "ds_vision_patches_h2d");
+        vis_linear(vision.patch_embed_w, vs.d_patches, vs.d_x, (uint32_t)S);
+        add_bias(vs.d_x, vision.patch_embed_b, S, D);
+
+        const int sd_blocks = (int)(((int64_t)S * D + 255) / 256);
+        const int si_blocks = (int)(((int64_t)S * inter + 255) / 256);
+        for (int i = 0; i < vision.num_layers; ++i) {
+            const auto& blk = vision.blocks[(size_t)i];
+            rocm_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+                vs.d_x, blk.norm1_w, vs.d_norm, S, D, 1e-6f);
+            if (blk.split_qkv) {
+                vis_linear(blk.q_proj, vs.d_norm, vs.d_q, (uint32_t)S);
+                vis_linear(blk.k_proj, vs.d_norm, vs.d_k, (uint32_t)S);
+                vis_linear(blk.v_proj, vs.d_norm, vs.d_v, (uint32_t)S);
+                add_bias(vs.d_q, blk.q_bias, S, D);
+                add_bias(vs.d_k, blk.k_bias, S, D);
+                add_bias(vs.d_v, blk.v_bias, S, D);
+            } else {
+                vis_linear(blk.wqkv, vs.d_norm, vs.d_qkv, (uint32_t)S);
+                rocm_ds_vision::ds_vision_split_qkv_add_bias_kernel<<<sd_blocks, 256, 0, stream>>>(
+                    vs.d_qkv, blk.wqkv_bias, vs.d_q, vs.d_k, vs.d_v, S, D);
+            }
+            rocm_ds_vision::ds_vision_2d_rope_kernel<<<dim3(vision.num_heads, S), vision.head_dim >> 1, 0, stream>>>(
+                vs.d_q, vs.d_k, n_vit_h, n_vit_w, vision.num_heads, vision.head_dim, vision.rope_theta);
+            rocm_ds_vision::launch_ds_vision_bidir_attn(
+                vs.d_q, vs.d_k, vs.d_v, vs.d_attn, S, vision.num_heads, vision.head_dim, stream);
+            vis_linear(blk.wo, vs.d_attn, vs.d_proj, (uint32_t)S);
+            rocm_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
+                vs.d_x, vs.d_proj, blk.wo_bias, S, D);
+
+            rocm_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+                vs.d_x, blk.norm2_w, vs.d_norm, S, D, 1e-6f);
+            if (blk.split_mlp) {
+                vis_linear(blk.gate_proj, vs.d_norm, vs.d_gate, (uint32_t)S);
+                vis_linear(blk.up_proj, vs.d_norm, vs.d_up, (uint32_t)S);
+                rocm_ds_vision::ds_vision_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
+                    vs.d_gate, vs.d_up, vs.d_act, (int64_t)S * inter);
+            } else {
+                vis_linear(blk.w1, vs.d_norm, vs.d_w1, (uint32_t)S);
+                rocm_ds_vision::ds_vision_fused_swiglu_kernel<<<si_blocks, 256, 0, stream>>>(
+                    vs.d_w1, vs.d_act, S, inter);
+            }
+            vis_linear(blk.w2, vs.d_act, vs.d_proj, (uint32_t)S);
+            rocm_ds_vision::ds_vision_add_bias_residual_kernel<<<sd_blocks, 256, 0, stream>>>(
+                vs.d_x, vs.d_proj, nullptr, S, D);
+        }
+
+        rocm_ds_vision::ds_vision_rmsnorm_kernel<<<S, 256, 0, stream>>>(
+            vs.d_x, vision.norm_w, vs.d_norm, S, D, 1e-6f);
+        rocm_ds_vision::ds_vision_aligner_unfold_kernel<<<M_llm, 256, 0, stream>>>(
+            vs.d_norm, vs.d_unfold, n_vit_h, n_vit_w, n_llm_h, n_llm_w, r, D);
+        vis_linear(vision.aligner_w1, vs.d_unfold, vs.d_al1, (uint32_t)M_llm);
+        int al_blocks = (int)(((int64_t)M_llm * text_D + 255) / 256);
+        rocm_ds_vision::ds_vision_bias_gelu_kernel<<<al_blocks, 256, 0, stream>>>(
+            vs.d_al1, vision.aligner_b1, M_llm, text_D);
+        vis_linear(vision.aligner_w2, vs.d_al1, vs.d_al2, (uint32_t)M_llm);
+        add_bias(vs.d_al2, vision.aligner_b2, M_llm, text_D);
+
+        int span_rows = deepseek_num_image_tokens(n_llm_h, n_llm_w);
+        rocm_ds_vision::ds_vision_assemble_span_bf16_kernel<<<span_rows, 256, 0, stream>>>(
+            vs.d_al2, vision.image_start, vision.image_newline, vision.image_end,
+            d_out_bf16, n_llm_h, n_llm_w, text_D);
+    }
+
+    void load_vision(const ShardedSafetensors& st, const DeepSeekConfig& cfg, bool disable_vision,
+                     int tp_size, int tp_rank) {
+        if (!cfg.has_vision || disable_vision || (tp_size > 1 && tp_rank != 0)) return;
+        if (!st.has("vision.patch_embed.proj.weight") || !st.has("vision.norm.weight")) return;
+        auto& vis = vision;
+        vis.num_layers = cfg.vision_num_hidden_layers;
+        vis.hidden_size = cfg.vision_hidden_size;
+        vis.num_heads = cfg.vision_num_attention_heads;
+        vis.head_dim = vis.hidden_size / std::max(1, vis.num_heads);
+        vis.inter_size = cfg.vision_intermediate_size;
+        vis.patch_size = cfg.vision_patch_size;
+        vis.downsample_ratio = cfg.vision_downsample_ratio;
+        vis.rope_theta = cfg.vision_rope_theta;
+        vis.text_hidden = cfg.hidden_size;
+
+        auto ld_opt_f32 = [&](const std::string& name) -> float* {
+            return st.has(name) ? load_st_f32(st, name) : nullptr;
+        };
+        auto ld_lin = [&](const std::string& prefix) -> RocmWeightBuf {
+            return load_st_exl3_or_dense(st, prefix);
+        };
+
+        vis.patch_embed_w = load_st_dense(st, "vision.patch_embed.proj.weight");
+        vis.patch_embed_b = ld_opt_f32("vision.patch_embed.proj.bias");
+        vis.blocks.resize((size_t)vis.num_layers);
+        for (int i = 0; i < vis.num_layers; ++i) {
+            std::string p = "vision.blocks." + std::to_string(i) + ".";
+            auto& b = vis.blocks[(size_t)i];
+            b.norm1_w = load_st_f32(st, p + "norm1.weight");
+            bool has_split_qkv = (st.has(p + "attn.q_proj.trellis") || st.has(p + "attn.q_proj.weight")) &&
+                                 (st.has(p + "attn.k_proj.trellis") || st.has(p + "attn.k_proj.weight")) &&
+                                 (st.has(p + "attn.v_proj.trellis") || st.has(p + "attn.v_proj.weight"));
+            if (has_split_qkv) {
+                b.split_qkv = true;
+                b.q_proj = ld_lin(p + "attn.q_proj");
+                b.k_proj = ld_lin(p + "attn.k_proj");
+                b.v_proj = ld_lin(p + "attn.v_proj");
+                b.q_bias = ld_opt_f32(p + "attn.q_proj.bias");
+                b.k_bias = ld_opt_f32(p + "attn.k_proj.bias");
+                b.v_bias = ld_opt_f32(p + "attn.v_proj.bias");
+            } else {
+                b.split_qkv = false;
+                b.wqkv = ld_lin(p + "attn.wqkv");
+                b.wqkv_bias = ld_opt_f32(p + "attn.wqkv.bias");
+            }
+            b.wo = ld_lin(p + "attn.wo");
+            b.wo_bias = ld_opt_f32(p + "attn.wo.bias");
+            b.norm2_w = load_st_f32(st, p + "norm2.weight");
+            bool has_split_mlp = (st.has(p + "mlp.gate_proj.trellis") || st.has(p + "mlp.gate_proj.weight")) &&
+                                 (st.has(p + "mlp.up_proj.trellis") || st.has(p + "mlp.up_proj.weight"));
+            if (has_split_mlp) {
+                b.split_mlp = true;
+                b.gate_proj = ld_lin(p + "mlp.gate_proj");
+                b.up_proj = ld_lin(p + "mlp.up_proj");
+            } else {
+                b.split_mlp = false;
+                b.w1 = ld_lin(p + "mlp.w1");
+            }
+            b.w2 = ld_lin(p + "mlp.w2");
+        }
+        vis.norm_w = load_st_f32(st, "vision.norm.weight");
+        vis.aligner_w1 = ld_lin("aligner.w1");
+        vis.aligner_b1 = ld_opt_f32("aligner.w1.bias");
+        vis.aligner_w2 = ld_lin("aligner.w2");
+        vis.aligner_b2 = ld_opt_f32("aligner.w2.bias");
+        vis.image_start = load_st_f32(st, "image_start");
+        vis.image_newline = load_st_f32(st, "image_newline");
+        vis.image_end = load_st_f32(st, "image_end");
+        vis.loaded = true;
+        fprintf(stderr, "[warpgrid] Loaded DeepSeek-V4.1 Vision ROCm (%d layers, d=%d, %d heads, patch=%d, ds=%d, %s)\n",
+                vis.num_layers, vis.hidden_size, vis.num_heads, vis.patch_size, vis.downsample_ratio,
+                (!vis.blocks.empty() && vis.blocks[0].wo.is_exl3) ? "EXL3" : "dense");
+    }
+
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;
+    uint8_t* d_image_mask = nullptr;
     int32_t* d_batch_slots = nullptr;
     int32_t* d_batch_pos = nullptr;
     int32_t* d_batch_tap_rows = nullptr;
@@ -322,6 +738,9 @@ struct DeepSeekV41Model::Impl {
             if (kv.second) (void)hipGraphExecDestroy(kv.second);
         }
         dspark_batch_graphs.clear();
+        vision_scratch.release();
+        for (auto& sv : slot_vision) sv.release();
+        slot_vision.clear();
         rocm_exl3::release_exl3_rocm_scratch();
         rocm_ds41::release_ds41_rocm_scratch();
         for (void* p : owned_allocs) {
@@ -374,9 +793,17 @@ struct DeepSeekV41Model::Impl {
 
     RocmWeightBuf load_st_dense(const ShardedSafetensors& st, const std::string& name) {
         const auto& m = st.info(name);
-        if (m.shape.size() != 2) throw std::runtime_error("Expected 2D dense tensor: " + name);
-        uint32_t rows = (uint32_t)m.shape[0];
-        uint32_t cols = (uint32_t)m.shape[1];
+        uint32_t rows = 0u;
+        uint32_t cols = 0u;
+        if (m.shape.size() == 2) {
+            rows = (uint32_t)m.shape[0];
+            cols = (uint32_t)m.shape[1];
+        } else if (m.shape.size() == 4) {
+            rows = (uint32_t)m.shape[0];
+            cols = (uint32_t)(m.shape[1] * m.shape[2] * m.shape[3]);
+        } else {
+            throw std::runtime_error("Expected 2D or 4D dense tensor: " + name);
+        }
         size_t total = (size_t)rows * cols;
         std::vector<uint16_t> bf(total);
         if (m.dtype == "BF16") {
@@ -595,8 +1022,11 @@ struct DeepSeekV41Model::Impl {
         sc.valid_len = std::max(sc.valid_len, start_pos + T);
 
         hip_check(hipMemcpyAsync(d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream), "tok_h2d");
+        std::vector<uint8_t> h_img_mask;
+        const bool chunk_has_img = prepare_chunk_image_mask(slot_id, start_pos, T, h_img_mask);
         rocm_ds41::launch_embed_lookup_bf16(reinterpret_cast<const uint16_t*>(tok_embd.ptr), d_tokens, d_embed,
                                             (uint32_t)T, (uint32_t)cfg.hidden_size, (uint32_t)cfg.vocab_size, stream);
+        scatter_slot_vision(slot_id, start_pos, T, cfg.hidden_size);
         rocm_ds41::launch_mhc_expand_bf16(d_embed, d_streams, (uint32_t)T, (uint32_t)cfg.hidden_size, (uint32_t)cfg.hc_mult, stream);
 
         const uint32_t D = (uint32_t)cfg.hidden_size;
@@ -628,6 +1058,13 @@ struct DeepSeekV41Model::Impl {
                 std::vector<float> h_ple((size_t)T * (size_t)ple_dim, 0.0f);
                 engram.lookup_layer_rows_parallel(l, row_ids_u64.data(), row_ids_u64.size(),
                                                   h_ple.data(), (size_t)cfg.ple_head_dim);
+                if (chunk_has_img) {
+                    for (int t = 0; t < T; ++t) {
+                        if (h_img_mask[(size_t)t]) {
+                            std::memset(h_ple.data() + (size_t)t * (size_t)ple_dim, 0, (size_t)ple_dim * sizeof(float));
+                        }
+                    }
+                }
                 hip_check(hipMemcpyAsync(d_engram_in, h_ple.data(), h_ple.size() * sizeof(float), hipMemcpyHostToDevice, stream), "engram_h2d");
                 run_linear(lw.engram_kv, d_engram_in, d_engram_kv, (uint32_t)T);
                 rocm_ds41::launch_engram_apply_bf16(d_streams, d_engram_kv, lw.engram_gate,
@@ -768,10 +1205,13 @@ struct DeepSeekV41Model::Impl {
                 run_linear(lw.ffn_down_dense, d_shexp_act, d_sub, (uint32_t)T);
             } else {
                 run_linear(lw.router_w, d_norm, d_router_logits, (uint32_t)T);
+                const bool use_vl_bias = chunk_has_img && lw.router_bias_vl != nullptr;
                 rocm_ds41::launch_router_sqrtsoftplus_topk(
                     d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
                     (uint32_t)T, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
-                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
+                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k,
+                    use_vl_bias ? d_image_mask : nullptr,
+                    use_vl_bias ? lw.router_bias_vl : nullptr);
                 const bool use_expert_pool = (expert_pool != nullptr && comm.tp_size == 1 && expert_pool->has_peer_for_layer(l));
                 bool remote_moe_ok = false;
                 bool pool_shexp_done = false;
@@ -1538,6 +1978,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             if (st.has(p + "ffn.gate.bias")) {
                 lw.router_bias = impl_->load_st_f32(st, p + "ffn.gate.bias");
             }
+            if (cfg.has_vision && !disable_vision && st.has(p + "ffn.gate.bias_vl")) {
+                lw.router_bias_vl = impl_->load_st_f32(st, p + "ffn.gate.bias_vl");
+            }
             lw.ffn_gate_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w1",
                                                           (uint32_t)cfg.n_routed_experts,
                                                           (uint32_t)impl_->ep_plan.e_start,
@@ -1656,6 +2099,7 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     impl_->d_tokens = impl_->alloc_dev<int32_t>(Tmax);
     impl_->d_pos = impl_->alloc_dev<int32_t>(1);
+    impl_->d_image_mask = impl_->alloc_dev<uint8_t>(Tmax);
     impl_->d_batch_slots = impl_->alloc_dev<int32_t>(Tmax);
     impl_->d_batch_pos = impl_->alloc_dev<int32_t>(Tmax);
     impl_->d_batch_tap_rows = impl_->alloc_dev<int32_t>(Tmax);
@@ -1792,6 +2236,9 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         hip_check(hipMemcpy(impl_->d_taps_ptrs, h_tp.data(), (size_t)impl_->n_slots * sizeof(float*), hipMemcpyHostToDevice), "taps_ptrs");
     }
 
+    impl_->slot_vision.resize((size_t)impl_->n_slots);
+    impl_->load_vision(st, cfg, disable_vision, tp_size, tp_rank);
+
     uint64_t fp = 0xcbf29ce484222325ULL;
     auto mix = [&](uint64_t v) { fp ^= v; fp *= 0x100000001b3ULL; };
     mix((uint64_t)cfg.num_hidden_layers);
@@ -1815,7 +2262,24 @@ void DeepSeekV41Model::run_tp_worker() {
     while (true) {
         int32_t hdr[6] = {0, 0, 0, 0, 0, 0};
         impl_->comm.ctrl.recv_bytes(hdr, sizeof(hdr));
-        if (hdr[0] <= 0) break;
+        if (hdr[0] == 0) break;
+        if (hdr[0] == -1) {
+            impl_->clear_slot_vision_local(hdr[2]);
+            continue;
+        }
+        if (hdr[0] == -2) {
+            int n_toks = hdr[1];
+            int slot_id = hdr[2];
+            std::vector<int32_t> positions((size_t)n_toks);
+            std::vector<uint16_t> h_embeds((size_t)n_toks * (size_t)cfg.hidden_size);
+            if (n_toks > 0) {
+                impl_->comm.ctrl.recv_bytes(positions.data(), (size_t)n_toks * sizeof(int32_t));
+                impl_->comm.ctrl.recv_bytes(h_embeds.data(), h_embeds.size() * sizeof(uint16_t));
+            }
+            impl_->set_slot_vision_local(slot_id, positions.data(), h_embeds.data(), n_toks, cfg.hidden_size, false);
+            continue;
+        }
+        if (hdr[0] < 0) break;
         int T = hdr[0], start_pos = hdr[1], slot_id = hdr[2];
         bool compute_logits = hdr[3] != 0;
         bool encoder_only = hdr[4] != 0;
@@ -1834,16 +2298,96 @@ void DeepSeekV41Model::reset_cache(int slot_id) {
     sc.valid_len = 0;
     sc.last_taps_start_pos = 0;
     sc.last_taps_len = 0;
+    clear_slot_vision(slot_id);
     reset_dspark_cache(slot_id);
 }
 
 void DeepSeekV41Model::set_slot_block_table(int, const int32_t*, int) {}
 void DeepSeekV41Model::save_boundary_snapshot(int, int) {}
 void DeepSeekV41Model::restore_boundary_snapshot(int, int) {}
-bool DeepSeekV41Model::has_vision() const { return false; }
-DeepSeekVisionPreprocessSpec DeepSeekV41Model::vision_preprocess_spec() const { return {}; }
-void DeepSeekV41Model::prepare_slot_vision(int, const std::vector<PreprocessedImage>&, const std::vector<int32_t>&, int32_t) {}
-void DeepSeekV41Model::clear_slot_vision(int) {}
+bool DeepSeekV41Model::has_vision() const {
+    return impl_ && impl_->vision.loaded;
+}
+
+DeepSeekVisionPreprocessSpec DeepSeekV41Model::vision_preprocess_spec() const {
+    DeepSeekVisionPreprocessSpec spec{};
+    spec.patch_size = cfg.vision_patch_size;
+    spec.downsample_ratio = cfg.vision_downsample_ratio;
+    spec.max_image_tokens = cfg.vision_max_image_tokens;
+    spec.min_pixels = cfg.vision_min_pixels;
+    spec.max_wh_ratio = cfg.vision_max_wh_ratio;
+    return spec;
+}
+
+void DeepSeekV41Model::clear_slot_vision(int slot_id) {
+    if (!impl_) return;
+    if (tp_size > 1 && tp_rank == 0) {
+        int32_t hdr[6] = {-1, 0, slot_id, 0, 0, 0};
+        impl_->comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+    }
+    impl_->clear_slot_vision_local(slot_id);
+}
+
+void DeepSeekV41Model::prepare_slot_vision(
+    int slot_id,
+    const std::vector<PreprocessedImage>& images,
+    const std::vector<int32_t>& prompt_ids,
+    int32_t image_token_id)
+{
+    if (!impl_ || !impl_->vision.loaded) {
+        throw std::runtime_error("prepare_slot_vision: vision encoder not loaded");
+    }
+    if (slot_id < 0 || slot_id >= max_slots) {
+        throw std::runtime_error("prepare_slot_vision: invalid slot_id");
+    }
+    if (images.empty()) {
+        clear_slot_vision(slot_id);
+        return;
+    }
+
+    int total_tokens = 0;
+    for (const auto& img : images) total_tokens += img.num_tokens();
+    std::vector<int32_t> positions;
+    positions.reserve((size_t)total_tokens);
+    for (size_t p = 0; p < prompt_ids.size(); ++p) {
+        if (prompt_ids[p] == image_token_id) {
+            positions.push_back((int32_t)p);
+        }
+    }
+    if ((int)positions.size() != total_tokens) {
+        throw std::runtime_error("prepare_slot_vision: image token count mismatch");
+    }
+
+    const int text_D = cfg.hidden_size;
+    auto& sv = impl_->slot_vision[(size_t)slot_id];
+    if (total_tokens > sv.cap_tokens) {
+        sv.release();
+        hip_check(hipMalloc(&sv.d_embeds_bf16, (size_t)total_tokens * (size_t)text_D * sizeof(uint16_t)), "slot_vision_embeds");
+        hip_check(hipMalloc(&sv.d_positions, (size_t)total_tokens * sizeof(int32_t)), "slot_vision_pos");
+        sv.cap_tokens = total_tokens;
+    }
+    sv.h_positions = positions;
+    hip_check(hipMemcpyAsync(sv.d_positions, positions.data(), (size_t)total_tokens * sizeof(int32_t),
+                             hipMemcpyHostToDevice, impl_->stream), "slot_vision_pos_h2d");
+
+    int tok_off = 0;
+    for (const auto& img : images) {
+        impl_->encode_vision_image(img, sv.d_embeds_bf16 + (size_t)tok_off * (size_t)text_D);
+        tok_off += img.num_tokens();
+    }
+    sv.n_tokens = total_tokens;
+
+    if (tp_size > 1 && tp_rank == 0) {
+        std::vector<uint16_t> h_embeds((size_t)total_tokens * (size_t)text_D);
+        hip_check(hipMemcpyAsync(h_embeds.data(), sv.d_embeds_bf16,
+                                 h_embeds.size() * sizeof(uint16_t), hipMemcpyDeviceToHost, impl_->stream), "slot_vision_d2h");
+        hip_check(hipStreamSynchronize(impl_->stream), "slot_vision_d2h_sync");
+        int32_t hdr[6] = {-2, total_tokens, slot_id, 0, 0, 0};
+        impl_->comm.ctrl.broadcast_bytes(hdr, sizeof(hdr));
+        impl_->comm.ctrl.broadcast_bytes(positions.data(), (size_t)total_tokens * sizeof(int32_t));
+        impl_->comm.ctrl.broadcast_bytes(h_embeds.data(), h_embeds.size() * sizeof(uint16_t));
+    }
+}
 
 void DeepSeekV41Model::reset_dspark_cache(int slot_id) {
     if (!impl_ || slot_id < 0 || slot_id >= impl_->n_slots) return;
@@ -1957,7 +2501,7 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
     impl_->prefill_encoder_only = false;
     impl_->prefill_suffix_origin = 0;
 
-    if (T == 1 && !req_encoder_only && !impl_->has_engram && tp_size <= 1 && use_cuda_graph && !profile_stages && impl_->expert_pool == nullptr) {
+    if (T == 1 && !req_encoder_only && !impl_->has_engram && tp_size <= 1 && use_cuda_graph && !profile_stages && impl_->expert_pool == nullptr && !impl_->slot_has_vision_in_range(slot_id, start_pos, T)) {
         auto& sc = impl_->slots[(size_t)slot_id];
         if ((int)sc.token_hist.size() < start_pos + 1) sc.token_hist.resize((size_t)(start_pos + 1), 0);
         sc.token_hist[(size_t)start_pos] = h_tokens[0];
