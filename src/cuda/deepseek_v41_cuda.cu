@@ -14495,7 +14495,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                     (uint32_t)ratio, impl_->local_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.sliding_window,
                     topk_cap, 1.0f / std::sqrt((float)cfg.head_dim), impl_->stream,
                     fuse_qo_rope ? n_rot : 0u, fuse_qo_rope ? freq_base_l : 0.0f,
-                    impl_->b_mqa_split_out, impl_->b_mqa_split_ml);
+                    impl_->b_mqa_split_out, impl_->b_mqa_split_ml, 128u);
             } else {
                 cuda_gguf::launch_mqa_sink_comp_attn_batched_fp8(
                     impl_->b_q, kv.kv_cache, kv.kv_scales, nullptr, nullptr, nullptr, lw.attn_sinks, impl_->b_attn_out,
@@ -14503,7 +14503,7 @@ void DeepSeekV41Model::forward_batch_decode_greedy(
                     0u, impl_->local_heads, (uint32_t)cfg.head_dim, (uint32_t)cfg.sliding_window,
                     0u, 1.0f / std::sqrt((float)cfg.head_dim), impl_->stream,
                     fuse_qo_rope ? n_rot : 0u, fuse_qo_rope ? freq_base_l : 0.0f,
-                    impl_->b_mqa_split_out, impl_->b_mqa_split_ml);
+                    impl_->b_mqa_split_out, impl_->b_mqa_split_ml, 128u);
             }
             if (n_rot >= 2u && !fuse_qo_rope) {
                 cuda_gguf::launch_rope_partial_batched(impl_->b_attn_out, impl_->b_batch_pos, (uint32_t)B,

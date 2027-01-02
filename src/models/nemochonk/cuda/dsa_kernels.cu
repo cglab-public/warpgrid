@@ -1,6 +1,8 @@
 #include "models/nemochonk/cuda/dsa_kernels.cuh"
 #include "cuda/kernel_primitives.cuh"
+#include "wavefit_splitk.hpp"
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -1002,6 +1004,35 @@ __global__ void nemochonk_sparse_mqa_attn_prefill_8h_kernel(
     dst2_hi[1] = __floats2bfloat162_rn(acc[6] * inv_l, acc[7] * inv_l);
 }
 
+__global__ void nemochonk_wavefit_plan_kernel(
+    const int32_t* __restrict__ d_positions,
+    const int32_t* __restrict__ d_slots,
+    int T,
+    int topk,
+    int sm_count,
+    int cta_heads,
+    int max_splits,
+    int wave_fill_budget,
+    WaveFitPlan* __restrict__ d_plan) {
+    __shared__ int32_t sm_kv_lens[kWaveFitMaxBatch];
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int clamped_t = (T > kWaveFitMaxBatch) ? kWaveFitMaxBatch : T;
+    for (int b = 0; b < clamped_t; ++b) {
+        if (d_slots && d_slots[b] < 0) {
+            sm_kv_lens[b] = 0;
+        } else {
+            sm_kv_lens[b] = wavefit_effective_kv_len(d_positions[b], topk);
+        }
+    }
+    WaveFitConfig cfg{};
+    cfg.sm_count = sm_count;
+    cfg.n_heads = cta_heads;
+    cfg.batch_size = clamped_t;
+    cfg.max_splits = max_splits;
+    cfg.wave_fill_budget = wave_fill_budget;
+    wavefit_plan_splits(cfg, sm_kv_lens, *d_plan);
+}
+
 __global__ void nemochonk_sparse_mqa_attn_8h_splitk_kernel(
     const __nv_bfloat16* __restrict__ q,
     const uint8_t* __restrict__ kv_cache,
@@ -1016,7 +1047,8 @@ __global__ void nemochonk_sparse_mqa_attn_8h_splitk_kernel(
     const int32_t* __restrict__ d_slots,
     const int32_t* __restrict__ block_tables,
     int block_table_stride,
-    int num_kv_blocks) {
+    int num_kv_blocks,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int kTileK = 16;
     constexpr int kRowU4 = kNemoChonkKvRowBytes / 16;
     __shared__ alignas(16) uint8_t s_kv[kTileK][kNemoChonkKvRowBytes];
@@ -1027,13 +1059,32 @@ __global__ void nemochonk_sparse_mqa_attn_8h_splitk_kernel(
     int lane = tid & 31;
     int h = blockIdx.x * 8 + warp;
     int t = blockIdx.y;
-    if (d_slots && d_slots[t] < 0) return;
     int sp = blockIdx.z;
-
-    int chunk = (topk + n_splits - 1) / n_splits;
-    int k_start = sp * chunk;
-    int k_end = k_start + chunk;
-    if (k_end > topk) k_end = topk;
+    int k_start = 0;
+    int k_end = 0;
+    int64_t slot_idx = 0;
+    if (d_plan != nullptr) {
+        sp = blockIdx.y;
+        if (sp >= d_plan->total_splits) return;
+        t = d_plan->split_seq[sp];
+        k_start = d_plan->split_k_start[sp];
+        k_end = d_plan->split_k_end[sp];
+        if (k_end > topk) k_end = topk;
+        slot_idx = (int64_t)sp * n_heads + h;
+    } else {
+        int chunk = (topk + n_splits - 1) / n_splits;
+        k_start = sp * chunk;
+        k_end = k_start + chunk;
+        if (k_end > topk) k_end = topk;
+        slot_idx = ((int64_t)t * n_heads + h) * n_splits + sp;
+    }
+    if ((d_slots && d_slots[t] < 0) || k_start >= k_end) {
+        if (lane == 0) {
+            part_ml[slot_idx * 2 + 0] = -1e30f;
+            part_ml[slot_idx * 2 + 1] = 0.0f;
+        }
+        return;
+    }
 
     const int32_t* bt = nc_block_table_for(block_tables, block_table_stride, d_slots, t);
     const uint8_t* base_cache = (block_tables || !d_slots) ? kv_cache : kv_cache_ptrs[d_slots[t]];
@@ -1131,7 +1182,6 @@ __global__ void nemochonk_sparse_mqa_attn_8h_splitk_kernel(
         if (valid_n < tile_n) break;
     }
 
-    int64_t slot_idx = ((int64_t)t * n_heads + h) * n_splits + sp;
     float* p_dst = part_out + slot_idx * 256;
     p_dst[lane * 4 + 0] = acc[0];
     p_dst[lane * 4 + 1] = acc[1];
@@ -1152,38 +1202,68 @@ __global__ void nemochonk_sparse_mqa_attn_splitk_reduce_kernel(
     const float* __restrict__ part_ml,
     __nv_bfloat16* __restrict__ out,
     int n_heads,
-    int n_splits) {
+    int n_splits,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     int h = blockIdx.x;
     int t = blockIdx.y;
     int lane = threadIdx.x;
 
-    int64_t base_slot = ((int64_t)t * n_heads + h) * n_splits;
     float m_max = -1e30f;
-    for (int sp = 0; sp < n_splits; ++sp) {
-        float l_sp = part_ml[(base_slot + sp) * 2 + 1];
-        if (l_sp > 0.0f) {
-            float m_sp = part_ml[(base_slot + sp) * 2 + 0];
-            if (m_sp > m_max) m_max = m_sp;
-        }
-    }
-
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float l_tot = 0.0f;
-    for (int sp = 0; sp < n_splits; ++sp) {
-        float l_sp = part_ml[(base_slot + sp) * 2 + 1];
-        if (l_sp <= 0.0f) continue;
-        float m_sp = part_ml[(base_slot + sp) * 2 + 0];
-        float w = expf(m_sp - m_max);
-        l_tot += l_sp * w;
-        const float* p_src = part_out + (base_slot + sp) * 256;
-        acc[0] = fmaf(p_src[lane * 4 + 0], w, acc[0]);
-        acc[1] = fmaf(p_src[lane * 4 + 1], w, acc[1]);
-        acc[2] = fmaf(p_src[lane * 4 + 2], w, acc[2]);
-        acc[3] = fmaf(p_src[lane * 4 + 3], w, acc[3]);
-        acc[4] = fmaf(p_src[128 + lane * 4 + 0], w, acc[4]);
-        acc[5] = fmaf(p_src[128 + lane * 4 + 1], w, acc[5]);
-        acc[6] = fmaf(p_src[128 + lane * 4 + 2], w, acc[6]);
-        acc[7] = fmaf(p_src[128 + lane * 4 + 3], w, acc[7]);
+    if (d_plan != nullptr) {
+        int off = d_plan->seq_split_offset[t];
+        int cnt = d_plan->seq_split_count[t];
+        for (int s = 0; s < cnt; ++s) {
+            int64_t idx = (int64_t)(off + s) * n_heads + h;
+            float l_sp = part_ml[idx * 2 + 1];
+            if (l_sp > 0.0f) {
+                float m_sp = part_ml[idx * 2 + 0];
+                if (m_sp > m_max) m_max = m_sp;
+            }
+        }
+        for (int s = 0; s < cnt; ++s) {
+            int64_t idx = (int64_t)(off + s) * n_heads + h;
+            float l_sp = part_ml[idx * 2 + 1];
+            if (l_sp <= 0.0f) continue;
+            float m_sp = part_ml[idx * 2 + 0];
+            float w = expf(m_sp - m_max);
+            l_tot += l_sp * w;
+            const float* p_src = part_out + idx * 256;
+            acc[0] = fmaf(p_src[lane * 4 + 0], w, acc[0]);
+            acc[1] = fmaf(p_src[lane * 4 + 1], w, acc[1]);
+            acc[2] = fmaf(p_src[lane * 4 + 2], w, acc[2]);
+            acc[3] = fmaf(p_src[lane * 4 + 3], w, acc[3]);
+            acc[4] = fmaf(p_src[128 + lane * 4 + 0], w, acc[4]);
+            acc[5] = fmaf(p_src[128 + lane * 4 + 1], w, acc[5]);
+            acc[6] = fmaf(p_src[128 + lane * 4 + 2], w, acc[6]);
+            acc[7] = fmaf(p_src[128 + lane * 4 + 3], w, acc[7]);
+        }
+    } else {
+        int64_t base_slot = ((int64_t)t * n_heads + h) * n_splits;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float l_sp = part_ml[(base_slot + sp) * 2 + 1];
+            if (l_sp > 0.0f) {
+                float m_sp = part_ml[(base_slot + sp) * 2 + 0];
+                if (m_sp > m_max) m_max = m_sp;
+            }
+        }
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float l_sp = part_ml[(base_slot + sp) * 2 + 1];
+            if (l_sp <= 0.0f) continue;
+            float m_sp = part_ml[(base_slot + sp) * 2 + 0];
+            float w = expf(m_sp - m_max);
+            l_tot += l_sp * w;
+            const float* p_src = part_out + (base_slot + sp) * 256;
+            acc[0] = fmaf(p_src[lane * 4 + 0], w, acc[0]);
+            acc[1] = fmaf(p_src[lane * 4 + 1], w, acc[1]);
+            acc[2] = fmaf(p_src[lane * 4 + 2], w, acc[2]);
+            acc[3] = fmaf(p_src[lane * 4 + 3], w, acc[3]);
+            acc[4] = fmaf(p_src[128 + lane * 4 + 0], w, acc[4]);
+            acc[5] = fmaf(p_src[128 + lane * 4 + 1], w, acc[5]);
+            acc[6] = fmaf(p_src[128 + lane * 4 + 2], w, acc[6]);
+            acc[7] = fmaf(p_src[128 + lane * 4 + 3], w, acc[7]);
+        }
     }
 
     float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
@@ -1436,19 +1516,53 @@ void launch_nemochonk_sparse_mqa_attn(
     int max_splitk_t,
     const int32_t* block_tables,
     int block_table_stride,
-    int num_kv_blocks) {
+    int num_kv_blocks,
+    const int32_t* d_positions) {
     nc_check_block_table_args(block_tables, num_kv_blocks);
     if (head_dim == 256 && (n_heads & 7) == 0) {
+        if (T >= 2 && T <= kWaveFitMaxBatch && d_positions != nullptr && topk >= 256 &&
+            d_splitk_out && d_splitk_ml && max_splitk_t > 0) {
+            constexpr int kSplits = 8;
+            const size_t total_slots = (size_t)max_splitk_t * (size_t)kSplits;
+            const size_t plan_slots = wavefit_plan_o_slots(n_heads, 256);
+            if (plan_slots > 0 && total_slots > plan_slots + (size_t)T) {
+                int dev = 0;
+                cudaGetDevice(&dev);
+                int sm_count = 48;
+                if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0) {
+                    sm_count = 48;
+                }
+                const int usable_slots = (int)std::min<size_t>(total_slots - plan_slots, (size_t)kWaveFitMaxTotalSplits);
+                const int cta_heads = n_heads >> 3;
+                const int wave_fill_budget = 4;
+                const int grid_splits = wavefit_split_budget(sm_count, cta_heads, T, usable_slots, wave_fill_budget);
+                if (grid_splits > T) {
+                    WaveFitPlan* d_plan = reinterpret_cast<WaveFitPlan*>(d_splitk_out);
+                    float* partial_out = d_splitk_out + plan_slots * (size_t)n_heads * 256u;
+                    nemochonk_wavefit_plan_kernel<<<1, 1, 0, stream>>>(
+                        d_positions, d_slots, T, topk, sm_count, cta_heads, usable_slots, wave_fill_budget, d_plan);
+                    dim3 grid(cta_heads, grid_splits, 1);
+                    nemochonk_sparse_mqa_attn_8h_splitk_kernel<<<grid, 256, 0, stream>>>(
+                        q, kv_cache, topk_indices, partial_out, d_splitk_ml,
+                        n_heads, topk, grid_splits, scale, kv_cache_ptrs, d_slots,
+                        block_tables, block_table_stride, num_kv_blocks, d_plan);
+                    dim3 red_grid(n_heads, T);
+                    nemochonk_sparse_mqa_attn_splitk_reduce_kernel<<<red_grid, 32, 0, stream>>>(
+                        partial_out, d_splitk_ml, out, n_heads, grid_splits, d_plan);
+                    return;
+                }
+            }
+        }
         if (T < 8 && T <= max_splitk_t && topk >= 256 && d_splitk_out && d_splitk_ml) {
             constexpr int kSplits = 8;
             dim3 grid(n_heads >> 3, T, kSplits);
             nemochonk_sparse_mqa_attn_8h_splitk_kernel<<<grid, 256, 0, stream>>>(
                 q, kv_cache, topk_indices, d_splitk_out, d_splitk_ml,
                 n_heads, topk, kSplits, scale, kv_cache_ptrs, d_slots,
-                block_tables, block_table_stride, num_kv_blocks);
+                block_tables, block_table_stride, num_kv_blocks, nullptr);
             dim3 red_grid(n_heads, T);
             nemochonk_sparse_mqa_attn_splitk_reduce_kernel<<<red_grid, 32, 0, stream>>>(
-                d_splitk_out, d_splitk_ml, out, n_heads, kSplits);
+                d_splitk_out, d_splitk_ml, out, n_heads, kSplits, nullptr);
             return;
         }
         dim3 grid(n_heads >> 3, T);

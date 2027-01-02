@@ -1,10 +1,12 @@
 #include "kernels_gguf.cuh"
 #include "../csa2_indexer_tile.hpp"
 #include "../gguf_iq_tables.hpp"
+#include "../wavefit_splitk.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -8278,43 +8280,65 @@ __global__ void k_ds_mqa_splitkv_reduce_impl(const float* __restrict__ out_part,
                                              const int32_t* __restrict__ d_pos_or_ps,
                                              uint32_t T, uint32_t n_heads,
                                              uint32_t n_rot, float freq_base,
-                                             const int32_t* __restrict__ d_tree_pos = nullptr) {
+                                             const int32_t* __restrict__ d_tree_pos = nullptr,
+                                             const ink::WaveFitPlan* __restrict__ d_plan = nullptr) {
     uint32_t h = blockIdx.x;
     uint32_t t = blockIdx.y;
     uint32_t lane = threadIdx.x;
     if (h >= n_heads || t >= T) return;
 
-    float ms[SPLIT_S], ls[SPLIT_S];
-    float m_max = -1e30f;
-    #pragma unroll
-    for (uint32_t s = 0; s < SPLIT_S; ++s) {
-        size_t pidx = ((size_t)s * T + t) * n_heads + h;
-        ms[s] = ml_part[pidx * 2u + 0u];
-        ls[s] = ml_part[pidx * 2u + 1u];
-        if (ls[s] > 0.0f) m_max = fmaxf(m_max, ms[s]);
-    }
-    float ws[SPLIT_S];
-    float l_tot = 0.0f;
-    #pragma unroll
-    for (uint32_t s = 0; s < SPLIT_S; ++s) {
-        ws[s] = (ls[s] > 0.0f) ? expf(ms[s] - m_max) : 0.0f;
-        l_tot = fmaf(ws[s], ls[s], l_tot);
-    }
-    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
-
     float acc[16];
     #pragma unroll
     for (uint32_t i = 0; i < 16u; ++i) acc[i] = 0.0f;
-    #pragma unroll
-    for (uint32_t s = 0; s < SPLIT_S; ++s) {
-        if (ws[s] > 0.0f) {
+    float l_tot = 0.0f;
+    if (d_plan != nullptr) {
+        int off = d_plan->seq_split_offset[t];
+        int cnt = d_plan->seq_split_count[t];
+        float m_max = -1e30f;
+        for (int s = 0; s < cnt; ++s) {
+            size_t pidx = (size_t)(off + s) * n_heads + h;
+            float ls = ml_part[pidx * 2u + 1u];
+            if (ls > 0.0f) m_max = fmaxf(m_max, ml_part[pidx * 2u + 0u]);
+        }
+        for (int s = 0; s < cnt; ++s) {
+            size_t pidx = (size_t)(off + s) * n_heads + h;
+            float ls = ml_part[pidx * 2u + 1u];
+            if (ls > 0.0f) {
+                float w = expf(ml_part[pidx * 2u + 0u] - m_max);
+                l_tot = fmaf(w, ls, l_tot);
+                const float* sp = out_part + pidx * 512u;
+                #pragma unroll
+                for (uint32_t i = 0; i < 16u; ++i) acc[i] = fmaf(w, sp[i * 32u + lane], acc[i]);
+            }
+        }
+    } else {
+        float ms[SPLIT_S], ls[SPLIT_S];
+        float m_max = -1e30f;
+        #pragma unroll
+        for (uint32_t s = 0; s < SPLIT_S; ++s) {
             size_t pidx = ((size_t)s * T + t) * n_heads + h;
-            const float* sp = out_part + pidx * 512u;
-            float w = ws[s];
-            #pragma unroll
-            for (uint32_t i = 0; i < 16u; ++i) acc[i] = fmaf(w, sp[i * 32u + lane], acc[i]);
+            ms[s] = ml_part[pidx * 2u + 0u];
+            ls[s] = ml_part[pidx * 2u + 1u];
+            if (ls[s] > 0.0f) m_max = fmaxf(m_max, ms[s]);
+        }
+        float ws[SPLIT_S];
+        #pragma unroll
+        for (uint32_t s = 0; s < SPLIT_S; ++s) {
+            ws[s] = (ls[s] > 0.0f) ? expf(ms[s] - m_max) : 0.0f;
+            l_tot = fmaf(ws[s], ls[s], l_tot);
+        }
+        #pragma unroll
+        for (uint32_t s = 0; s < SPLIT_S; ++s) {
+            if (ws[s] > 0.0f) {
+                size_t pidx = ((size_t)s * T + t) * n_heads + h;
+                const float* sp = out_part + pidx * 512u;
+                float w = ws[s];
+                #pragma unroll
+                for (uint32_t i = 0; i < 16u; ++i) acc[i] = fmaf(w, sp[i * 32u + lane], acc[i]);
+            }
         }
     }
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     #pragma unroll
     for (uint32_t i = 0; i < 16u; ++i) acc[i] *= inv_l;
 
@@ -10778,11 +10802,18 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
     uint32_t sliding_window, uint32_t n_comp_sel, float scale,
     uint32_t n_rot, float freq_base,
     const int32_t* __restrict__ d_tree_pos = nullptr,
-    const uint8_t* __restrict__ d_tree_mask = nullptr) {
+    const uint8_t* __restrict__ d_tree_mask = nullptr,
+    const ink::WaveFitPlan* __restrict__ d_plan = nullptr) {
     uint32_t h_base = blockIdx.x * 32u;
     uint32_t t = blockIdx.y;
     uint32_t s = blockIdx.z;
-    if (t >= T || h_base >= n_heads) return;
+    if (d_plan != nullptr) {
+        if ((int)s >= d_plan->total_splits || h_base >= n_heads) return;
+        t = (uint32_t)d_plan->split_seq[s];
+        if (t >= T) return;
+    } else {
+        if (t >= T || h_base >= n_heads) return;
+    }
 
     uint32_t tid_all = threadIdx.x;
     uint32_t warp = tid_all >> 5;
@@ -10814,7 +10845,11 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
     uint32_t total_kv = n_comp_active + win_len;
 
     uint32_t kv_beg, kv_end;
-    if (total_kv <= 64u) {
+    if (d_plan != nullptr) {
+        kv_beg = (uint32_t)d_plan->split_k_start[s];
+        kv_end = (uint32_t)d_plan->split_k_end[s];
+        if (kv_end > total_kv) kv_end = total_kv;
+    } else if (total_kv <= 64u) {
         kv_beg = (s == 0u) ? 0u : total_kv;
         kv_end = total_kv;
     } else {
@@ -10827,7 +10862,9 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
         if (tid_all < 32u) {
             uint32_t h = h_base + tid_all;
             if (h < n_heads) {
-                size_t pidx = ((size_t)s * T + t) * n_heads + h;
+                size_t pidx = (d_plan != nullptr)
+                                  ? ((size_t)s * n_heads + h)
+                                  : (((size_t)s * T + t) * n_heads + h);
                 ml_part[pidx * 2u + 0u] = -1e30f;
                 ml_part[pidx * 2u + 1u] = 0.0f;
             }
@@ -10907,8 +10944,9 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
         uint32_t ihg = tid_all >> 4;
         uint32_t ih = tid_all & 15u;
         uint32_t h = h_base + ihg * 16u + ih;
-        sm.m_smem[ihg][ih] = (s == 0u) ? ((h < n_heads) ? sinks[h] : 0.0f) : -1e30f;
-        sm.l_smem[ihg][ih] = (s == 0u) ? 1.0f : 0.0f;
+        const bool is_first_split = (d_plan != nullptr) ? ((int)s == d_plan->seq_split_offset[t]) : (s == 0u);
+        sm.m_smem[ihg][ih] = is_first_split ? ((h < n_heads) ? sinks[h] : 0.0f) : -1e30f;
+        sm.l_smem[ihg][ih] = is_first_split ? 1.0f : 0.0f;
     }
     __syncthreads();
 
@@ -11077,14 +11115,18 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
         uint32_t ih = tid_all & 15u;
         uint32_t h = h_base + ihg * 16u + ih;
         if (h < n_heads) {
-            size_t pidx = ((size_t)s * T + t) * n_heads + h;
+            size_t pidx = (d_plan != nullptr)
+                              ? ((size_t)s * n_heads + h)
+                              : (((size_t)s * T + t) * n_heads + h);
             ml_part[pidx * 2u + 0u] = sm.m_smem[ihg][ih];
             ml_part[pidx * 2u + 1u] = sm.l_smem[ihg][ih];
         }
     }
     if (active_hg) {
         if (h0 < n_heads && sm.l_smem[hg][gid] > 0.0f) {
-            size_t pidx0 = ((size_t)s * T + t) * n_heads + h0;
+            size_t pidx0 = (d_plan != nullptr)
+                               ? ((size_t)s * n_heads + h0)
+                               : (((size_t)s * T + t) * n_heads + h0);
             float* op0 = out_part + pidx0 * 512u;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -11094,7 +11136,9 @@ __global__ __launch_bounds__(256, 2) void k_ds_mqa_sink_attn_splitkv_mma_fp8(
             }
         }
         if (h1 < n_heads && sm.l_smem[hg][gid + 8u] > 0.0f) {
-            size_t pidx1 = ((size_t)s * T + t) * n_heads + h1;
+            size_t pidx1 = (d_plan != nullptr)
+                               ? ((size_t)s * n_heads + h1)
+                               : (((size_t)s * T + t) * n_heads + h1);
             float* op1 = out_part + pidx1 * 512u;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -11188,6 +11232,34 @@ void launch_compact_kv_fp8(uint8_t* kv_cache_base, float* kv_scales_base,
         slot, kv_ring_cap, cr_cap, anchor_pos, src_off, count);
 }
 
+__global__ void k_ds_wavefit_plan_mqa_batched_kernel(
+    const int32_t* __restrict__ d_pos,
+    int B,
+    int sliding_window,
+    int ratio,
+    int n_comp_sel,
+    bool has_comp_sel,
+    int sm_count,
+    int cta_heads,
+    int max_splits,
+    int wave_fill_budget,
+    ink::WaveFitPlan* __restrict__ d_plan) {
+    __shared__ int32_t sm_kv_lens[ink::kWaveFitMaxBatch];
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int clamped_b = (B > ink::kWaveFitMaxBatch) ? ink::kWaveFitMaxBatch : B;
+    for (int b = 0; b < clamped_b; ++b) {
+        sm_kv_lens[b] = ink::wavefit_deepseek_kv_len(
+            d_pos[b], sliding_window, ratio, n_comp_sel, has_comp_sel);
+    }
+    ink::WaveFitConfig cfg{};
+    cfg.sm_count = sm_count;
+    cfg.n_heads = cta_heads;
+    cfg.batch_size = clamped_b;
+    cfg.max_splits = max_splits;
+    cfg.wave_fill_budget = wave_fill_budget;
+    ink::wavefit_plan_splits(cfg, sm_kv_lens, *d_plan);
+}
+
 void launch_mqa_sink_comp_attn_batched_fp8(const float* q, const uint8_t* kv_cache_base, const float* kv_scales_base,
                                            const uint8_t* comp_kv_base, const float* comp_scales_base,
                                            const int32_t* topk_sel, const float* sinks, float* out,
@@ -11196,9 +11268,44 @@ void launch_mqa_sink_comp_attn_batched_fp8(const float* q, const uint8_t* kv_cac
                                            uint32_t n_heads, uint32_t head_dim, uint32_t sliding_window,
                                            uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                            uint32_t n_rot, float freq_base,
-                                           float* split_out_scratch, float* split_ml_scratch) {
+                                           float* split_out_scratch, float* split_ml_scratch,
+                                           uint32_t max_split_slots) {
     if (B == 0u || n_heads == 0u || head_dim != 512u) return;
     if (split_out_scratch && split_ml_scratch && B <= 32u && n_heads <= 64u) {
+        if (B >= 2u) {
+            const size_t total_slots = (max_split_slots > 0u)
+                                           ? (size_t)max_split_slots
+                                           : (size_t)B * ((B <= 4u) ? 8u : 4u);
+            const size_t plan_slots = ink::wavefit_plan_o_slots((int)n_heads, 512);
+            if (plan_slots > 0 && total_slots > plan_slots + (size_t)B) {
+                int dev = 0;
+                cudaGetDevice(&dev);
+                int sm_count = 48;
+                if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0) {
+                    sm_count = 48;
+                }
+                const int usable_slots = (int)std::min<size_t>(total_slots - plan_slots, (size_t)ink::kWaveFitMaxTotalSplits);
+                const int cta_heads = (int)((n_heads + 31u) / 32u);
+                const int wave_fill_budget = 2;
+                const int grid_splits = ink::wavefit_split_budget(sm_count, cta_heads, (int)B, usable_slots, wave_fill_budget);
+                if (grid_splits > (int)B) {
+                    ink::WaveFitPlan* d_plan = reinterpret_cast<ink::WaveFitPlan*>(split_out_scratch);
+                    float* partial_out = split_out_scratch + plan_slots * (size_t)n_heads * 512u;
+                    const bool has_comp_sel = (comp_kv_base != nullptr && topk_sel != nullptr && ratio > 0u);
+                    k_ds_wavefit_plan_mqa_batched_kernel<<<1, 1, 0, stream>>>(
+                        d_pos, (int)B, (int)sliding_window, (int)ratio, (int)n_comp_sel, has_comp_sel,
+                        sm_count, cta_heads, usable_slots, wave_fill_budget, d_plan);
+                    k_ds_mqa_sink_attn_splitkv_mma_fp8<true, 8u><<<dim3((n_heads + 31u) / 32u, 1u, (uint32_t)grid_splits), 256, 0, stream>>>(
+                        q, kv_cache_base, kv_scales_base, comp_kv_base, comp_scales_base, topk_sel, sinks,
+                        partial_out, split_ml_scratch,
+                        d_pos, d_slots, B, max_seq_len, max_comp, ratio, n_heads, sliding_window, n_comp_sel,
+                        scale, n_rot, freq_base, nullptr, nullptr, d_plan);
+                    k_ds_mqa_splitkv_reduce_impl<true, 8u><<<dim3(n_heads, B, 1), 32, 0, stream>>>(
+                        partial_out, split_ml_scratch, out, d_pos, B, n_heads, n_rot, freq_base, nullptr, d_plan);
+                    return;
+                }
+            }
+        }
         if (B <= 4u) {
             k_ds_mqa_sink_attn_splitkv_mma_fp8<true, 8u><<<dim3((n_heads + 31u) / 32u, B, 8u), 256, 0, stream>>>(
                 q, kv_cache_base, kv_scales_base, comp_kv_base, comp_scales_base, topk_sel, sinks,

@@ -7850,7 +7850,8 @@ void NemoChonkModel::run_batch_decode_step(int B, bool need_full_logits) {
                 B, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_batch_slots,
                 d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0,
+                d_batch_pos);
 
             linear_proj(B, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)B * (size_t)D);
@@ -8318,7 +8319,8 @@ void NemoChonkModel::run_batch_verify_ragged_step(int B, int total_rows, bool ne
                 total_rows, tp_plan.dsa_h_local, cfg.head_dim, cfg.dsa.topk, attn_scale, stream,
                 paged_kv ? nullptr : d_dsa_kv_ptrs[(size_t)d_idx], d_packed_row_slots,
                 d_dsa_splitk_out, d_dsa_splitk_ml, kDsaSplitkMaxT,
-                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0);
+                paged_kv ? d_block_tables : nullptr, paged_kv ? d_block_tables_stride : 0, paged_kv ? num_kv_blocks : 0,
+                d_packed_row_pos);
 
             linear_proj(total_rows, d_attn_out, bw.wo, d_mixer_out);
             allreduce_bf16(d_mixer_out, (size_t)total_rows * (size_t)D);

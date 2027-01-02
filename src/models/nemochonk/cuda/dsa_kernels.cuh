@@ -107,7 +107,8 @@ void launch_nemochonk_sparse_mqa_attn(
     int max_splitk_t = 0,
     const int32_t* block_tables = nullptr,
     int block_table_stride = 0,
-    int num_kv_blocks = 0);
+    int num_kv_blocks = 0,
+    const int32_t* d_positions = nullptr);
 
 void launch_nemochonk_causal_softmax_f32_to_bf16(
     const float* scores,

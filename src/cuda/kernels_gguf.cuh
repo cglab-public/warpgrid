@@ -482,7 +482,8 @@ void launch_mqa_sink_comp_attn_batched_fp8(const float* q, const uint8_t* kv_cac
                                            uint32_t n_heads, uint32_t head_dim, uint32_t sliding_window,
                                            uint32_t n_comp_sel, float scale, cudaStream_t stream,
                                            uint32_t n_rot = 0u, float freq_base = 0.0f,
-                                           float* split_out_scratch = nullptr, float* split_ml_scratch = nullptr);
+                                           float* split_out_scratch = nullptr, float* split_ml_scratch = nullptr,
+                                           uint32_t max_split_slots = 0u);
 
 // Device-side BF16 embedding lookup + verify->commit->draft chaining helpers.
 void launch_embed_bf16_to_f32(const uint16_t* embed_bf16, const int32_t* d_toks, float* out_f32,

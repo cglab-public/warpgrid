@@ -846,7 +846,8 @@ void launch_qwen4_dense_attn_batch(
     __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
     float* d_part_o, float* d_part_ml,
     __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
-    int Hq, int Hkv, int head_dim, cudaStream_t stream);
+    int Hq, int Hkv, int head_dim, cudaStream_t stream,
+    int max_split_slots = 0);
 
 void launch_qwen4_sparse_attn_batch(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,

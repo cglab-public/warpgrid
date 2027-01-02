@@ -1,9 +1,11 @@
 #include "models/muse_glimmer/rocm/kernels.hpp"
 #include "rocm/kernel_primitives.hiph"
 #include "models/muse_glimmer/config.hpp"
+#include "wavefit_splitk.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -3300,6 +3302,30 @@ __global__ void mg_attn_gated_prefill_mfma_cdna_kernel(
 #endif
 }
 
+__global__ void mg_wavefit_plan_batch_rocm_kernel(
+    const int32_t* __restrict__ d_positions,
+    int B,
+    int sliding_window,
+    int cu_count,
+    int cta_heads,
+    int max_splits,
+    int wave_fill_budget,
+    WaveFitPlan* __restrict__ d_plan) {
+    __shared__ int32_t sm_kv_lens[kWaveFitMaxBatch];
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int clamped_b = (B > kWaveFitMaxBatch) ? kWaveFitMaxBatch : B;
+    for (int b = 0; b < clamped_b; ++b) {
+        sm_kv_lens[b] = wavefit_effective_kv_len(d_positions[b], sliding_window);
+    }
+    WaveFitConfig cfg{};
+    cfg.sm_count = cu_count;
+    cfg.n_heads = cta_heads;
+    cfg.batch_size = clamped_b;
+    cfg.max_splits = max_splits;
+    cfg.wave_fill_budget = wave_fill_budget;
+    wavefit_plan_splits(cfg, sm_kv_lens, *d_plan);
+}
+
 template <bool IS_BATCH>
 __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
     const __hip_bfloat16* __restrict__ q,
@@ -3319,13 +3345,20 @@ __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
     int Hkv,
     int kv_cap,
     int sliding_window,
-    int num_splits) {
+    int num_splits,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
 #if MG_IS_CDNA_MFMA
     constexpr int HD = 128;
     const int kv_head = blockIdx.x;
     const int split_id = blockIdx.y;
-    const int b = blockIdx.z;
-    if (kv_head >= Hkv || split_id >= num_splits || b >= rows) return;
+    int b = blockIdx.z;
+    if (d_plan != nullptr) {
+        if (kv_head >= Hkv || split_id >= d_plan->total_splits) return;
+        b = d_plan->split_seq[split_id];
+        if (b < 0 || b >= rows) return;
+    } else {
+        if (kv_head >= Hkv || split_id >= num_splits || b >= rows) return;
+    }
 
     const int lane = threadIdx.x;
     const int q_local = lane & 15;
@@ -3339,16 +3372,27 @@ __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
     const int k_all_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
     const int k_all_end = (pos >= 0) ? (pos + 1) : 0;
     const int total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0;
-    const int raw_chunk = (total_k + num_splits - 1) / num_splits;
-    const int aligned_chunk = (raw_chunk + 15) & ~15;
-    const int chunk = (aligned_chunk > 0) ? aligned_chunk : 16;
-    const int k_begin = k_all_start + split_id * chunk;
-    const int k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+    int k_begin = 0;
+    int k_end = 0;
+    if (d_plan != nullptr) {
+        k_begin = k_all_start + d_plan->split_k_start[split_id];
+        k_end = k_all_start + d_plan->split_k_end[split_id];
+        if (k_end > k_all_end) k_end = k_all_end;
+    } else {
+        const int raw_chunk = (total_k + num_splits - 1) / num_splits;
+        const int aligned_chunk = (raw_chunk + 15) & ~15;
+        const int chunk = (aligned_chunk > 0) ? aligned_chunk : 16;
+        k_begin = k_all_start + split_id * chunk;
+        k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+    }
 
+    const bool write_partial = (d_plan != nullptr) || (num_splits > 1);
     if (k_begin >= k_end) {
-        if (num_splits > 1) {
+        if (write_partial) {
             if (k_grp == 0) {
-                const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+                const size_t ml_idx = (d_plan != nullptr)
+                                          ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                          : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id);
                 partial_m[ml_idx] = -FLT_MAX;
                 partial_l[ml_idx] = 0.0f;
             }
@@ -3477,7 +3521,7 @@ __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
         __syncthreads();
     }
 
-    if (num_splits == 1) {
+    if (!write_partial) {
         const __hip_bfloat16* g_ptr = gate + ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD;
         __hip_bfloat16* o_ptr = out + ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)HD;
         const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
@@ -3492,7 +3536,9 @@ __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
             }
         }
     } else {
-        const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+        const size_t ml_idx = (d_plan != nullptr)
+                                  ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                  : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id);
         float* dst_o = partial_o + ml_idx * (size_t)HD;
         #pragma unroll
         for (int dt = 0; dt < 8; ++dt) {
@@ -3511,7 +3557,7 @@ __global__ void mg_attn_gated_gqa_mfma_splitk_cdna_kernel(
     (void)q; (void)gate; (void)k_cache; (void)v_cache; (void)d_k_caches; (void)d_v_caches;
     (void)out; (void)partial_m; (void)partial_l; (void)partial_o;
     (void)d_positions; (void)start_pos_fallback; (void)rows; (void)Hq; (void)Hkv;
-    (void)kv_cap; (void)sliding_window; (void)num_splits;
+    (void)kv_cap; (void)sliding_window; (void)num_splits; (void)d_plan;
 #endif
 }
 
@@ -5166,14 +5212,21 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
     int Hkv,
     int kv_cap,
     int sliding_window,
-    int num_splits) {
+    int num_splits,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int HD = 128;
     constexpr int BK = 16;
     constexpr int NWARPS = 4;
     const int kv_head = blockIdx.x;
     const int split_id = blockIdx.y;
-    const int b = blockIdx.z;
-    if (kv_head >= Hkv || split_id >= num_splits || b >= rows) return;
+    int b = blockIdx.z;
+    if (d_plan != nullptr) {
+        if (kv_head >= Hkv || split_id >= d_plan->total_splits) return;
+        b = d_plan->split_seq[split_id];
+        if (b < 0 || b >= rows) return;
+    } else {
+        if (kv_head >= Hkv || split_id >= num_splits || b >= rows) return;
+    }
 
     const int wid = threadIdx.x / warpSize;
     const int lane = threadIdx.x & (warpSize - 1);
@@ -5188,19 +5241,30 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
     const int k_all_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
     const int k_all_end = (pos >= 0) ? (pos + 1) : 0;
     const int total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0;
-    const int raw_chunk = (total_k + num_splits - 1) / num_splits;
-    const int aligned_chunk = (raw_chunk + BK - 1) & ~(BK - 1);
-    const int chunk = (aligned_chunk > 0) ? aligned_chunk : BK;
-    const int k_begin = k_all_start + split_id * chunk;
-    const int k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+    int k_begin = 0;
+    int k_end = 0;
+    if (d_plan != nullptr) {
+        k_begin = k_all_start + d_plan->split_k_start[split_id];
+        k_end = k_all_start + d_plan->split_k_end[split_id];
+        if (k_end > k_all_end) k_end = k_all_end;
+    } else {
+        const int raw_chunk = (total_k + num_splits - 1) / num_splits;
+        const int aligned_chunk = (raw_chunk + BK - 1) & ~(BK - 1);
+        const int chunk = (aligned_chunk > 0) ? aligned_chunk : BK;
+        k_begin = k_all_start + split_id * chunk;
+        k_end = (k_begin + chunk < k_all_end) ? (k_begin + chunk) : k_all_end;
+    }
 
+    const bool write_partial = (d_plan != nullptr) || (num_splits > 1);
     if (k_begin >= k_end) {
-        if (num_splits > 1) {
+        if (write_partial) {
             if (lane == 0) {
                 #pragma unroll
                 for (int hi = 0; hi < HPW; ++hi) {
                     const int h = h_base + hi;
-                    const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+                    const size_t ml_idx = (d_plan != nullptr)
+                                              ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                              : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id);
                     partial_m[ml_idx] = -FLT_MAX;
                     partial_l[ml_idx] = 0.0f;
                 }
@@ -5306,7 +5370,7 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
         __syncthreads();
     }
 
-    if (num_splits == 1) {
+    if (!write_partial) {
         #pragma unroll
         for (int hi = 0; hi < HPW; ++hi) {
             const int h = h_base + hi;
@@ -5322,7 +5386,9 @@ __global__ void mg_attn_gated_gqa_splitk_kernel(
         #pragma unroll
         for (int hi = 0; hi < HPW; ++hi) {
             const int h = h_base + hi;
-            const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id;
+            const size_t ml_idx = (d_plan != nullptr)
+                                      ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                      : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)num_splits + (size_t)split_id);
             float* dst_o = partial_o + ml_idx * (size_t)HD + (size_t)d_base;
             dst_o[0] = o_reg[hi][0];
             dst_o[1] = o_reg[hi][1];
@@ -5573,7 +5639,8 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
     int num_splits,
     int range_start_override,
     int split_id_override,
-    int total_splits_override) {
+    int total_splits_override,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
 #if MG_IS_GFX11_RDNA3
     constexpr int HD = 128;
     constexpr int BK = 16;
@@ -5583,8 +5650,14 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
     const int kv_head = blockIdx.x;
     const int split_id = (split_id_override >= 0) ? split_id_override : (int)blockIdx.y;
     const int total_splits = (total_splits_override > 0) ? total_splits_override : num_splits;
-    const int b = blockIdx.z;
-    if (kv_head >= Hkv || split_id >= total_splits || b >= B) return;
+    int b = blockIdx.z;
+    if (d_plan != nullptr) {
+        if (kv_head >= Hkv || split_id >= d_plan->total_splits) return;
+        b = d_plan->split_seq[split_id];
+        if (b < 0 || b >= B) return;
+    } else {
+        if (kv_head >= Hkv || split_id >= total_splits || b >= B) return;
+    }
 
     const int pos = d_positions[b];
     const __hip_bfloat16* kc = d_k_caches[b];
@@ -5596,7 +5669,11 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
     const int total_k = (k_all_end > k_all_start) ? (k_all_end - k_all_start) : 0;
     int k_begin = k_all_start;
     int k_end = k_all_end;
-    if (split_id_override < 0) {
+    if (d_plan != nullptr) {
+        k_begin = k_all_start + d_plan->split_k_start[split_id];
+        k_end = k_all_start + d_plan->split_k_end[split_id];
+        if (k_end > k_all_end) k_end = k_all_end;
+    } else if (split_id_override < 0) {
         const int raw_chunk = (total_k + num_splits - 1) / num_splits;
         const int chunk = ((raw_chunk + 15) & ~15) > 0 ? ((raw_chunk + 15) & ~15) : 16;
         k_begin = k_all_start + split_id * chunk;
@@ -5604,11 +5681,14 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
     }
 
     const int h_base = kv_head * 16;
+    const bool write_partial = (d_plan != nullptr) || (total_splits > 1);
     if (k_begin >= k_end) {
-        if (total_splits > 1) {
+        if (write_partial) {
             if (half == 0) {
                 const int h = h_base + ml;
-                const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)total_splits + (size_t)split_id;
+                const size_t ml_idx = (d_plan != nullptr)
+                                          ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                          : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)total_splits + (size_t)split_id);
                 partial_m[ml_idx] = -FLT_MAX;
                 partial_l[ml_idx] = 0.0f;
             }
@@ -5731,7 +5811,7 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
         }
     }
 
-    if (total_splits == 1) {
+    if (!write_partial) {
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int h = h_base + 2 * j + half;
@@ -5751,7 +5831,9 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int h = h_base + 2 * j + half;
-            const size_t ml_idx = ((size_t)b * (size_t)Hq + (size_t)h) * (size_t)total_splits + (size_t)split_id;
+            const size_t ml_idx = (d_plan != nullptr)
+                                      ? ((size_t)split_id * (size_t)Hq + (size_t)h)
+                                      : (((size_t)b * (size_t)Hq + (size_t)h) * (size_t)total_splits + (size_t)split_id);
             float* dst_o = partial_o + ml_idx * (size_t)HD;
             #pragma unroll
             for (int dc = 0; dc < 8; ++dc) {
@@ -5767,7 +5849,7 @@ __global__ void mg_attn_gated_gqa_wmma_splitk_batch_kernel(
     (void)q; (void)gate; (void)d_k_caches; (void)d_v_caches; (void)out;
     (void)partial_m; (void)partial_l; (void)partial_o; (void)d_positions;
     (void)B; (void)Hq; (void)Hkv; (void)kv_cap; (void)sliding_window;
-    (void)num_splits; (void)range_start_override; (void)split_id_override; (void)total_splits_override;
+    (void)num_splits; (void)range_start_override; (void)split_id_override; (void)total_splits_override; (void)d_plan;
 #endif
 }
 
@@ -7798,28 +7880,49 @@ __global__ void mg_attn_gated_splitk_merge_kernel(
     __hip_bfloat16* __restrict__ out,
     int T,
     int Hq,
-    int num_splits) {
+    int num_splits,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int HD = 128;
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;
     if (h >= Hq || t >= T || d >= HD) return;
 
-    const size_t base = ((size_t)t * (size_t)Hq + (size_t)h) * (size_t)num_splits;
     float m_all = -FLT_MAX;
-    for (int s = 0; s < num_splits; ++s) {
-        if (partial_l[base + (size_t)s] > 0.0f) {
-            m_all = fmaxf(m_all, partial_m[base + (size_t)s]);
-        }
-    }
     float l_all = 0.0f;
     float o_all = 0.0f;
-    for (int s = 0; s < num_splits; ++s) {
-        const float ls = partial_l[base + (size_t)s];
-        if (ls > 0.0f) {
-            const float fac = expf(partial_m[base + (size_t)s] - m_all);
-            l_all += ls * fac;
-            o_all += partial_o[(base + (size_t)s) * (size_t)HD + (size_t)d] * fac;
+    if (d_plan != nullptr) {
+        const int sp_off = d_plan->seq_split_offset[t];
+        const int sp_cnt = d_plan->seq_split_count[t];
+        for (int s = 0; s < sp_cnt; ++s) {
+            const size_t idx = (size_t)(sp_off + s) * (size_t)Hq + (size_t)h;
+            if (partial_l[idx] > 0.0f) {
+                m_all = fmaxf(m_all, partial_m[idx]);
+            }
+        }
+        for (int s = 0; s < sp_cnt; ++s) {
+            const size_t idx = (size_t)(sp_off + s) * (size_t)Hq + (size_t)h;
+            const float ls = partial_l[idx];
+            if (ls > 0.0f) {
+                const float fac = expf(partial_m[idx] - m_all);
+                l_all += ls * fac;
+                o_all += partial_o[idx * (size_t)HD + (size_t)d] * fac;
+            }
+        }
+    } else {
+        const size_t base = ((size_t)t * (size_t)Hq + (size_t)h) * (size_t)num_splits;
+        for (int s = 0; s < num_splits; ++s) {
+            if (partial_l[base + (size_t)s] > 0.0f) {
+                m_all = fmaxf(m_all, partial_m[base + (size_t)s]);
+            }
+        }
+        for (int s = 0; s < num_splits; ++s) {
+            const float ls = partial_l[base + (size_t)s];
+            if (ls > 0.0f) {
+                const float fac = expf(partial_m[base + (size_t)s] - m_all);
+                l_all += ls * fac;
+                o_all += partial_o[(base + (size_t)s) * (size_t)HD + (size_t)d] * fac;
+            }
         }
     }
     const float val = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
@@ -9434,7 +9537,44 @@ void launch_mg_attn_gated_batch(
             splitk->m, splitk->l, splitk->o, gate, out, B, Hq, total_splits);
         return;
     }
+    const size_t total_slots = has_scratch ? ((size_t)splitk->max_T * (size_t)splitk->max_splits) : 0u;
+    const size_t plan_slots = has_scratch ? wavefit_plan_o_slots(Hq, HD) : 0u;
+    const bool can_wavefit = (has_scratch && B >= 2 && B <= kWaveFitMaxBatch &&
+                              plan_slots > 0 && total_slots > plan_slots + (size_t)B);
+    auto try_wavefit_setup = [&](WaveFitPlan*& d_plan_out, float*& partial_o_out, int& grid_splits_out) -> bool {
+        if (!can_wavefit) return false;
+        int cu_count = mg_device_cu_count();
+        if (cu_count <= 0) cu_count = 40;
+        const int usable_slots = (int)std::min<size_t>(total_slots - plan_slots, (size_t)kWaveFitMaxTotalSplits);
+        const int wave_fill_budget = (sliding_window > 0) ? 2 : 4;
+        const int grid_splits = wavefit_split_budget(cu_count, Hkv, B, usable_slots, wave_fill_budget);
+        if (grid_splits <= B) return false;
+        d_plan_out = reinterpret_cast<WaveFitPlan*>(splitk->o);
+        partial_o_out = splitk->o + plan_slots * (size_t)Hq * (size_t)HD;
+        grid_splits_out = grid_splits;
+        hipLaunchKernelGGL(
+            mg_wavefit_plan_batch_rocm_kernel,
+            dim3(1), dim3(1), 0, stream,
+            d_positions, B, sliding_window, cu_count, Hkv, usable_slots, wave_fill_budget, d_plan_out);
+        return true;
+    };
     if (has_scratch && muse_glimmer_rocm_use_gqa_wmma_batch_attn(B, Hq, Hkv, HD, is_gfx11)) {
+        WaveFitPlan* d_plan = nullptr;
+        float* partial_o = nullptr;
+        int grid_splits = 0;
+        if (try_wavefit_setup(d_plan, partial_o, grid_splits)) {
+            hipLaunchKernelGGL(
+                mg_attn_gated_gqa_wmma_splitk_batch_kernel,
+                dim3(Hkv, grid_splits, 1), dim3(32), 0, stream,
+                q, gate, d_k_caches, d_v_caches, out,
+                splitk->m, splitk->l, partial_o,
+                d_positions, B, Hq, Hkv, kv_cap, sliding_window, grid_splits, 0, -1, grid_splits, d_plan);
+            hipLaunchKernelGGL(
+                mg_attn_gated_splitk_merge_kernel,
+                dim3(Hq, B), dim3(128), 0, stream,
+                splitk->m, splitk->l, partial_o, gate, out, B, Hq, grid_splits, d_plan);
+            return;
+        }
         int gqa_splits = muse_glimmer_gqa_splitk_num_splits(
             B, Hkv, 0, sliding_window, true, true, splitk->max_splits);
         if (sliding_window > 0) {
@@ -9450,16 +9590,32 @@ void launch_mg_attn_gated_batch(
             dim3(Hkv, gqa_splits, B), dim3(32), 0, stream,
             q, gate, d_k_caches, d_v_caches, out,
             splitk->m, splitk->l, splitk->o,
-            d_positions, B, Hq, Hkv, kv_cap, sliding_window, gqa_splits, 0, -1, gqa_splits);
+            d_positions, B, Hq, Hkv, kv_cap, sliding_window, gqa_splits, 0, -1, gqa_splits, nullptr);
         if (gqa_splits > 1) {
             hipLaunchKernelGGL(
                 mg_attn_gated_splitk_merge_kernel,
                 dim3(Hq, B), dim3(128), 0, stream,
-                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, gqa_splits);
+                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, gqa_splits, nullptr);
         }
         return;
     }
     if (has_scratch && muse_glimmer_rocm_use_gqa_cdna_batch_attn(B, Hq, Hkv, HD, mg_host_is_cdna_mfma())) {
+        WaveFitPlan* d_plan = nullptr;
+        float* partial_o = nullptr;
+        int grid_splits = 0;
+        if (try_wavefit_setup(d_plan, partial_o, grid_splits)) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(mg_attn_gated_gqa_mfma_splitk_cdna_kernel<true>),
+                dim3(Hkv, grid_splits, 1), dim3(64), 0, stream,
+                q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                splitk->m, splitk->l, partial_o,
+                d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, grid_splits, d_plan);
+            hipLaunchKernelGGL(
+                mg_attn_gated_splitk_merge_kernel,
+                dim3(Hq, B), dim3(128), 0, stream,
+                splitk->m, splitk->l, partial_o, gate, out, B, Hq, grid_splits, d_plan);
+            return;
+        }
         const int gqa_splits = muse_glimmer_gqa_splitk_num_splits(
             B, Hkv, 0, sliding_window, true, true, splitk->max_splits, true, mg_device_cu_count());
         hipLaunchKernelGGL(
@@ -9467,16 +9623,51 @@ void launch_mg_attn_gated_batch(
             dim3(Hkv, gqa_splits, B), dim3(64), 0, stream,
             q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
             splitk->m, splitk->l, splitk->o,
-            d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, gqa_splits);
+            d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, gqa_splits, nullptr);
         if (gqa_splits > 1) {
             hipLaunchKernelGGL(
                 mg_attn_gated_splitk_merge_kernel,
                 dim3(Hq, B), dim3(128), 0, stream,
-                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, gqa_splits);
+                splitk->m, splitk->l, splitk->o, gate, out, B, Hq, gqa_splits, nullptr);
         }
         return;
     }
     if (has_scratch && muse_glimmer_use_gqa_splitk_attn(B, Hq, Hkv, HD)) {
+        WaveFitPlan* d_plan = nullptr;
+        float* partial_o = nullptr;
+        int grid_splits = 0;
+        if (try_wavefit_setup(d_plan, partial_o, grid_splits)) {
+            const int g = Hq / Hkv;
+            const int threads = 4 * ws;
+            dim3 grid(Hkv, grid_splits, 1);
+            if (g == 16) {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(mg_attn_gated_gqa_splitk_kernel<4, true>),
+                    grid, dim3(threads), 0, stream,
+                    q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                    splitk->m, splitk->l, partial_o,
+                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, grid_splits, d_plan);
+            } else if (g == 8) {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(mg_attn_gated_gqa_splitk_kernel<2, true>),
+                    grid, dim3(threads), 0, stream,
+                    q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                    splitk->m, splitk->l, partial_o,
+                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, grid_splits, d_plan);
+            } else {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(mg_attn_gated_gqa_splitk_kernel<1, true>),
+                    grid, dim3(threads), 0, stream,
+                    q, gate, nullptr, nullptr, d_k_caches, d_v_caches, out,
+                    splitk->m, splitk->l, partial_o,
+                    d_positions, 0, B, Hq, Hkv, kv_cap, sliding_window, grid_splits, d_plan);
+            }
+            hipLaunchKernelGGL(
+                mg_attn_gated_splitk_merge_kernel,
+                dim3(Hq, B), dim3(128), 0, stream,
+                splitk->m, splitk->l, partial_o, gate, out, B, Hq, grid_splits, d_plan);
+            return;
+        }
         const int gqa_splits = muse_glimmer_gqa_splitk_num_splits(
             B, Hkv, 0, sliding_window, true, true, splitk->max_splits);
         const int g = Hq / Hkv;

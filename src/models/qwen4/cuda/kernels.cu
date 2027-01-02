@@ -1,4 +1,5 @@
 #include "models/qwen4/cuda/kernels.cuh"
+#include "wavefit_splitk.hpp"
 #include "cuda/kernel_primitives.cuh"
 #include "tp_comm.hpp"
 #include <cuda_bf16.h>
@@ -12582,7 +12583,29 @@ __global__ void qwen4_dense_attn_batch_kernel(
     out[q_base + d] = __float2bfloat16(o_val * g_val);
 }
 
-// Split-K (8 splits) vectorized uint4 warp-per-split FlashDecoding for head_dim=256 (ZERO __syncthreads!)
+__global__ void qwen4_wavefit_plan_dense_batch_kernel(
+    const int32_t* __restrict__ d_positions,
+    int B,
+    int sm_count,
+    int cta_heads,
+    int max_splits,
+    int wave_fill_budget,
+    WaveFitPlan* __restrict__ d_plan) {
+    __shared__ int32_t sm_kv_lens[kWaveFitMaxBatch];
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int clamped_b = (B > kWaveFitMaxBatch) ? kWaveFitMaxBatch : B;
+    for (int b = 0; b < clamped_b; ++b) {
+        sm_kv_lens[b] = wavefit_effective_kv_len(d_positions[b], 0);
+    }
+    WaveFitConfig cfg{};
+    cfg.sm_count = sm_count;
+    cfg.n_heads = cta_heads;
+    cfg.batch_size = clamped_b;
+    cfg.max_splits = max_splits;
+    cfg.wave_fill_budget = wave_fill_budget;
+    wavefit_plan_splits(cfg, sm_kv_lens, *d_plan);
+}
+
 __global__ void qwen4_dense_attn_batch_splitk_kernel(
     const __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* const* __restrict__ d_k_caches,
@@ -12590,23 +12613,37 @@ __global__ void qwen4_dense_attn_batch_splitk_kernel(
     float* __restrict__ part_o,
     float* __restrict__ part_ml,
     int L, const int32_t* __restrict__ d_positions,
-    int Hq, int Hkv) {
+    int Hq, int Hkv,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int HD = 256;
     constexpr int SPLITS = 8;
     int gt = blockIdx.x;
     int hq = blockIdx.y;
     int sp = blockIdx.z;
-    int lane = threadIdx.x; // 0..31 -> 8 contiguous dims [lane*8 .. lane*8+7]
+    int lane = threadIdx.x;
 
-    int b = gt / L;
-    int t = gt - b * L;
-    int pos = d_positions[b] + t;
-    int kv_len = pos + 1;
-    int chunk = (kv_len + SPLITS - 1) / SPLITS;
-    int kv_start = sp * chunk;
-    int kv_end = (kv_start + chunk < kv_len) ? (kv_start + chunk) : kv_len;
-
-    size_t ml_off = ((size_t)gt * Hq + hq) * SPLITS + sp;
+    int b = 0;
+    int kv_start = 0;
+    int kv_end = 0;
+    size_t ml_off = 0;
+    if (d_plan != nullptr) {
+        sp = blockIdx.x;
+        if (sp >= d_plan->total_splits || hq >= Hq) return;
+        gt = d_plan->split_seq[sp];
+        b = gt;
+        kv_start = d_plan->split_k_start[sp];
+        kv_end = d_plan->split_k_end[sp];
+        ml_off = (size_t)sp * (size_t)Hq + (size_t)hq;
+    } else {
+        b = gt / L;
+        int t = gt - b * L;
+        int pos = d_positions[b] + t;
+        int kv_len = pos + 1;
+        int chunk = (kv_len + SPLITS - 1) / SPLITS;
+        kv_start = sp * chunk;
+        kv_end = (kv_start + chunk < kv_len) ? (kv_start + chunk) : kv_len;
+        ml_off = ((size_t)gt * Hq + hq) * SPLITS + sp;
+    }
     if (kv_start >= kv_end) {
         if (lane == 0) {
             part_ml[ml_off * 2 + 0] = -FLT_MAX;
@@ -12681,31 +12718,51 @@ __global__ void qwen4_dense_attn_batch_reduce_kernel(
     const float* __restrict__ part_ml,
     const __nv_bfloat16* __restrict__ gate,
     __nv_bfloat16* __restrict__ out,
-    int Hq) {
+    int Hq,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int HD = 256;
     constexpr int SPLITS = 8;
     int gt = blockIdx.x;
     int hq = blockIdx.y;
-    int d = threadIdx.x; // 0..255
-    size_t base_sp = ((size_t)gt * Hq + hq) * SPLITS;
+    int d = threadIdx.x;
 
     float m_max = -FLT_MAX;
-    float ms[SPLITS], ls[SPLITS];
-    #pragma unroll
-    for (int s = 0; s < SPLITS; ++s) {
-        ms[s] = part_ml[(base_sp + s) * 2 + 0];
-        ls[s] = part_ml[(base_sp + s) * 2 + 1];
-        if (ls[s] > 0.0f && ms[s] > m_max) m_max = ms[s];
-    }
-
     float l_tot = 0.0f;
     float acc = 0.0f;
-    #pragma unroll
-    for (int s = 0; s < SPLITS; ++s) {
-        if (ls[s] > 0.0f) {
-            float w = expf(ms[s] - m_max);
-            l_tot += ls[s] * w;
-            acc += part_o[(base_sp + s) * HD + d] * w;
+    if (d_plan != nullptr) {
+        int off = d_plan->seq_split_offset[gt];
+        int cnt = d_plan->seq_split_count[gt];
+        for (int s = 0; s < cnt; ++s) {
+            size_t idx = (size_t)(off + s) * (size_t)Hq + (size_t)hq;
+            float ms = part_ml[idx * 2 + 0];
+            float ls = part_ml[idx * 2 + 1];
+            if (ls > 0.0f && ms > m_max) m_max = ms;
+        }
+        for (int s = 0; s < cnt; ++s) {
+            size_t idx = (size_t)(off + s) * (size_t)Hq + (size_t)hq;
+            float ls = part_ml[idx * 2 + 1];
+            if (ls > 0.0f) {
+                float w = expf(part_ml[idx * 2 + 0] - m_max);
+                l_tot += ls * w;
+                acc += part_o[idx * HD + d] * w;
+            }
+        }
+    } else {
+        size_t base_sp = ((size_t)gt * Hq + hq) * SPLITS;
+        float ms[SPLITS], ls[SPLITS];
+        #pragma unroll
+        for (int s = 0; s < SPLITS; ++s) {
+            ms[s] = part_ml[(base_sp + s) * 2 + 0];
+            ls[s] = part_ml[(base_sp + s) * 2 + 1];
+            if (ls[s] > 0.0f && ms[s] > m_max) m_max = ms[s];
+        }
+        #pragma unroll
+        for (int s = 0; s < SPLITS; ++s) {
+            if (ls[s] > 0.0f) {
+                float w = expf(ms[s] - m_max);
+                l_tot += ls[s] * w;
+                acc += part_o[(base_sp + s) * HD + d] * w;
+            }
         }
     }
     float o_val = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
@@ -12714,8 +12771,6 @@ __global__ void qwen4_dense_attn_batch_reduce_kernel(
     out[q_base + d] = __float2bfloat16(o_val * g_val);
 }
 
-// GQA-8 Shared-KV Split-K Dense Attention for batched decode (8x less KV cache reads!)
-// Grid: (B * L, Hkv, 8), Block: 256 threads (8 warps = 8 Q heads sharing 1 KV head)
 __global__ void qwen4_dense_attn_batch_splitk_gqa8_kernel(
     const __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* const* __restrict__ d_k_caches,
@@ -12723,24 +12778,38 @@ __global__ void qwen4_dense_attn_batch_splitk_gqa8_kernel(
     float* __restrict__ part_o,
     float* __restrict__ part_ml,
     int L, const int32_t* __restrict__ d_positions,
-    int Hq, int Hkv) {
+    int Hq, int Hkv,
+    const WaveFitPlan* __restrict__ d_plan = nullptr) {
     constexpr int HD = 256;
     constexpr int SPLITS = 8;
     int gt = blockIdx.x;
-    int b = gt / L;
-    int t = gt - b * L;
     int hkv = blockIdx.y;
     int sp = blockIdx.z;
-    int wid = threadIdx.x >> 5;  // 0..7 (Q head within GQA-8 group)
-    int lane = threadIdx.x & 31; // 0..31 (8 elements of HD=256)
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
     int hq = hkv * 8 + wid;
 
-    int total_len = d_positions[b] + t + 1;
-    int chunk = (total_len + SPLITS - 1) / SPLITS;
-    int kv_start = sp * chunk;
-    int kv_end = min(total_len, kv_start + chunk);
-
-    size_t ml_off = ((size_t)gt * Hq + hq) * SPLITS + sp;
+    int b = 0;
+    int kv_start = 0;
+    int kv_end = 0;
+    size_t ml_off = 0;
+    if (d_plan != nullptr) {
+        sp = blockIdx.x;
+        if (sp >= d_plan->total_splits || hkv >= Hkv) return;
+        gt = d_plan->split_seq[sp];
+        b = gt;
+        kv_start = d_plan->split_k_start[sp];
+        kv_end = d_plan->split_k_end[sp];
+        ml_off = (size_t)sp * (size_t)Hq + (size_t)hq;
+    } else {
+        b = gt / L;
+        int t = gt - b * L;
+        int total_len = d_positions[b] + t + 1;
+        int chunk = (total_len + SPLITS - 1) / SPLITS;
+        kv_start = sp * chunk;
+        kv_end = min(total_len, kv_start + chunk);
+        ml_off = ((size_t)gt * Hq + hq) * SPLITS + sp;
+    }
     if (kv_start >= kv_end) {
         if (lane == 0) {
             part_ml[ml_off * 2 + 0] = -FLT_MAX;
@@ -12826,17 +12895,50 @@ void launch_qwen4_dense_attn_batch(
     __nv_bfloat16* const* d_k_caches, __nv_bfloat16* const* d_v_caches,
     float* d_part_o, float* d_part_ml,
     __nv_bfloat16* out, int B, int L, const int32_t* d_positions,
-    int Hq, int Hkv, int head_dim, cudaStream_t stream) {
+    int Hq, int Hkv, int head_dim, cudaStream_t stream,
+    int max_split_slots) {
     if (head_dim == 256 && d_part_o && d_part_ml) {
+        if (B >= 2 && B <= kWaveFitMaxBatch && L == 1) {
+            const size_t total_slots = (max_split_slots > 0) ? (size_t)max_split_slots : ((size_t)B * 8u);
+            const size_t plan_slots = wavefit_plan_o_slots(Hq, 256);
+            if (plan_slots > 0 && total_slots > plan_slots + (size_t)B) {
+                int dev = 0;
+                cudaGetDevice(&dev);
+                int sm_count = 48;
+                if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0) {
+                    sm_count = 48;
+                }
+                const int usable_slots = (int)std::min<size_t>(total_slots - plan_slots, (size_t)kWaveFitMaxTotalSplits);
+                const int cta_heads = (Hq == Hkv * 8) ? Hkv : Hq;
+                const int wave_fill_budget = 4;
+                const int grid_splits = wavefit_split_budget(sm_count, cta_heads, B, usable_slots, wave_fill_budget);
+                if (grid_splits > B) {
+                    WaveFitPlan* d_plan = reinterpret_cast<WaveFitPlan*>(d_part_o);
+                    float* partial_o = d_part_o + plan_slots * (size_t)Hq * 256u;
+                    qwen4_wavefit_plan_dense_batch_kernel<<<1, 1, 0, stream>>>(
+                        d_positions, B, sm_count, cta_heads, usable_slots, wave_fill_budget, d_plan);
+                    if (Hq == Hkv * 8) {
+                        qwen4_dense_attn_batch_splitk_gqa8_kernel<<<dim3(grid_splits, Hkv, 1), 256, 0, stream>>>(
+                            q, d_k_caches, d_v_caches, partial_o, d_part_ml, L, d_positions, Hq, Hkv, d_plan);
+                    } else {
+                        qwen4_dense_attn_batch_splitk_kernel<<<dim3(grid_splits, Hq, 1), 32, 0, stream>>>(
+                            q, d_k_caches, d_v_caches, partial_o, d_part_ml, L, d_positions, Hq, Hkv, d_plan);
+                    }
+                    qwen4_dense_attn_batch_reduce_kernel<<<dim3(B, Hq), 256, 0, stream>>>(
+                        partial_o, d_part_ml, gate, out, Hq, d_plan);
+                    return;
+                }
+            }
+        }
         if (Hq == Hkv * 8) {
             qwen4_dense_attn_batch_splitk_gqa8_kernel<<<dim3(B * L, Hkv, 8), 256, 0, stream>>>(
-                q, d_k_caches, d_v_caches, d_part_o, d_part_ml, L, d_positions, Hq, Hkv);
+                q, d_k_caches, d_v_caches, d_part_o, d_part_ml, L, d_positions, Hq, Hkv, nullptr);
         } else {
             qwen4_dense_attn_batch_splitk_kernel<<<dim3(B * L, Hq, 8), 32, 0, stream>>>(
-                q, d_k_caches, d_v_caches, d_part_o, d_part_ml, L, d_positions, Hq, Hkv);
+                q, d_k_caches, d_v_caches, d_part_o, d_part_ml, L, d_positions, Hq, Hkv, nullptr);
         }
         qwen4_dense_attn_batch_reduce_kernel<<<dim3(B * L, Hq), 256, 0, stream>>>(
-            d_part_o, d_part_ml, gate, out, Hq);
+            d_part_o, d_part_ml, gate, out, Hq, nullptr);
         return;
     }
     qwen4_dense_attn_batch_kernel<<<dim3(B * L, Hq), head_dim, 0, stream>>>(

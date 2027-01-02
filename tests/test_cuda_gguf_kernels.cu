@@ -1993,6 +1993,31 @@ static void test_cuda_kv_and_comp_raw_ring_wraparound() {
     cudaMemcpy(out_ring.data(), d_out_ring, 2u * H * D * sizeof(float), cudaMemcpyDeviceToHost);
     for (size_t i = 0; i < 2u * H * D; ++i) EXPECT_TRUE(out_lin[i] == out_ring[i]);
 
+    int32_t h_wf_slots[4] = {(int32_t)slot, (int32_t)slot, (int32_t)slot, (int32_t)slot};
+    int32_t h_wf_pos[4] = {387, 191, 63, 15};
+    int32_t *d_wf_slots = nullptr, *d_wf_pos = nullptr;
+    EXPECT_TRUE(cudaMalloc(&d_wf_slots, 4u * sizeof(int32_t)) == cudaSuccess);
+    EXPECT_TRUE(cudaMalloc(&d_wf_pos, 4u * sizeof(int32_t)) == cudaSuccess);
+    cudaMemcpy(d_wf_slots, h_wf_slots, 4u * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wf_pos, h_wf_pos, 4u * sizeof(int32_t), cudaMemcpyHostToDevice);
+    ink::cuda_gguf::launch_mqa_sink_comp_attn_batched_fp8(
+        d_q, d_kv_lin, d_sc_lin, nullptr, nullptr, nullptr, d_sinks, d_out_lin,
+        d_wf_slots, d_wf_pos, 4u, lin_cap, 0u, 0u, H, D, swa, 0u, scale, 0, n_rot, freq_base, d_split_o, d_split_ml, 128u);
+    ink::cuda_gguf::launch_mqa_sink_comp_attn_batched_fp8(
+        d_q, d_kv_lin, d_sc_lin, nullptr, nullptr, nullptr, d_sinks, d_out_ring,
+        d_wf_slots, d_wf_pos, 4u, lin_cap, 0u, 0u, H, D, swa, 0u, scale, 0, n_rot, freq_base, nullptr, nullptr, 0u);
+    EXPECT_TRUE(cudaDeviceSynchronize() == cudaSuccess);
+    cudaMemcpy(out_lin.data(), d_out_lin, 4u * H * D * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(out_ring.data(), d_out_ring, 4u * H * D * sizeof(float), cudaMemcpyDeviceToHost);
+    float wf_max_diff = 0.0f;
+    for (size_t i = 0; i < 4u * H * D; ++i) {
+        float d = fabsf(out_lin[i] - out_ring[i]);
+        if (d > wf_max_diff) wf_max_diff = d;
+    }
+    EXPECT_TRUE(wf_max_diff < 5e-3f);
+    cudaFree(d_wf_slots);
+    cudaFree(d_wf_pos);
+
     // 3. CSA2 comp_raw_kv & comp_raw_score ring wraparound (cr_ring_cap = 128, pos straddling 128 & 256)
     float* d_raw_src_kv = nullptr;
     float* d_raw_src_sc = nullptr;

@@ -752,6 +752,17 @@ int main() {
 
             int32_t h_pos_mixed[2] = {2600, 68};
             CUDA_CHECK(cudaMemcpy(d_pos, h_pos_mixed, sizeof(h_pos_mixed), cudaMemcpyHostToDevice));
+            ink::launch_qwen4_dense_attn_batch(
+                d_q_bf16, d_gate_bf16, d_kb_ptrs, d_vb_ptrs, d_part_o, d_part_ml,
+                d_out_bf16, B, 1, d_pos, Hq, Hkv, HD, stream);
+            ink::launch_qwen4_dense_attn_batch(
+                d_q_bf16, d_gate_bf16, d_kb_ptrs, d_vb_ptrs, nullptr, nullptr,
+                d_out_fp8, B, 1, d_pos, Hq, Hkv, HD, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> h_wf_got((size_t)B * Hq * HD), h_wf_ref((size_t)B * Hq * HD);
+            CUDA_CHECK(cudaMemcpy(h_wf_got.data(), d_out_bf16, sizeof(__nv_bfloat16) * h_wf_got.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_wf_ref.data(), d_out_fp8,  sizeof(__nv_bfloat16) * h_wf_ref.size(), cudaMemcpyDeviceToHost));
+            assert_parity("Batch B=2 L=1 dense_attn_batch WaveFit vs unsplit", compare_bf16(h_wf_got, h_wf_ref));
             ink::launch_qwen4_sparse_attn_batch(
                 d_q_bf16, d_gate_bf16, d_kb_ptrs, d_vb_ptrs, d_idx_q, d_comp_ptrs,
                 d_qsa_scores, d_qsa_sel, d_part_o, d_part_ml, d_out_bf16,
